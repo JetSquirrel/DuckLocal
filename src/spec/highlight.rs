@@ -15,10 +15,12 @@
 //! end at their line, `<<DELIM` heredocs closed by a line that is exactly the
 //! delimiter) and never fails.
 
+use std::collections::HashMap;
 use std::ops::Range;
 use std::rc::Rc;
+use std::sync::Arc;
 
-use gpui_kit::component::highlighter::SyntaxHighlighter;
+use gpui_kit::component::highlighter::{HighlightTheme, SyntaxHighlighter};
 use gpui_kit::component::input::{
     EditorState, FoldRange, HighlightStyleResolver, InputEdit, InputHighlighter,
     InputHighlighterFactory, Rope,
@@ -325,17 +327,83 @@ impl InputHighlighter for DashHighlighter {
 /// The styled runs of `sql` on its own, read-only: the SQL a plot ran,
 /// coloured as the query editor colours it. Only the styled pieces, in order;
 /// the text between them keeps the surrounding style.
+#[cfg(test)]
 pub fn sql_styles(
     sql: &str,
     resolver: &dyn HighlightStyleResolver,
 ) -> Vec<(Range<usize>, HighlightStyle)> {
     let mut highlighter = SyntaxHighlighter::new("sql");
     highlighter.update(None, &Rope::from(sql), None);
+    styled_runs(&highlighter, sql.len(), resolver)
+}
+
+fn styled_runs(
+    highlighter: &SyntaxHighlighter,
+    len: usize,
+    resolver: &dyn HighlightStyleResolver,
+) -> Vec<(Range<usize>, HighlightStyle)> {
     highlighter
-        .styles(&(0..sql.len()), resolver)
+        .styles(&(0..len), resolver)
         .into_iter()
         .filter(|(range, style)| *style != HighlightStyle::default() && range.start < range.end)
         .collect()
+}
+
+struct CachedSql {
+    sql: String,
+    theme: Arc<HighlightTheme>,
+    highlighter: SyntaxHighlighter,
+    styles: Vec<(Range<usize>, HighlightStyle)>,
+}
+
+/// Cache of tree-sitter highlighted SQL runs, keyed by query name, so
+/// `Dashboard::render` does not allocate a fresh parser and reparse SQL on
+/// every frame.
+#[derive(Default)]
+pub struct SqlStyleCache {
+    entries: HashMap<String, CachedSql>,
+}
+
+impl SqlStyleCache {
+    pub fn styles(
+        &mut self,
+        key: &str,
+        sql: &str,
+        theme: &Arc<HighlightTheme>,
+    ) -> Vec<(Range<usize>, HighlightStyle)> {
+        if let Some(entry) = self.entries.get_mut(key) {
+            if entry.sql == sql {
+                if !Arc::ptr_eq(&entry.theme, theme) {
+                    entry.theme = Arc::clone(theme);
+                    entry.styles = styled_runs(&entry.highlighter, sql.len(), &**theme);
+                }
+                return entry.styles.clone();
+            }
+            entry.sql.clear();
+            entry.sql.push_str(sql);
+            entry.theme = Arc::clone(theme);
+            entry.highlighter.update(None, &Rope::from(sql), None);
+            entry.styles = styled_runs(&entry.highlighter, sql.len(), &**theme);
+            return entry.styles.clone();
+        }
+        let mut highlighter = SyntaxHighlighter::new("sql");
+        highlighter.update(None, &Rope::from(sql), None);
+        let styles = styled_runs(&highlighter, sql.len(), &**theme);
+        self.entries.insert(
+            key.to_string(),
+            CachedSql {
+                sql: sql.to_string(),
+                theme: Arc::clone(theme),
+                highlighter,
+                styles: styles.clone(),
+            },
+        );
+        styles
+    }
+
+    pub fn retain(&mut self, mut keep: impl FnMut(&str) -> bool) {
+        self.entries.retain(|key, _| keep(key.as_str()));
+    }
 }
 
 /// The factory the dashboard's source editor installs: `.dash` gets this
@@ -465,5 +533,33 @@ mod tests {
         let styles = highlighter.styles(&middle, &*theme);
         assert_eq!(styles.first().unwrap().0.start, middle.start);
         assert_eq!(styles.last().unwrap().0.end, middle.end);
+    }
+
+    #[test]
+    fn sql_style_cache_reuses_and_updates_on_sql_or_theme_change() {
+        use super::{sql_styles, SqlStyleCache};
+        use gpui_kit::component::highlighter::HighlightTheme;
+
+        let light = HighlightTheme::default_light();
+        let dark = HighlightTheme::default_dark();
+        let mut cache = SqlStyleCache::default();
+
+        let sql_a = "SELECT 1 FROM orders";
+        let first = cache.styles("q", sql_a, &light);
+        assert_eq!(first, sql_styles(sql_a, &*light));
+        assert_eq!(cache.styles("q", sql_a, &light), first);
+
+        // Switching theme recomputes styles without losing the key.
+        let dark_styles = cache.styles("q", sql_a, &dark);
+        assert_eq!(dark_styles, sql_styles(sql_a, &*dark));
+
+        // Changing SQL updates the cached entry.
+        let sql_b = "SELECT count(*) FROM customers";
+        let updated = cache.styles("q", sql_b, &dark);
+        assert_eq!(updated, sql_styles(sql_b, &*dark));
+
+        // Pruning removes stale keys.
+        cache.retain(|k| k != "q");
+        assert!(cache.entries.is_empty());
     }
 }

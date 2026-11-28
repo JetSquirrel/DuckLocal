@@ -267,12 +267,13 @@ fn after_attr_equals(before: &str, attr: &str) -> Option<bool> {
     (head.trim() == attr).then_some(quoted)
 }
 
-/// Length of the ASCII identifier a line ends in — the partial word being
-/// typed. Identifiers are ASCII by the grammar, so byte arithmetic is safe.
+/// Length in bytes of the identifier a line ends in — the partial word being
+/// typed. `trim_end_matches` always slices on a valid UTF-8 boundary, so
+/// non-ASCII/CJK block names work as well as ASCII ones.
 fn trailing_ident_len(text: &str) -> usize {
     text.len()
         - text
-            .trim_end_matches(|c: char| c.is_ascii_alphanumeric() || c == '_')
+            .trim_end_matches(|c: char| c.is_alphanumeric() || c == '_')
             .len()
 }
 

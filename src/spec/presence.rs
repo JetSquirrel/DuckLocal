@@ -126,11 +126,17 @@ impl Drop for Checking<'_> {
 
 /// An agent's work on a dashboard ends this long after its last command.
 pub const QUIET_ENDS: Duration = Duration::from_secs(30);
+/// Maximum time a `check` may stay open without a closing `idle` or progress
+/// update before timing out (e.g. if `ducklocal check` crashed or its closing
+/// notification was dropped).
+pub const CHECK_TIMEOUT: Duration = Duration::from_secs(120);
 /// How long a finished agent's name stays up, once nothing waits on the
 /// person.
 pub const DONE_LINGERS: Duration = Duration::from_secs(10);
 /// How long a changed plot must be in plain view before it counts as seen.
 pub const SEEN_AFTER: Duration = Duration::from_millis(1500);
+/// Maximum number of log entries retained per session.
+pub const MAX_LOG_ENTRIES: usize = 64;
 /// How long after an agent was last heard from an edit on disk is still
 /// credited to it: an agent thinks between its commands.
 const EDIT_CREDIT: Duration = Duration::from_secs(120);
@@ -168,9 +174,10 @@ pub struct Session {
     last_heard: Instant,
     /// When it finished, by going quiet or by saying so.
     done_at: Option<Instant>,
-    /// A `check` is under way: its closing `idle` ends the check, not the
-    /// session.
-    checking: bool,
+    /// A `check` is under way since this instant: its closing `idle` ends the
+    /// check, not the session, and `CHECK_TIMEOUT` bounds it if `idle` never
+    /// arrives.
+    checking_since: Option<Instant>,
     pub log: Vec<Entry>,
 }
 
@@ -180,7 +187,7 @@ impl Session {
             agent: agent.to_string(),
             last_heard: now,
             done_at: None,
-            checking: false,
+            checking_since: None,
             log: Vec::new(),
         }
     }
@@ -205,11 +212,15 @@ impl Session {
         ) = (self.log.last_mut(), &did)
         {
             for plot in more {
-                if !seen.contains(plot) {
+                if !seen.contains(plot) && seen.len() < MAX_LOG_ENTRIES {
                     seen.push(plot.clone());
                 }
             }
             return;
+        }
+        if self.log.len() >= MAX_LOG_ENTRIES {
+            let excess = self.log.len() + 1 - MAX_LOG_ENTRIES;
+            self.log.drain(..excess);
         }
         self.log.push(Entry {
             at: chrono::Local::now(),
@@ -260,17 +271,25 @@ impl Presence {
         match update.activity {
             Activity::Checking => {
                 if update.plots.is_empty() {
-                    session.checking = true;
+                    session.checking_since = Some(now);
                     session.note(Did::Checked);
+                } else if session.checking_since.is_some() {
+                    // Per-query progress keeps an active check alive.
+                    session.checking_since = Some(now);
                 }
             }
             Activity::Reading => {
+                session.checking_since = None;
                 if !update.plots.is_empty() {
                     session.note(Did::Read(update.plots.clone()));
                 }
             }
-            Activity::Replying => session.note(Did::Replied(update.plots.clone())),
+            Activity::Replying => {
+                session.checking_since = None;
+                session.note(Did::Replied(update.plots.clone()));
+            }
             Activity::Editing => {
+                session.checking_since = None;
                 for plot in &update.plots {
                     self.editing.insert(plot.clone(), update.agent.clone());
                 }
@@ -280,9 +299,9 @@ impl Presence {
                     self.editing.retain(|plot, agent| {
                         *agent != update.agent || !update.plots.contains(plot)
                     });
-                } else if session.checking {
+                } else if session.checking_since.is_some() {
                     // A check's own end: the agent is still at work.
-                    session.checking = false;
+                    session.checking_since = None;
                 } else {
                     session.done_at = Some(now);
                     let agent = update.agent.clone();
@@ -326,6 +345,7 @@ impl Presence {
             return;
         }
         session.heard(now);
+        session.checking_since = None;
         session.note(Did::Edited {
             changed: changed.len(),
             added: added.len(),
@@ -362,8 +382,13 @@ impl Presence {
     pub fn tick(&mut self, now: Instant, waiting: usize) -> bool {
         let mut moved = false;
         for session in &mut self.sessions {
+            if let Some(since) = session.checking_since {
+                if now.duration_since(since) >= CHECK_TIMEOUT {
+                    session.checking_since = None;
+                }
+            }
             if session.done_at.is_none()
-                && !session.checking
+                && session.checking_since.is_none()
                 && now.duration_since(session.last_heard) >= QUIET_ENDS
             {
                 session.done_at = Some(now);
@@ -717,5 +742,53 @@ mod tests {
             presence.sessions()[0].log[0].did,
             Did::Read(names(&["a", "b"]))
         );
+    }
+
+    #[test]
+    fn a_stuck_check_times_out_and_session_expires() {
+        let now = Instant::now();
+        let mut presence = Presence::default();
+        presence.apply(&update(Activity::Checking, &[]), now);
+        // Still checking past QUIET_ENDS but before CHECK_TIMEOUT.
+        assert!(!presence.tick(now + QUIET_ENDS + Duration::from_secs(5), 0));
+        assert!(presence.is_working());
+        // Once CHECK_TIMEOUT elapses without closing idle, the session finishes
+        // and then expires after DONE_LINGERS so the timer can stop.
+        let timed_out = now + CHECK_TIMEOUT;
+        assert!(presence.tick(timed_out, 0));
+        assert!(!presence.is_working());
+        assert!(presence.tick(timed_out + DONE_LINGERS, 0));
+        assert!(presence.is_empty());
+    }
+
+    #[test]
+    fn another_activity_clears_stale_checking_flag() {
+        let now = Instant::now();
+        let mut presence = Presence::default();
+        // Check started, closing idle was lost, then agent moved on to reading.
+        presence.apply(&update(Activity::Checking, &[]), now);
+        presence.apply(&update(Activity::Reading, &["revenue"]), now + Duration::from_secs(2));
+        // A manual idle now ends the session immediately instead of being swallowed.
+        presence.apply(&update(Activity::Idle, &[]), now + Duration::from_secs(3));
+        assert!(!presence.is_working());
+    }
+
+    #[test]
+    fn session_log_is_capped_at_max_entries() {
+        let now = Instant::now();
+        let mut presence = Presence::default();
+        for i in 0..(MAX_LOG_ENTRIES + 25) {
+            let activity = if i % 2 == 0 {
+                Activity::Replying
+            } else {
+                Activity::Reading
+            };
+            presence.apply(&update(activity, &[&format!("p{i}")]), now);
+        }
+        let log = &presence.sessions()[0].log;
+        assert_eq!(log.len(), MAX_LOG_ENTRIES);
+        // Most recent entry is preserved at the tail (88 is even -> Replying).
+        let last = format!("p{}", MAX_LOG_ENTRIES + 24);
+        assert_eq!(log.last().unwrap().did, Did::Replied(vec![last]));
     }
 }

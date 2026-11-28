@@ -149,7 +149,8 @@ pub fn load(spec: &Path) -> Result<Comments, String> {
 pub fn save(spec: &Path, comments: &Comments) -> Result<(), String> {
     let path = path_for(spec);
     let text = serde_json::to_string_pretty(comments).map_err(|e| e.to_string())?;
-    std::fs::write(&path, text + "\n").map_err(|e| format!("{}: {e}", path.display()))
+    super::write_atomic(&path, (text + "\n").as_bytes())
+        .map_err(|e| format!("{}: {e}", path.display()))
 }
 
 /// Load, change, save: every write starts from what is on disk now.
@@ -491,6 +492,17 @@ mod tests {
         let loaded = load(&spec).unwrap();
         assert_eq!(loaded.threads[0].id, id);
         assert_eq!(loaded.threads[0].comments[0].author, Author::User);
+
+        // Overwriting atomically updates the file and leaves no temp files behind.
+        update(&spec, |c| c.reply(&id, Author::Agent, "done")).unwrap();
+        let reloaded = load(&spec).unwrap();
+        assert_eq!(reloaded.threads[0].comments.len(), 2);
+        let entries: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(entries, vec!["d.dash.comments.json"]);
         std::fs::remove_dir_all(&dir).ok();
     }
 }

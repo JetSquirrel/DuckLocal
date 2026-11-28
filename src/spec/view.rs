@@ -143,7 +143,9 @@ pub struct Dashboard {
     /// Table entities, one per table plot. They need a window to create, so
     /// they are built lazily at render and dropped on every landed run.
     tables: Vec<Option<Entity<TableState<SpecTableDelegate>>>>,
-    running: bool,
+    /// Coordinates in-flight runs and queued reloads/refilters without
+    /// dropping reloads or misattributing `external_reload`.
+    runs: RunQueue,
     /// Whether the body shows the spec's source instead of the plots.
     showing_source: bool,
     /// The spec text as last read from (or written to) disk, or why it could
@@ -177,8 +179,6 @@ pub struct Dashboard {
     /// Each query's last outcome and the SQL that produced it: a re-run after
     /// a pick reuses every query whose SQL the pick did not change.
     outcomes: Outcomes,
-    /// A pick changed while a run was in flight: run again when it lands.
-    refilter_pending: bool,
     /// Where each pickable plot was last laid out, by plot name, for a click
     /// to find its bar.
     plot_bounds: HashMap<String, Rc<Cell<Option<Bounds<Pixels>>>>>,
@@ -190,6 +190,8 @@ pub struct Dashboard {
     table_subscriptions: Vec<(EntityId, Subscription)>,
     /// The plots turned over to show their SQL, by plot name.
     sql_shown: HashSet<String>,
+    /// Cached tree-sitter SQL highlight runs per query name.
+    sql_styles: super::highlight::SqlStyleCache,
     /// The plot blown up to fill the dashboard, by plot name; Esc or its
     /// button puts it back on the grid.
     maximized: Option<String>,
@@ -222,12 +224,82 @@ pub struct Dashboard {
     /// then: a hidden tab or an unfocused window shows nobody anything.
     painted: Rc<Cell<Option<Instant>>>,
     window_active: Rc<Cell<bool>>,
-    /// The run in flight was started by an edit on disk, whose changed plots
-    /// are marked when it lands.
-    external_reload: bool,
     /// Each plot's definition as last drawn — its block and its query's SQL —
     /// to tell which plots an edit on disk changed.
     plot_prints: HashMap<String, String>,
+}
+
+/// Which run `Dashboard` should start now.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RunAction {
+    Reload { external: bool },
+    Refilter,
+}
+
+/// Serializes dashboard runs so saves or external edits arriving while a run is
+/// in flight are queued rather than dropped, and `external_reload` is strictly
+/// scoped to the run started for an external change.
+#[derive(Debug, Default)]
+struct RunQueue {
+    running: bool,
+    external_reload: bool,
+    reload_pending: bool,
+    external_reload_pending: bool,
+    refilter_pending: bool,
+}
+
+impl RunQueue {
+    fn is_running(&self) -> bool {
+        self.running
+    }
+
+    fn request_reload(&mut self, external: bool) -> Option<RunAction> {
+        if self.running {
+            self.reload_pending = true;
+            if external {
+                self.external_reload_pending = true;
+            }
+            return None;
+        }
+        self.running = true;
+        self.external_reload = external;
+        Some(RunAction::Reload { external })
+    }
+
+    fn clear_pending_external(&mut self) {
+        self.external_reload_pending = false;
+    }
+
+    fn request_refilter(&mut self) -> Option<RunAction> {
+        if self.running {
+            self.refilter_pending = true;
+            return None;
+        }
+        self.running = true;
+        self.external_reload = false;
+        Some(RunAction::Refilter)
+    }
+
+    /// Mark the in-flight run complete, returning `(was_external, next_action)`.
+    /// If `next_action` is `Some`, the next run is already marked in flight.
+    fn finish(&mut self) -> (bool, Option<RunAction>) {
+        let was_external = std::mem::take(&mut self.external_reload);
+        self.running = false;
+        if std::mem::take(&mut self.reload_pending) {
+            let external = std::mem::take(&mut self.external_reload_pending);
+            // A full reload runs against current picks, subsuming any pending refilter.
+            self.refilter_pending = false;
+            self.running = true;
+            self.external_reload = external;
+            (was_external, Some(RunAction::Reload { external }))
+        } else if std::mem::take(&mut self.refilter_pending) {
+            self.running = true;
+            self.external_reload = false;
+            (was_external, Some(RunAction::Refilter))
+        } else {
+            (was_external, None)
+        }
+    }
 }
 
 /// What a dashboard asks of the workspace around it.
@@ -252,7 +324,7 @@ impl Dashboard {
             plots: Vec::new(),
             results: HashMap::new(),
             tables: Vec::new(),
-            running: false,
+            runs: RunQueue::default(),
             showing_source: false,
             source: None,
             source_editor: None,
@@ -265,11 +337,11 @@ impl Dashboard {
             spec: None,
             picks: HashMap::new(),
             outcomes: HashMap::new(),
-            refilter_pending: false,
             plot_bounds: HashMap::new(),
             pie_picked: HashMap::new(),
             table_subscriptions: Vec::new(),
             sql_shown: HashSet::new(),
+            sql_styles: super::highlight::SqlStyleCache::default(),
             maximized: None,
             focus: cx.focus_handle(),
             card_sizes: HashMap::new(),
@@ -283,7 +355,6 @@ impl Dashboard {
             card_bounds: HashMap::new(),
             painted: Rc::new(Cell::new(None)),
             window_active: Rc::new(Cell::new(false)),
-            external_reload: false,
             plot_prints: HashMap::new(),
         };
         this.load_comments();
@@ -293,7 +364,7 @@ impl Dashboard {
     }
 
     pub fn is_running(&self) -> bool {
-        self.running
+        self.runs.is_running()
     }
 
     /// What the tab shows, for `ducklocal open --state`: each plot and whether it
@@ -316,7 +387,7 @@ impl Dashboard {
                 .collect()
         });
         json!({
-            "running": self.running,
+            "running": self.runs.is_running(),
             "error": self.spec_error,
             "stale": self.stale_reason,
             "plots": self.plots.iter().map(|plot| json!({
@@ -371,7 +442,7 @@ impl Dashboard {
             return Ok(());
         };
         let text = editor.read(cx).value().to_string();
-        std::fs::write(&self.path, &text).map_err(|error| {
+        super::write_atomic(&self.path, text.as_bytes()).map_err(|error| {
             trf(
                 "dashboard.save_failed",
                 &[&self.path.to_string_lossy(), &error.to_string()],
@@ -384,6 +455,8 @@ impl Dashboard {
         self.editor_version = self.source_version;
         self.known_stamp = FileStamp::capture(&self.path);
         self.conflict = false;
+        // User's own save supersedes any queued external edit attribution.
+        self.runs.clear_pending_external();
         self.reload(cx);
         Ok(())
     }
@@ -449,8 +522,7 @@ impl Dashboard {
         }
         self.conflict = false;
         self.read_source();
-        self.external_reload = true;
-        self.reload(cx);
+        self.request_reload(true, cx);
     }
 
     /// An agent's command said what it is doing to this dashboard.
@@ -632,41 +704,52 @@ impl Dashboard {
     }
 
     /// Re-read the spec and re-run every query on the window's connection: the
-    /// toolbar's reload, and what a change of database asks for. A run in
-    /// flight wins; a second request while it runs would only redo it.
+    /// toolbar's reload, and what a change of database asks for. If a run is
+    /// already in flight, queues the reload to start once it lands.
     pub fn reload(&mut self, cx: &mut Context<Self>) {
-        if self.running {
-            return;
+        self.request_reload(false, cx);
+    }
+
+    fn request_reload(&mut self, external: bool, cx: &mut Context<Self>) {
+        if let Some(action) = self.runs.request_reload(external) {
+            self.dispatch_run(action, cx);
         }
-        if self.showing_source && !self.is_dirty(cx) {
-            // The source view shows the file as it is now, not as it was when
-            // toggled open — but a dirty buffer is the user's work, and a
-            // reload is no reason to lose it.
-            self.read_source();
-        }
-        // A reload re-reads the data as well as the spec: nothing is reused.
-        self.start_run(HashMap::new(), cx);
     }
 
     /// Re-run after a pick changed: every query whose SQL the picks leave as
     /// it was keeps its result, so only the narrowed plots redraw.
     fn refilter(&mut self, cx: &mut Context<Self>) {
-        if self.running {
-            self.refilter_pending = true;
-            return;
+        if let Some(action) = self.runs.request_refilter() {
+            self.dispatch_run(action, cx);
         }
-        self.start_run(self.outcomes.clone(), cx);
+    }
+
+    fn dispatch_run(&mut self, action: RunAction, cx: &mut Context<Self>) {
+        match action {
+            RunAction::Reload { .. } => {
+                if self.showing_source && !self.is_dirty(cx) {
+                    // The source view shows the file as it is now, not as it was when
+                    // toggled open — but a dirty buffer is the user's work, and a
+                    // reload is no reason to lose it.
+                    self.read_source();
+                }
+                // A reload re-reads the data as well as the spec: nothing is reused.
+                self.start_run(HashMap::new(), cx);
+            }
+            RunAction::Refilter => {
+                self.start_run(self.outcomes.clone(), cx);
+            }
+        }
     }
 
     fn start_run(&mut self, reuse: Outcomes, cx: &mut Context<Self>) {
-        self.running = true;
         cx.notify();
         let path = self.path.clone();
         let picks = self.picks.clone();
         cx.spawn(async move |this, cx| {
             let run = smol::unblock(move || load(&path, &picks, &reuse)).await;
             this.update(cx, |this, cx| {
-                this.running = false;
+                let (was_external, next_action) = this.runs.finish();
                 match run.spec_error {
                     // A reload that failed never replaces a working dashboard:
                     // the previous one stays up and the reason appears above
@@ -732,7 +815,7 @@ impl Dashboard {
                         // An edit on disk: the plots it changed, added and
                         // took out are an agent's, when one has been at work.
                         let prints = run.prints;
-                        if std::mem::take(&mut this.external_reload) {
+                        if was_external {
                             let before = &this.plot_prints;
                             let mut changed = Vec::new();
                             let mut added = Vec::new();
@@ -760,6 +843,41 @@ impl Dashboard {
                             this.keep_presence_fresh(cx);
                         }
                         this.plot_prints = prints;
+                        // Prune per-plot UI state and caches for plots/queries
+                        // removed or renamed by this reload.
+                        let live_plots: HashSet<&str> =
+                            this.plots.iter().map(|p| p.name.as_str()).collect();
+                        this.comment_cards
+                            .retain(|name, _| live_plots.contains(name.as_str()));
+                        this.plot_bounds
+                            .retain(|name, _| live_plots.contains(name.as_str()));
+                        this.card_bounds
+                            .retain(|name, _| live_plots.contains(name.as_str()));
+                        this.pie_picked
+                            .retain(|name, _| live_plots.contains(name.as_str()));
+                        this.sql_shown
+                            .retain(|name| live_plots.contains(name.as_str()));
+                        if this
+                            .comment_open
+                            .as_deref()
+                            .is_some_and(|name| !live_plots.contains(name))
+                        {
+                            this.comment_open = None;
+                        }
+                        if this
+                            .maximized
+                            .as_deref()
+                            .is_some_and(|name| !live_plots.contains(name))
+                        {
+                            this.maximized = None;
+                        }
+                        let live_queries: HashSet<&str> = this
+                            .spec
+                            .as_ref()
+                            .map(|spec| spec.queries.iter().map(|q| q.name.as_str()).collect())
+                            .unwrap_or_default();
+                        this.sql_styles
+                            .retain(|query| live_queries.contains(query));
                         // A pick whose filter is gone from the spec goes too.
                         let spec = this.spec.clone();
                         this.picks.retain(|name, _| {
@@ -768,8 +886,8 @@ impl Dashboard {
                         });
                     }
                 }
-                if std::mem::take(&mut this.refilter_pending) {
-                    this.refilter(cx);
+                if let Some(action) = next_action {
+                    this.dispatch_run(action, cx);
                 }
                 cx.notify();
             })
@@ -1185,6 +1303,22 @@ impl Dashboard {
         Some((TABLE_CHROME + longest * TABLE_ROW).min(PLOT_DEFAULT))
     }
 
+    /// Lazily create (or fetch) the comment card entity for `name`.
+    fn comment_card(
+        &mut self,
+        name: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Entity<CommentCard> {
+        if let Some(card) = self.comment_cards.get(name) {
+            return card.clone();
+        }
+        let dashboard = cx.entity().downgrade();
+        let card = cx.new(|cx| CommentCard::new(dashboard, name.to_string(), window, cx));
+        self.comment_cards.insert(name.to_string(), card.clone());
+        card
+    }
+
     /// The comment button and the card it opens: a speech bubble, with the
     /// count of open threads beside it once there are any.
     fn render_comment_button(
@@ -1196,15 +1330,10 @@ impl Dashboard {
         let name = self.plots[ix].name.clone();
         let open = self.comments.open_on(&name);
         let is_open = self.comment_open.as_deref() == Some(name.as_str());
-        let card = match self.comment_cards.get(&name) {
-            Some(card) => card.clone(),
-            None => {
-                let dashboard = cx.entity().downgrade();
-                let plot = name.clone();
-                let card = cx.new(|cx| CommentCard::new(dashboard, plot, window, cx));
-                self.comment_cards.insert(name.clone(), card.clone());
-                card
-            }
+        let card = if is_open {
+            Some(self.comment_card(&name, window, cx))
+        } else {
+            self.comment_cards.get(&name).cloned()
         };
         let button = Button::new(("dashboard-comments", ix))
             .xsmall()
@@ -1218,19 +1347,22 @@ impl Dashboard {
             .icon(Icon::new(AssetIcon::MessageSquare))
             .when(open > 0, |this| this.label(open.to_string()))
             .tooltip(tr("dashboard.comments.show_tooltip"));
-        let focus_card = card.clone();
         Popover::new(("dashboard-comment-card", ix))
             .anchor(Anchor::TopRight)
             .open(is_open)
             .on_open_change(cx.listener(move |this, open: &bool, window, cx| {
                 this.comment_open = open.then(|| name.clone());
                 if *open {
-                    CommentCard::focus(&focus_card, window, cx);
+                    let card = this.comment_card(&name, window, cx);
+                    CommentCard::focus(&card, window, cx);
                 }
                 cx.notify();
             }))
             .trigger(button)
-            .content(move |_, _, _| card.clone())
+            .content(move |_, _, _| match &card {
+                Some(card) => card.clone().into_any_element(),
+                None => div().into_any_element(),
+            })
             .into_any_element()
     }
 
@@ -1240,21 +1372,24 @@ impl Dashboard {
     fn render_sql(&mut self, ix: usize, cx: &mut Context<Self>) -> AnyElement {
         let plot = &self.plots[ix];
         let title = plot.title.clone();
+        let query_name = plot.query.clone();
         let sql = self
             .outcomes
-            .get(&plot.query)
+            .get(&query_name)
             .map(|(sql, _)| sql.clone())
             .or_else(|| {
                 self.spec.as_ref().and_then(|spec| {
                     spec.queries
                         .iter()
-                        .find(|q| q.name == plot.query)
+                        .find(|q| q.name == query_name)
                         .map(|q| q.sql.clone())
                 })
             })
             .unwrap_or_default();
         let sql = sql.trim().to_string();
-        let styles = super::highlight::sql_styles(&sql, &*cx.theme().highlight_theme);
+        let styles = self
+            .sql_styles
+            .styles(&query_name, &sql, &cx.theme().highlight_theme);
         let copied = sql.clone();
         let opened = sql.clone();
         let tab_title = title.clone();
@@ -1362,12 +1497,14 @@ impl Dashboard {
             });
         }
         let mut legend = Vec::new();
+        let mut pie_body = None;
         let axes = drawn.then(|| {
-            let plot = &self.plots[ix];
-            let series = plot.series_names.join(", ");
-            match plot.kind.as_str() {
+            let kind = self.plots[ix].kind.clone();
+            let series = self.plots[ix].series_names.join(", ");
+            let label_name = self.plots[ix].label_name.clone();
+            match kind.as_str() {
                 "map" => {
-                    if let Some(geo) = &plot.geo {
+                    if let Some(geo) = &self.plots[ix].geo {
                         let (notes, key) = map_notes(geo, cx);
                         notice = match (notice.take(), notes) {
                             (Some(a), Some(b)) => Some(crate::i18n::join(&a, &b)),
@@ -1375,24 +1512,18 @@ impl Dashboard {
                         };
                         legend = key;
                     }
-                    plot.label_name.clone()
+                    label_name
                 }
                 "pie" => {
-                    legend = pie_parts(
-                        &plot.pie,
-                        series.clone().into(),
-                        plot.format,
-                        PieLook::default(),
-                        "dashboard-pie-key",
-                        cx,
-                    )
-                    .1;
-                    trf("chart.pie.title", &[&series, &plot.label_name])
+                    let (body, key) = self.render_pie(ix, cx);
+                    pie_body = Some(body);
+                    legend = key;
+                    trf("chart.pie.title", &[&series, &label_name])
                 }
                 _ => {
                     // Several series need a key; one is named in the title.
-                    if plot.series_names.len() > 1 {
-                        legend = plot
+                    if self.plots[ix].series_names.len() > 1 {
+                        legend = self.plots[ix]
                             .series_names
                             .iter()
                             .enumerate()
@@ -1404,7 +1535,7 @@ impl Dashboard {
                             })
                             .collect();
                     }
-                    trf("chart.title.by", &[&series, &plot.label_name])
+                    trf("chart.title.by", &[&series, &label_name])
                 }
             }
         });
@@ -1472,8 +1603,10 @@ impl Dashboard {
                         ),
                 )
                 .into_any_element()
+        } else if let Some(pie_body) = pie_body {
+            pie_body
         } else if self.plots[ix].kind == "pie" {
-            self.render_pie(ix, cx)
+            self.render_pie(ix, cx).0
         } else {
             div()
                 .size_full()
@@ -1550,10 +1683,13 @@ impl Dashboard {
     }
 
     /// A pie as a ring sized to its panel, with the total — or the slice its
-    /// key picked out — in the middle. The panel's size is known only once it
-    /// is laid out, so the ring takes the last frame's, and a frame that finds
-    /// it changed asks for one more.
-    fn render_pie(&mut self, ix: usize, cx: &mut Context<Self>) -> AnyElement {
+    /// key picked out — in the middle, plus its legend computed in the same
+    /// `pie_parts` call so the plot face does not build the pie twice per frame.
+    fn render_pie(
+        &mut self,
+        ix: usize,
+        cx: &mut Context<Self>,
+    ) -> (AnyElement, Vec<(Hsla, SharedString)>) {
         let plot = &self.plots[ix];
         let bounds = self
             .plot_bounds
@@ -1565,7 +1701,7 @@ impl Dashboard {
             .get()
             .map(|b| b.size.width.min(b.size.height).as_f32() * PIE_RADIUS);
         let series = plot.series_names.join(", ");
-        let (chart, _, total) = pie_parts(
+        let (chart, legend, total) = pie_parts(
             &plot.pie,
             series.into(),
             plot.format,
@@ -1588,7 +1724,7 @@ impl Dashboard {
             ),
         };
         let muted = cx.theme().muted_foreground;
-        div()
+        let body = div()
             .size_full()
             .px_2()
             .pb_2()
@@ -1631,7 +1767,8 @@ impl Dashboard {
                         .size_full(),
                     ),
             )
-            .into_any_element()
+            .into_any_element();
+        (body, legend)
     }
 
     /// A `table` plot draws its query's grid; the query is guaranteed to have
@@ -2246,7 +2383,7 @@ impl Render for Dashboard {
         } else if self.plots.is_empty() {
             // The first run has not landed yet: loading, not empty. A spec
             // that ran and has no plots is the empty state.
-            if self.running {
+            if self.runs.is_running() {
                 self.render_loading(cx)
             } else {
                 self.render_empty(cx)
@@ -2624,9 +2761,17 @@ fn load(path: &Path, picks: &HashMap<String, Pick>, reuse: &Outcomes) -> Run {
     let search_path = super::source::search_path(&base);
     let mut outcomes: Outcomes = HashMap::new();
     for query in &spec.queries {
-        let sql = super::validate_query_sql(&query.sql).map(|()| {
-            let narrowed = super::filter::apply(&query.sql, &picks_for(&spec, query, picks));
-            super::source::expand(&narrowed, &spec.sources, &base)
+        let query_picks = picks_for(&spec, query, picks);
+        let sql = super::validate_query_sql(&query.sql).and_then(|()| {
+            let narrowed = super::filter::apply(&query.sql, &query_picks);
+            if !query_picks.is_empty() {
+                // Defense in depth: re-verify the post-substitution SQL is a
+                // single read-only statement before it reaches the live DB.
+                super::validate_readonly_sql(&narrowed)?;
+            }
+            let expanded = super::source::expand(&narrowed, &spec.sources, &base);
+            crate::cli::validate_sql(&expanded).map_err(|error| error.message().to_string())?;
+            Ok(expanded)
         });
         let entry = match sql {
             Err(error) => (String::new(), Err(error)),
@@ -3202,6 +3347,83 @@ struct SpecCompletionProvider;
 /// Don't pop the menu up before an identifier character or a `.` exists.
 const MAX_PREFIX_SCAN: usize = 64;
 
+/// Convert a 0-based UTF-16 LSP column on `line` to a 0-based character column.
+fn utf16_col_to_char_col(line: &str, utf16: u32) -> usize {
+    let mut units = 0u32;
+    for (index, ch) in line.chars().enumerate() {
+        if units >= utf16 {
+            return index;
+        }
+        units += ch.len_utf16() as u32;
+    }
+    line.chars().count()
+}
+
+fn spec_completions(text: &Rope, offset: usize) -> Vec<CompletionItem> {
+    let source = text.to_string();
+    let mut safe_offset = offset.min(source.len());
+    while safe_offset > 0 && !source.is_char_boundary(safe_offset) {
+        safe_offset -= 1;
+    }
+
+    // Identifier prefix immediately before the cursor, walking valid UTF-8
+    // char boundaries so offset 0 never underflows and non-ASCII/CJK
+    // identifiers work cleanly.
+    let mut start = safe_offset;
+    for (ix, ch) in source[..safe_offset]
+        .char_indices()
+        .rev()
+        .take(MAX_PREFIX_SCAN)
+    {
+        if ch.is_alphanumeric() || ch == '_' {
+            start = ix;
+        } else {
+            break;
+        }
+    }
+    let prefix_lower = source[start..safe_offset].to_lowercase();
+
+    // Convert the rope's UTF-16 LSP column to a 1-based character column for
+    // `complete::complete`.
+    let position = text.offset_to_position(safe_offset);
+    let line_text = source
+        .split('\n')
+        .nth(position.line as usize)
+        .unwrap_or("")
+        .trim_end_matches('\r');
+    let char_col = utf16_col_to_char_col(line_text, position.character);
+    let candidates = complete::complete(&source, position.line as usize + 1, char_col + 1);
+
+    let replace_range = lsp_types::Range {
+        start: text.offset_to_position(start),
+        end: position,
+    };
+    candidates
+        .into_iter()
+        .filter(|candidate| starts_with_ignore_case(&candidate.label, &prefix_lower))
+        .enumerate()
+        .map(|(index, candidate)| {
+            let kind = match candidate.kind {
+                CompletionKind::Block => CompletionItemKind::KEYWORD,
+                CompletionKind::Attribute => CompletionItemKind::PROPERTY,
+                CompletionKind::Value => CompletionItemKind::ENUM_MEMBER,
+                CompletionKind::Reference => CompletionItemKind::REFERENCE,
+            };
+            CompletionItem {
+                label: candidate.label,
+                kind: Some(kind),
+                detail: candidate.detail,
+                sort_text: Some(format!("{index:02}")),
+                text_edit: Some(CompletionTextEdit::Edit(TextEdit {
+                    range: replace_range,
+                    new_text: candidate.insert_text,
+                })),
+                ..Default::default()
+            }
+        })
+        .collect()
+}
+
 impl CompletionProvider for SpecCompletionProvider {
     fn completions(
         &self,
@@ -3211,61 +3433,9 @@ impl CompletionProvider for SpecCompletionProvider {
         _window: &mut Window,
         _cx: &mut App,
     ) -> Task<anyhow::Result<CompletionResponse>> {
-        // Identifier prefix immediately before the cursor, as in the SQL
-        // provider; after `query.` it is empty and every name matches.
-        let mut prefix_len = 0usize;
-        while prefix_len < MAX_PREFIX_SCAN {
-            let pos = offset.saturating_sub(prefix_len + 1);
-            match text.get_char(pos).ok() {
-                Some(c) if c.is_alphanumeric() || c == '_' => prefix_len += 1,
-                _ => break,
-            }
-            if pos == 0 {
-                break;
-            }
-        }
-        let start = offset - prefix_len;
-        let prefix_lower = text.slice(start..offset).to_string().to_lowercase();
-
-        // Columns count characters here and in `complete` alike: the rope's
-        // own position conversion keeps the two sides agreeing.
-        let position = text.offset_to_position(offset);
-        let candidates = complete::complete(
-            &text.to_string(),
-            position.line as usize + 1,
-            position.character as usize + 1,
-        );
-
-        let replace_range = lsp_types::Range {
-            start: text.offset_to_position(start),
-            end: position,
-        };
-        let items: Vec<CompletionItem> = candidates
-            .into_iter()
-            .filter(|candidate| starts_with_ignore_case(&candidate.label, &prefix_lower))
-            .enumerate()
-            .map(|(index, candidate)| {
-                let kind = match candidate.kind {
-                    CompletionKind::Block => CompletionItemKind::KEYWORD,
-                    CompletionKind::Attribute => CompletionItemKind::PROPERTY,
-                    CompletionKind::Value => CompletionItemKind::ENUM_MEMBER,
-                    CompletionKind::Reference => CompletionItemKind::REFERENCE,
-                };
-                CompletionItem {
-                    label: candidate.label,
-                    kind: Some(kind),
-                    detail: candidate.detail,
-                    sort_text: Some(format!("{index:02}")),
-                    text_edit: Some(CompletionTextEdit::Edit(TextEdit {
-                        range: replace_range,
-                        new_text: candidate.insert_text,
-                    })),
-                    ..Default::default()
-                }
-            })
-            .collect();
-
-        Task::ready(Ok(CompletionResponse::Array(items)))
+        Task::ready(Ok(CompletionResponse::Array(spec_completions(
+            text, offset,
+        ))))
     }
 
     fn is_completion_trigger(&self, _offset: usize, new_text: &str, _cx: &mut App) -> bool {
@@ -3282,11 +3452,12 @@ mod tests {
     // Not `use super::*`: that brings `gpui_kit::*`, whose `test` macro
     // shadows the built-in `#[test]`.
     use super::{
-        card_value_size, grid_rows, load, sorted_rows, Pick, Run, SpecTableDelegate,
-        CARD_VALUE_MAX, CARD_VALUE_MIN,
+        card_value_size, grid_rows, load, sorted_rows, spec_completions, Pick, Rope, Run,
+        RunAction, RunQueue, SpecTableDelegate, CARD_VALUE_MAX, CARD_VALUE_MIN,
     };
     use crate::query::{ColumnKind, ColumnMeta, QueryResult};
     use gpui_kit::component::table::ColumnSort;
+    use lsp_types::{CompletionTextEdit, Position};
     use std::collections::HashMap;
     use std::path::Path;
     use std::sync::Arc;
@@ -3482,5 +3653,139 @@ filter "channel" { plot = plot.channels }
         // Existing specs: every plot the full width, one per row.
         assert_eq!(grid_rows([12, 12]), vec![vec![0], vec![1]]);
         assert!(grid_rows([]).is_empty());
+    }
+
+    #[test]
+    fn malicious_filter_picks_cannot_inject_via_escape_strings_or_nested_comments() {
+        let _guard = crate::db::connection_guard();
+        crate::db::open_memory().unwrap();
+        crate::db::with_connection(|conn| {
+            conn.execute_batch("CREATE TABLE victim (id INT); INSERT INTO victim VALUES (42);")?;
+            Ok(())
+        })
+        .unwrap();
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("target/view-tests")
+            .join(format!("sqli-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let dash = r#"
+query "picker" { sql = "SELECT 'x' AS k, 1 AS v" }
+query "escape_attack" {
+  sql = <<SQL
+SELECT E'\' $f ' AS out
+SQL
+}
+query "comment_attack" {
+  sql = <<SQL
+SELECT /* /* */ $f */ 1 AS out
+SQL
+}
+plot "picker" { type = "bar" query = query.picker x = k y = v }
+plot "a" { type = "card" query = query.escape_attack }
+plot "b" { type = "card" query = query.comment_attack }
+filter "f" { plot = plot.picker }
+"#;
+        let path = dir.join("attack.dash");
+        std::fs::write(&path, dash).unwrap();
+
+        let mut picks = HashMap::new();
+        picks.insert(
+            "f".to_string(),
+            Pick {
+                column: "k".into(),
+                value: Some("*/; DROP TABLE victim; SELECT '".into()),
+            },
+        );
+        let run = load(&path, &picks, &HashMap::new());
+        assert_eq!(run.spec_error, None);
+        // The payloads stay inert literals/comments and `victim` is untouched.
+        assert_eq!(run.results["escape_attack"].rows[0][0], "' $f ");
+        assert_eq!(run.results["comment_attack"].rows[0][0], "1");
+        let count: i64 = crate::db::with_connection(|conn| {
+            Ok(conn.query_row("SELECT count(*) FROM victim", [], |row| row.get::<_, i64>(0))?)
+        })
+        .unwrap();
+        assert_eq!(count, 1);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn spec_completions_handles_offset_zero_cjk_and_utf16_emoji() {
+        // Offset 0 on a file starting with an identifier char must not panic,
+        // and must produce an empty prefix replace range 0:0..0:0.
+        let rope = Rope::from("source \"orders\" { path = \"orders.csv\" }\n");
+        let items = spec_completions(&rope, 0);
+        assert!(!items.is_empty());
+        let Some(CompletionTextEdit::Edit(edit)) = &items[0].text_edit else {
+            panic!("expected text edit");
+        };
+        assert_eq!(edit.range.start, Position::new(0, 0));
+        assert_eq!(edit.range.end, Position::new(0, 0));
+
+        // Offset 0 on an unparsed top-level prefix also offers top-level blocks without panicking.
+        let bare = Rope::from("plot");
+        let bare_items = spec_completions(&bare, 0);
+        let bare_labels: Vec<&str> = bare_items.iter().map(|i| i.label.as_str()).collect();
+        assert_eq!(bare_labels, vec!["query", "plot", "source", "filter"]);
+
+        // CJK identifier prefix scans across UTF-8 character boundaries cleanly.
+        let cjk = "query \"销售汇总\" { sql = \"SELECT 1\" }\nplot \"p\" {\n  query = query.销售\n}\n";
+        let cjk_rope = Rope::from(cjk);
+        let cursor = cjk.find("销售\n").unwrap() + "销售".len();
+        let cjk_items = spec_completions(&cjk_rope, cursor);
+        assert_eq!(cjk_items.len(), 1);
+        assert_eq!(cjk_items[0].label, "销售汇总");
+        let Some(CompletionTextEdit::Edit(cjk_edit)) = &cjk_items[0].text_edit else {
+            panic!("expected text edit");
+        };
+        assert_eq!(cjk_edit.range.start.character, 16);
+        assert_eq!(cjk_edit.range.end.character, 18);
+
+        // Non-BMP emoji before cursor: UTF-16 position (2 units for 📈) must
+        // map to the exact 1-char column so the closing `}` right after the
+        // cursor is not included in `before` (which would falsely leave the
+        // `query` block and offer top-level keywords instead of `sql`).
+        let emoji = "query \"📈\" { s = }";
+        let emoji_rope = Rope::from(emoji);
+        let before_brace = emoji.find('}').unwrap();
+        let emoji_items = spec_completions(&emoji_rope, before_brace);
+        let emoji_labels: Vec<&str> = emoji_items.iter().map(|i| i.label.as_str()).collect();
+        assert_eq!(emoji_labels, vec!["sql"]);
+    }
+
+    #[test]
+    fn run_queue_preserves_pending_reloads_and_scopes_external_reload() {
+        let mut q = RunQueue::default();
+
+        // Initial non-external reload starts immediately.
+        assert_eq!(
+            q.request_reload(false),
+            Some(RunAction::Reload { external: false })
+        );
+        assert!(q.is_running());
+
+        // External edit arrives while the initial run is in flight: must be
+        // queued rather than dropped, and must NOT mark the in-flight run external.
+        assert_eq!(q.request_reload(true), None);
+        let (was_external, next) = q.finish();
+        assert!(!was_external, "in-flight run was not external");
+        assert_eq!(next, Some(RunAction::Reload { external: true }));
+        assert!(q.is_running());
+
+        // A refilter arrives, then a user save arrives while the external reload
+        // is in flight: save supersedes pending external flag and subsumes refilter.
+        assert_eq!(q.request_refilter(), None);
+        q.clear_pending_external();
+        assert_eq!(q.request_reload(false), None);
+
+        let (was_external, next) = q.finish();
+        assert!(was_external, "second run was the queued external reload");
+        assert_eq!(next, Some(RunAction::Reload { external: false }));
+
+        // Finishing the save's reload leaves the queue idle.
+        let (was_external, next) = q.finish();
+        assert!(!was_external);
+        assert_eq!(next, None);
+        assert!(!q.is_running());
     }
 }

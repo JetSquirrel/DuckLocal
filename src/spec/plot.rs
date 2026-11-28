@@ -110,11 +110,31 @@ fn nice_ticks_over(min: f64, max: f64, count: usize) -> Vec<f64> {
     if !(min.is_finite() && max.is_finite()) {
         return vec![0.];
     }
-    if max - min <= 0. {
+    if max <= min {
         return vec![min];
     }
-    let rough = (max - min) / count.max(1) as f64;
+    let fallback = || {
+        if min < 0. && max > 0. {
+            vec![min, 0., max]
+        } else {
+            vec![min, max]
+        }
+    };
+    let n = count.max(1) as f64;
+    // Avoid `max - min` overflowing to `+Inf` on huge opposite-sign ranges.
+    let diff = max - min;
+    let rough = if diff.is_finite() {
+        diff / n
+    } else {
+        (max / n) - (min / n)
+    };
+    if !rough.is_finite() || rough <= 0. {
+        return fallback();
+    }
     let power = 10f64.powf(rough.log10().floor());
+    if !power.is_finite() || power <= 0. {
+        return fallback();
+    }
     // The multiple whose step count lands nearest `count`, as d3 picks it:
     // the cut-offs are the geometric means between 1, 2, 5 and 10.
     let error = rough / power;
@@ -128,18 +148,40 @@ fn nice_ticks_over(min: f64, max: f64, count: usize) -> Vec<f64> {
         1.
     };
     let step = multiple * power;
-    let first = (min / step).floor() as i64;
-    let last = (max / step).ceil() as i64;
+    if !step.is_finite() || step <= 0. {
+        return fallback();
+    }
+    let first_f = (min / step).floor();
+    let last_f = (max / step).ceil();
+    if !first_f.is_finite() || !last_f.is_finite() {
+        return fallback();
+    }
+    const MAX_INDEX: f64 = (1i64 << 62) as f64;
+    let max_ticks = count.saturating_mul(4).clamp(64, 10_000) as f64;
+    let span_steps = last_f - first_f;
+    if !(0.0..=max_ticks).contains(&span_steps)
+        || first_f < -MAX_INDEX
+        || last_f > MAX_INDEX
+    {
+        return fallback();
+    }
+    let first = first_f as i64;
+    let last = last_f as i64;
     // Below one, divide by the power's inverse rather than multiply by the
-    // power: 3 × 0.2 is 0.6000000000000001, 6 / 10 is 0.6.
-    let tick = |k: i64| {
-        if power >= 1. {
-            k as f64 * step
-        } else {
-            k as f64 * multiple / (1. / power).round()
-        }
+    // power: 3 × 0.2 is 0.6000000000000001, 6 / 10 is 0.6. Guard `1. / power`
+    // against overflow when `power < 1e-308`.
+    let inv_power = (power < 1.)
+        .then(|| (1. / power).round())
+        .filter(|inv| inv.is_finite() && *inv > 0.);
+    let tick = |k: i64| match inv_power {
+        Some(inv) => k as f64 * multiple / inv,
+        None => k as f64 * step,
     };
-    (first..=last).map(tick).collect()
+    let ticks: Vec<f64> = (first..=last).map(tick).collect();
+    if ticks.is_empty() || !ticks.iter().all(|t| t.is_finite()) {
+        return fallback();
+    }
+    ticks
 }
 
 /// An x label as the axis shows it: a date whose year every band shares
@@ -1172,8 +1214,8 @@ mod tests {
     // Deliberately not `use super::*`: that pulls in `gpui_kit::*`, whose
     // `test` macro shadows the built-in `#[test]`.
     use super::{
-        axis_label, group_slot, labeled, nice_ticks, one_year, point_label_align, value_ticks,
-        x_label_count, x_label_count_in, GroupedBars, Layout, GROUP_GAP,
+        axis_label, group_slot, labeled, nice_ticks, nice_ticks_over, one_year, point_label_align,
+        value_ticks, x_label_count, x_label_count_in, GroupedBars, Layout, GROUP_GAP,
     };
     use crate::spec::prepare::PlotPoint;
     use gpui_kit::{point, px, size, Bounds, SharedString, TextAlign};
@@ -1334,6 +1376,39 @@ mod tests {
         // Nothing to span: a single tick at zero.
         assert_eq!(nice_ticks(0., 0., 4), vec![0.]);
         assert_eq!(nice_ticks(0., f64::NAN, 4), vec![0.]);
+    }
+
+    #[test]
+    fn nice_ticks_over_guards_extreme_and_non_finite_ranges() {
+        // Subnormal spans where `rough` or `power` underflows to 0.0 must not OOM.
+        let subnormal = nice_ticks_over(0.0, 5e-324, 4);
+        assert_eq!(subnormal, vec![0.0, 5e-324]);
+        let subnormal_power = nice_ticks_over(0.0, 1e-320, 4);
+        assert!(subnormal_power.len() <= 16);
+        assert!(subnormal_power.iter().all(|t| t.is_finite()));
+
+        // Tiny normal/subnormal spans where `1. / power` overflows must keep distinct ticks.
+        let tiny = nice_ticks_over(0.0, 1e-309, 4);
+        assert!(tiny.len() >= 2 && tiny.len() <= 16, "{tiny:?}");
+        assert!(tiny.iter().all(|t| t.is_finite()), "{tiny:?}");
+        assert!(tiny.last().unwrap() > &0.0, "{tiny:?}");
+
+        // Huge finite spans where `max - min` overflows to +Inf must stay finite (never NaN).
+        let huge = nice_ticks_over(-1e308, 1e308, 4);
+        assert!(huge.len() >= 2 && huge.len() <= 16, "{huge:?}");
+        assert!(huge.iter().all(|t| t.is_finite()), "{huge:?}");
+
+        let extreme = nice_ticks_over(-f64::MAX, f64::MAX, 1);
+        assert_eq!(extreme, vec![-f64::MAX, 0.0, f64::MAX]);
+
+        let tick_overflow = nice_ticks_over(-1.7e308, 1.7e308, 4);
+        assert!(tick_overflow.len() >= 2 && tick_overflow.len() <= 16);
+        assert!(tick_overflow.iter().all(|t| t.is_finite()));
+
+        // NaN and Inf return a safe single zero tick.
+        assert_eq!(nice_ticks_over(f64::NAN, 1.0, 4), vec![0.0]);
+        assert_eq!(nice_ticks_over(0.0, f64::INFINITY, 4), vec![0.0]);
+        assert_eq!(nice_ticks_over(f64::NEG_INFINITY, f64::INFINITY, 4), vec![0.0]);
     }
 
     #[test]

@@ -47,7 +47,9 @@ pub mod watch;
 mod wheel;
 
 use std::ffi::OsString;
-use std::path::PathBuf;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde_json::json;
 
@@ -383,25 +385,105 @@ pub fn check(args: &[OsString]) -> Result<String, CliError> {
     .to_string())
 }
 
-/// A dashboard query's SQL, checked without running it: exactly one statement,
-/// and one that only reads. A `.dash` file is something people send each
-/// other, and the view runs its queries on open, on every change to the file
-/// and on every launch that restores the tab — a `DROP`, `COPY … TO` or
-/// `ATTACH` in it would run on the user's live connection before any plot
-/// could say "not rows".
-///
-/// "Only reads" is DuckDB's own judgement, not a keyword list:
-/// `json_serialize_sql` serializes SELECT statements (CTEs, `FROM`-first,
-/// `VALUES`, `TABLE`, `SHOW`, `DESCRIBE`, `SUMMARIZE` included) and refuses
-/// everything else. Its one false refusal is `PIVOT`/`UNPIVOT`, which cannot
-/// carry a write, so a statement led by either is let through.
-pub(crate) fn validate_query_sql(sql: &str) -> Result<(), String> {
-    // Judged with nothing picked: a `$name` is a predicate, and what a pick
-    // puts there is a comparison with a quoted literal (see `filter`).
-    let sql = &filter::neutral(sql);
+/// Write `contents` to `path` atomically via a sibling temporary file and
+/// rename, so readers never observe a truncated file and a mid-write failure
+/// leaves any existing file untouched.
+pub(crate) fn write_atomic(path: &Path, contents: &[u8]) -> std::io::Result<()> {
+    static NEXT_TMP: AtomicU64 = AtomicU64::new(0);
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let base_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("file");
+    let pid = std::process::id();
+
+    let (tmp_path, mut file) = loop {
+        let seq = NEXT_TMP.fetch_add(1, Ordering::Relaxed);
+        let candidate = parent.join(format!(".{base_name}.tmp.{pid}.{seq}"));
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(file) => break (candidate, file),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(err),
+        }
+    };
+
+    let write_res = (|| -> std::io::Result<()> {
+        file.write_all(contents)?;
+        file.sync_all()?;
+        Ok(())
+    })();
+    drop(file);
+    if let Err(err) = write_res {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+
+    // On Windows, a transient reader/AV lock can briefly return
+    // PermissionDenied when replacing an existing file; retry a few times
+    // before giving up.
+    let mut attempt = 0u32;
+    loop {
+        match std::fs::rename(&tmp_path, path) {
+            Ok(()) => return Ok(()),
+            Err(err)
+                if cfg!(windows)
+                    && err.kind() == std::io::ErrorKind::PermissionDenied
+                    && attempt < 5 =>
+            {
+                attempt += 1;
+                std::thread::sleep(std::time::Duration::from_millis(5 * u64::from(attempt)));
+            }
+            Err(err) => {
+                let _ = std::fs::remove_file(&tmp_path);
+                return Err(err);
+            }
+        }
+    }
+}
+
+/// Skip leading whitespace, `--` line comments, and nested `/* ... */` block
+/// comments so leading-keyword checks see the first SQL token.
+fn skip_leading_sql_comments(sql: &str) -> &str {
+    let bytes = sql.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i].is_ascii_whitespace() {
+            i += 1;
+        } else if bytes[i] == b'-' && bytes.get(i + 1) == Some(&b'-') {
+            i = sql[i..].find('\n').map_or(bytes.len(), |end| i + end + 1);
+        } else if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*') {
+            let mut depth = 1usize;
+            i += 2;
+            while i < bytes.len() && depth > 0 {
+                if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*') {
+                    depth += 1;
+                    i += 2;
+                } else if bytes[i] == b'*' && bytes.get(i + 1) == Some(&b'/') {
+                    depth -= 1;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+        } else {
+            break;
+        }
+    }
+    &sql[i..]
+}
+
+/// Validate final executable SQL (after any filter substitution) without
+/// running it: exactly one statement, and one that only reads.
+pub(crate) fn validate_readonly_sql(sql: &str) -> Result<(), String> {
     crate::cli::validate_sql(sql).map_err(|error| error.message().to_string())?;
-    let leading = sql
-        .trim_start()
+    let leading = skip_leading_sql_comments(sql)
         .split(|c: char| !c.is_ascii_alphabetic())
         .next()
         .unwrap_or("")
@@ -426,6 +508,24 @@ pub(crate) fn validate_query_sql(sql: &str) -> Result<(), String> {
             .to_string());
     }
     Ok(())
+}
+
+/// A dashboard query's SQL, checked without running it: exactly one statement,
+/// and one that only reads. A `.dash` file is something people send each
+/// other, and the view runs its queries on open, on every change to the file
+/// and on every launch that restores the tab — a `DROP`, `COPY … TO` or
+/// `ATTACH` in it would run on the user's live connection before any plot
+/// could say "not rows".
+///
+/// "Only reads" is DuckDB's own judgement, not a keyword list:
+/// `json_serialize_sql` serializes SELECT statements (CTEs, `FROM`-first,
+/// `VALUES`, `TABLE`, `SHOW`, `DESCRIBE`, `SUMMARIZE` included) and refuses
+/// everything else. Its one false refusal is `PIVOT`/`UNPIVOT`, which cannot
+/// carry a write, so a statement led by either is let through.
+pub(crate) fn validate_query_sql(sql: &str) -> Result<(), String> {
+    // Judged with nothing picked: a `$name` is a predicate, and what a pick
+    // puts there is a comparison with a quoted literal (see `filter`).
+    validate_readonly_sql(&filter::neutral(sql))
 }
 
 /// Whether DuckDB refused a query for naming a table or view it does not
@@ -476,7 +576,7 @@ fn unpickable(
             &query.sql,
             &std::collections::HashMap::from([(name.clone(), pick)]),
         );
-        if let Err(error) = bind(&sql) {
+        if let Err(error) = validate_readonly_sql(&sql).and_then(|()| bind(&sql)) {
             let reason = error.lines().next().unwrap_or_default().to_string();
             problems.push(format!(
                 "${name} compares {:?}, picked on plot {:?}, and this query has \
@@ -528,7 +628,7 @@ fn spec_error_all(file: &str, diagnostics: Vec<model::Diagnostic>) -> CliError {
 
 #[cfg(test)]
 mod tests {
-    use super::{model, unpickable, validate_query_sql};
+    use super::{model, unpickable, validate_query_sql, validate_readonly_sql, write_atomic};
 
     #[test]
     fn a_filter_column_the_narrowed_query_lacks_is_caught_before_a_click() {
@@ -610,6 +710,38 @@ plot "daily" {
             "SELECT 1; DROP TABLE orders",
         ] {
             assert!(validate_query_sql(sql).is_err(), "{sql}");
+            assert!(validate_readonly_sql(sql).is_err(), "{sql}");
         }
+        // Leading comments before PIVOT are allowed.
+        assert!(
+            validate_query_sql("-- comment\n/* /* nested */ */\nPIVOT (SELECT 1 AS a, 2 AS b) ON a IN (1) USING sum(b)")
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn write_atomic_creates_and_replaces_without_leaving_temp_files() {
+        let dir = std::env::temp_dir().join(format!(
+            "ducklocal_atomic_{}_{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("board.dash");
+
+        write_atomic(&target, b"first version").unwrap();
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "first version");
+
+        write_atomic(&target, b"second version").unwrap();
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "second version");
+
+        let entries: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(entries, vec!["board.dash"]);
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

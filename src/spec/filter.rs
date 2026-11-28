@@ -72,8 +72,33 @@ pub(crate) fn placeholders(sql: &str) -> Vec<Placeholder> {
     let mut found = Vec::new();
     let mut i = 0;
     let ident = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    let is_word_char = |b: u8| ident(b) || b == b'$' || b >= 0x80;
     while i < bytes.len() {
         match bytes[i] {
+            // DuckDB / PostgreSQL escape string literal: `E'...'` or `e'...'`,
+            // where `\'`, `\\`, and `''` stay inside the literal. Only matches
+            // when `E`/`e` is not the tail of an identifier.
+            b'E' | b'e'
+                if bytes.get(i + 1) == Some(&b'\'')
+                    && (i == 0 || !is_word_char(bytes[i - 1])) =>
+            {
+                i += 2;
+                while i < bytes.len() {
+                    if bytes[i] == b'\\' {
+                        i = (i + 2).min(bytes.len());
+                        continue;
+                    }
+                    if bytes[i] == b'\'' {
+                        if bytes.get(i + 1) == Some(&b'\'') {
+                            i += 2;
+                            continue;
+                        }
+                        i += 1;
+                        break;
+                    }
+                    i += 1;
+                }
+            }
             quote @ (b'\'' | b'"') => {
                 // A doubled quote inside is an escaped one; either way the
                 // scan resumes after the closing quote.
@@ -84,19 +109,30 @@ pub(crate) fn placeholders(sql: &str) -> Vec<Placeholder> {
                             i += 2;
                             continue;
                         }
+                        i += 1;
                         break;
                     }
                     i += 1;
                 }
-                i += 1;
             }
             b'-' if bytes.get(i + 1) == Some(&b'-') => {
                 i = sql[i..].find('\n').map_or(bytes.len(), |end| i + end + 1);
             }
             b'/' if bytes.get(i + 1) == Some(&b'*') => {
-                i = sql[i + 2..]
-                    .find("*/")
-                    .map_or(bytes.len(), |end| i + 2 + end + 2);
+                // DuckDB / PostgreSQL block comments nest: `/* /* ... */ */`.
+                let mut depth = 1usize;
+                i += 2;
+                while i < bytes.len() && depth > 0 {
+                    if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*') {
+                        depth += 1;
+                        i += 2;
+                    } else if bytes[i] == b'*' && bytes.get(i + 1) == Some(&b'/') {
+                        depth -= 1;
+                        i += 2;
+                    } else {
+                        i += 1;
+                    }
+                }
             }
             b'$' => {
                 let start = i;
@@ -202,8 +238,40 @@ mod tests {
     #[test]
     fn an_unterminated_string_ends_the_scan_without_panicking() {
         assert!(names("SELECT 'open $x").is_empty());
+        assert!(names("SELECT E'open \\' $x").is_empty());
+        assert!(names("SELECT E'trailing \\").is_empty());
         assert!(names("SELECT /* open $x").is_empty());
+        assert!(names("SELECT /* /* nested */ open $x").is_empty());
         assert!(names("SELECT $$ open $x").is_empty());
         assert_eq!(names("SELECT $x"), ["x"]);
+    }
+
+    #[test]
+    fn escape_strings_and_nested_block_comments_do_not_leak_placeholders() {
+        // Attack payload: `$f` inside DuckDB `E'...'` after `\'` must stay literal.
+        assert!(names(r"SELECT E'\' $f '").is_empty());
+        assert!(names(r"SELECT e'\' $f '").is_empty());
+        // Escaped backslash before closing quote ends the literal; `$f` after it IS real.
+        assert_eq!(names(r"SELECT E'\\' WHERE $f"), ["f"]);
+        assert_eq!(names(r"SELECT e'it\'s $no' WHERE $yes"), ["yes"]);
+        assert_eq!(names(r"SELECT E'it''s $no' WHERE $yes"), ["yes"]);
+        // Attack payload: `$f` inside nested block comment must stay commented out.
+        assert!(names("SELECT /* /* */ $f */ 1").is_empty());
+        assert!(names("SELECT /* /* /* */ */ $f */ 1").is_empty());
+        assert_eq!(names("SELECT /* /* $no */ $still_no */ 1 WHERE $yes"), ["yes"]);
+
+        // Applying a malicious pick must leave both payloads completely untouched.
+        let mut picks = HashMap::new();
+        picks.insert(
+            "f".to_string(),
+            Pick {
+                column: "x".into(),
+                value: Some("'; DROP TABLE victim; SELECT '".into()),
+            },
+        );
+        let escape_payload = r"SELECT E'\' $f '";
+        assert_eq!(apply(escape_payload, &picks), escape_payload);
+        let comment_payload = "SELECT /* /* */ $f */ 1";
+        assert_eq!(apply(comment_payload, &picks), comment_payload);
     }
 }
