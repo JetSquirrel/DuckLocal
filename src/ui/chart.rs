@@ -62,7 +62,10 @@ impl ChartKind {
 #[derive(Debug)]
 pub struct PieSlice {
     name: SharedString,
+    /// Finite proportional weight passed to GPUI's `f32`-based `PieChart`.
     value: f32,
+    /// Original finite `f64` amount for totals, shares, and tooltips.
+    amount: f64,
     /// Palette slot; `None` for the folded "other" slice.
     slot: Option<usize>,
 }
@@ -78,7 +81,7 @@ impl PieSlice {
     }
 
     pub(crate) fn amount(&self) -> f64 {
-        self.value as f64
+        self.amount
     }
 }
 
@@ -545,14 +548,19 @@ impl ChartData {
 }
 
 /// The first series as pie slices, largest first, the smallest folded into
-/// "other" past `MAX_SLICES`; plus how many rows had no positive value.
+/// "other" past `MAX_SLICES`; plus how many rows had no finite positive value.
 pub(crate) fn pie_slices(rows: &[Arc<PlotPoint>]) -> (Vec<Arc<PieSlice>>, usize) {
     let mut positive: Vec<(SharedString, f64)> = rows
         .iter()
-        .filter(|r| r.values[0] > 0.)
-        .map(|r| (r.band.clone(), r.values[0]))
+        .filter_map(|r| {
+            let v = *r.values.first()?;
+            (v.is_finite() && v > 0.).then(|| (r.band.clone(), v))
+        })
         .collect();
     let skipped = rows.len() - positive.len();
+    if positive.is_empty() {
+        return (Vec::new(), skipped);
+    }
     positive.sort_by(|a, b| b.1.total_cmp(&a.1));
     let folded = positive.len() > MAX_SLICES;
     let kept = if folded {
@@ -560,23 +568,49 @@ pub(crate) fn pie_slices(rows: &[Arc<PlotPoint>]) -> (Vec<Arc<PieSlice>>, usize)
     } else {
         positive.len()
     };
-    let rest: f64 = positive[kept..].iter().map(|(_, v)| v).sum();
+    let largest = positive[0].1;
+    let rest_ratio: f64 = positive[kept..].iter().map(|(_, v)| v / largest).sum();
+    let raw_rest = rest_ratio * largest;
+    let rest = if raw_rest.is_finite() {
+        raw_rest
+    } else {
+        f64::MAX
+    };
+    let total_f64: f64 = positive[..kept].iter().map(|(_, v)| *v).sum::<f64>()
+        + if folded { raw_rest } else { 0. };
+    // Keep exact f32 values when the sum fits comfortably in f32; otherwise
+    // scale proportionally so `PieChart` never receives `f32::INFINITY`.
+    let fits_f32 = total_f64.is_finite() && total_f64 <= f32::MAX as f64 * 0.5;
+    let to_f32 = |v: f64| -> f32 {
+        if fits_f32 {
+            v as f32
+        } else {
+            ((v / largest) * 1e6) as f32
+        }
+    };
     let mut slices: Vec<Arc<PieSlice>> = positive
         .into_iter()
         .take(kept)
         .enumerate()
-        .map(|(slot, (name, value))| {
+        .map(|(slot, (name, amount))| {
             Arc::new(PieSlice {
                 name,
-                value: value as f32,
+                value: to_f32(amount),
+                amount,
                 slot: Some(slot),
             })
         })
         .collect();
     if folded {
+        let rest_f32 = if fits_f32 {
+            rest as f32
+        } else {
+            (rest_ratio * 1e6) as f32
+        };
         slices.push(Arc::new(PieSlice {
             name: tr("chart.map.other").into(),
-            value: rest as f32,
+            value: rest_f32,
+            amount: rest,
             slot: None,
         }));
     }
@@ -586,6 +620,8 @@ pub(crate) fn pie_slices(rows: &[Arc<PlotPoint>]) -> (Vec<Arc<PieSlice>>, usize)
 /// Merge consecutive points into at most `max_points` buckets, averaging each
 /// series within a bucket. All series share the x axis, so they must share
 /// bucket boundaries; the bucket keeps the first point's band and source index.
+/// Non-finite values are skipped rather than poisoning their bucket, and a
+/// running mean avoids sum overflow on huge finite values.
 fn bucket_average(
     rows: Vec<(usize, SharedString, Vec<f64>)>,
     max_points: usize,
@@ -597,29 +633,38 @@ fn bucket_average(
     rows.chunks(bucket_size)
         .map(|bucket| {
             let (ix, band, first) = &bucket[0];
-            let mut sums = vec![0.0; first.len()];
+            let mut means = vec![0.0; first.len()];
+            let mut counts = vec![0usize; first.len()];
             for (_, _, values) in bucket {
-                for (sum, value) in sums.iter_mut().zip(values) {
-                    *sum += value;
+                for ((mean, count), &value) in
+                    means.iter_mut().zip(&mut counts).zip(values)
+                {
+                    if value.is_finite() {
+                        *count += 1;
+                        let delta = value - *mean;
+                        if delta.is_finite() {
+                            *mean += delta / (*count as f64);
+                        } else {
+                            *mean = *mean * ((*count - 1) as f64 / *count as f64)
+                                + value / (*count as f64);
+                        }
+                    }
                 }
             }
-            let n = bucket.len() as f64;
-            for sum in sums.iter_mut() {
-                *sum /= n;
-            }
-            (*ix, band.clone(), sums)
+            (*ix, band.clone(), means)
         })
         .collect()
 }
 
-/// Parse a rendered cell back to a number, tolerating thousands separators.
-/// Avoids allocating unless the cell actually contains one.
+/// Parse a rendered cell back to a finite number, tolerating thousands
+/// separators. Avoids allocating unless the cell actually contains one.
 pub(crate) fn parse_number(cell: &str) -> Option<f64> {
-    if cell.contains(',') {
-        cell.replace(',', "").parse().ok()
+    let value: f64 = if cell.contains(',') {
+        cell.replace(',', "").parse().ok()?
     } else {
-        cell.parse().ok()
-    }
+        cell.parse().ok()?
+    };
+    value.is_finite().then_some(value)
 }
 
 #[derive(IntoElement)]
@@ -950,11 +995,18 @@ pub(crate) fn pie_parts(
         Some(name) if *name != slice.name => color(slice).opacity(UNPICKED_SLICE),
         _ => color(slice),
     };
-    let total: f64 = slices.iter().map(|s| s.value as f64).sum();
+    let total: f64 = slices.iter().map(|s| s.amount()).sum();
+    let weight_total: f64 = slices.iter().map(|s| s.value as f64).sum();
     let legend = slices
         .iter()
         .map(|s| {
-            let share = s.value as f64 / total * 100.;
+            let share = if total.is_finite() && total > 0. {
+                s.amount() / total * 100.
+            } else if weight_total.is_finite() && weight_total > 0. {
+                s.value as f64 / weight_total * 100.
+            } else {
+                0.
+            };
             // A real slice too thin for one decimal is not nothing.
             let share = if share > 0. && share < 0.05 {
                 "<0.1%".to_string()
@@ -980,8 +1032,8 @@ pub(crate) fn pie_parts(
     }
     let chart = chart
         .tooltip_name(|s: &Arc<PieSlice>| s.name.clone())
-        .tooltip_value(move |_: &Arc<PieSlice>, value: f32, share: f32| {
-            format!("{} ({share:.1}%)", full_text(format, value as f64)).into()
+        .tooltip_value(move |slice: &Arc<PieSlice>, _: f32, share: f32| {
+            format!("{} ({share:.1}%)", full_text(format, slice.amount())).into()
         })
         .name(series)
         .id(id)
@@ -1051,7 +1103,10 @@ fn empty_chart_state(message: &str, hints: &[String], cx: &App) -> AnyElement {
 /// An axis's tick labels, in one unit: the largest tick picks K or M for
 /// all of them, so an axis reads `14K 12K 10K 8K`, not `14K 12K 10K 8000`.
 pub(crate) fn format_ticks(ticks: &[f64]) -> Vec<String> {
-    let largest = ticks.iter().fold(0f64, |most, t| most.max(t.abs()));
+    let largest = ticks
+        .iter()
+        .filter(|t| t.is_finite())
+        .fold(0f64, |most, t| most.max(t.abs()));
     let (divisor, suffix) = if largest >= 1_000_000.0 {
         (1_000_000.0, "M")
     } else if largest >= 10_000.0 {
@@ -1062,6 +1117,9 @@ pub(crate) fn format_ticks(ticks: &[f64]) -> Vec<String> {
     ticks
         .iter()
         .map(|t| {
+            if !t.is_finite() {
+                return "—".to_string();
+            }
             let scaled = t / divisor;
             if scaled == 0. {
                 "0".to_string()
@@ -1075,6 +1133,9 @@ pub(crate) fn format_ticks(ticks: &[f64]) -> Vec<String> {
 }
 
 pub(crate) fn format_value(value: f64) -> String {
+    if !value.is_finite() {
+        return "—".to_string();
+    }
     if value.abs() >= 1_000_000.0 {
         format!("{:.1}M", value / 1_000_000.0)
     } else if value.abs() >= 10_000.0 {
@@ -1300,17 +1361,89 @@ mod tests {
                 vec!["invalid".into(), "text".into()],
                 vec!["second".into(), "2".into()],
                 vec!["infinite".into(), "inf".into()],
+                vec!["nan".into(), "NaN".into()],
             ],
             elapsed_ms: 0,
             truncated: false,
         };
         let (rows, count) = super::collect_plot_rows(&result, &[1], 1);
-        // parse_number accepts infinity, as the existing chart path does.
-        assert_eq!(count, 3);
+        // Non-finite numbers (`inf`, `NaN`) are rejected alongside NULL/text.
+        assert_eq!(count, 2);
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].0, 2);
         assert_eq!(rows[0].1, "first");
         assert_eq!(rows[0].2, vec![1.]);
+    }
+
+    #[test]
+    fn non_finite_numbers_are_rejected_and_guarded() {
+        assert_eq!(parse_number("NaN"), None);
+        assert_eq!(parse_number("nan"), None);
+        assert_eq!(parse_number("inf"), None);
+        assert_eq!(parse_number("-inf"), None);
+        assert_eq!(parse_number("Infinity"), None);
+        assert_eq!(parse_number("-Infinity"), None);
+        assert_eq!(super::format_value(f64::NAN), "—");
+        assert_eq!(super::format_value(f64::INFINITY), "—");
+        assert_eq!(
+            format_ticks(&[0., f64::NAN, 10_000.]),
+            ["0", "—", "10K"]
+        );
+
+        // bucket_average skips NaN/Inf instead of poisoning the bucket.
+        let averaged = super::bucket_average(
+            vec![
+                (0, "a".into(), vec![1.0, 1e308]),
+                (1, "b".into(), vec![f64::NAN, 1e308]),
+                (2, "c".into(), vec![3.0, f64::INFINITY]),
+                (3, "d".into(), vec![f64::NEG_INFINITY, 1e308]),
+            ],
+            2,
+        );
+        assert_eq!(averaged.len(), 2);
+        assert_eq!(averaged[0].2[0], 1.0);
+        assert!(averaged[0].2[1].is_finite());
+        assert_eq!(averaged[1].2[0], 3.0);
+        assert!(averaged[1].2[1].is_finite());
+
+        // pie_slices drops non-finite rows and scales > f32::MAX values safely.
+        let points = vec![
+            std::sync::Arc::new(crate::spec::prepare::PlotPoint {
+                band: "inf".into(),
+                label: "".into(),
+                present: vec![true],
+                values: vec![f64::INFINITY],
+                ix: 0,
+            }),
+            std::sync::Arc::new(crate::spec::prepare::PlotPoint {
+                band: "nan".into(),
+                label: "".into(),
+                present: vec![true],
+                values: vec![f64::NAN],
+                ix: 1,
+            }),
+            std::sync::Arc::new(crate::spec::prepare::PlotPoint {
+                band: "big".into(),
+                label: "".into(),
+                present: vec![true],
+                values: vec![2e50],
+                ix: 2,
+            }),
+            std::sync::Arc::new(crate::spec::prepare::PlotPoint {
+                band: "half".into(),
+                label: "".into(),
+                present: vec![true],
+                values: vec![1e50],
+                ix: 3,
+            }),
+        ];
+        let (slices, skipped) = super::pie_slices(&points);
+        assert_eq!(skipped, 2);
+        assert_eq!(slices.len(), 2);
+        assert!(slices.iter().all(|s| s.value().is_finite() && s.value() > 0.));
+        assert_eq!(slices[0].amount(), 2e50);
+        assert_eq!(slices[1].amount(), 1e50);
+        assert!(((slices[0].value() / slices[1].value()) - 2.0).abs() < 1e-4);
     }
 
     #[test]

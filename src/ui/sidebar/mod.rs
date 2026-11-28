@@ -31,7 +31,7 @@ use gpui_kit::component::list::ListItem;
 use gpui_kit::component::menu::{PopupMenu, PopupMenuItem};
 use gpui_kit::component::tab::{Tab, TabBar};
 use gpui_kit::component::tooltip::Tooltip;
-use gpui_kit::component::tree::{tree, TreeEvent, TreeState};
+use gpui_kit::component::tree::{tree, TreeEvent, TreeItem, TreeState};
 use gpui_kit::component::{
     h_flex, v_flex, ActiveTheme, Disableable, Icon, IconName, Sizable, WindowExt,
 };
@@ -72,11 +72,18 @@ pub struct Sidebar {
     workspace: Entity<Workspace>,
     tab: SidebarTab,
     tree_state: Entity<TreeState>,
+    /// Unfiltered tree items rebuilt only when catalog/files/recents/S3/language
+    /// change, so search keystrokes filter directly without deep-cloning the catalog.
+    unfiltered_items: Vec<TreeItem>,
     node_meta: Rc<HashMap<SharedString, SchemaNodeMeta>>,
     /// S3 browse tree, present while S3 is configured.
     s3_browse: Option<S3Browse>,
+    /// Monotonic generation guarding async S3 bucket/object listings.
+    s3_gen: u64,
     /// Recently opened dashboards, shown as a clickable group.
     recents: Rc<Vec<RecentDocument>>,
+    /// Monotonic generation guarding async recent-document reloads.
+    recents_gen: u64,
     /// A schema reload is in flight; the refresh button shows loading and
     /// repeat clicks are ignored until it finishes.
     refreshing_schema: bool,
@@ -87,6 +94,8 @@ pub struct Sidebar {
     /// Narrows the schema tree to rows whose name holds the text.
     search: Entity<InputState>,
     extensions: ExtensionList,
+    /// Monotonic generation guarding async extension list fetches.
+    extensions_gen: u64,
     /// The extension an install, load or update is running for; every
     /// extension button waits while one is.
     extension_busy: Option<String>,
@@ -110,14 +119,15 @@ impl Sidebar {
         let subscriptions = vec![
             cx.subscribe(&search, |this, _, event: &InputEvent, cx| {
                 if matches!(event, InputEvent::Change) {
-                    this.rebuild_tree(cx);
+                    this.apply_search_filter(cx);
                     cx.notify();
                 }
             }),
             cx.subscribe(&state, |this, _, _: &CatalogChanged, cx| {
                 // A new connection also emits CatalogChanged; only drop the
                 // browse tree when S3 actually became unconfigured.
-                if this.state.read(cx).s3_config.is_none() {
+                if this.state.read(cx).s3_config.is_none() && this.s3_browse.is_some() {
+                    this.s3_gen = this.s3_gen.wrapping_add(1);
                     this.s3_browse = None;
                 }
                 this.rebuild_tree(cx);
@@ -127,6 +137,7 @@ impl Sidebar {
             // Another database is another engine instance, with its own
             // loaded set.
             cx.subscribe(&state, |this, _, _: &ConnectionChanged, cx| {
+                this.extensions_gen = this.extensions_gen.wrapping_add(1);
                 this.extensions = ExtensionList::NotLoaded;
                 if this.tab == SidebarTab::Extensions {
                     this.reload_extensions(cx);
@@ -137,11 +148,10 @@ impl Sidebar {
                 cx.notify();
             }),
             cx.subscribe(&state, |this, _, _: &RecentsChanged, cx| {
-                this.recents = Rc::new(crate::recents::list());
-                this.rebuild_tree(cx);
-                cx.notify();
+                this.reload_recents(cx);
             }),
             cx.subscribe(&state, |this, _, _: &S3ConfigChanged, cx| {
+                this.s3_gen = this.s3_gen.wrapping_add(1);
                 this.s3_browse = this
                     .state
                     .read(cx)
@@ -160,46 +170,81 @@ impl Sidebar {
             .s3_config
             .as_ref()
             .map(|_| S3Browse::default());
-        Self {
+        let mut this = Self {
             state,
             workspace,
             tab: SidebarTab::Schema,
             tree_state,
+            unfiltered_items: Vec::new(),
             node_meta: Rc::new(HashMap::new()),
             s3_browse,
-            recents: Rc::new(crate::recents::list()),
+            s3_gen: 0,
+            recents: Rc::new(Vec::new()),
+            recents_gen: 0,
             refreshing_schema: false,
             file_selection: FileSelection::default(),
             column_pick: ColumnPick::default(),
             search,
             extensions: ExtensionList::NotLoaded,
+            extensions_gen: 0,
             extension_busy: None,
             tree_language: crate::i18n::current(),
             _subscriptions: subscriptions,
-        }
+        };
+        this.reload_recents(cx);
+        this
+    }
+
+    /// Re-read recent dashboards off the UI thread so `history.duckdb` and
+    /// `fs::canonicalize` never block GPUI's main thread.
+    fn reload_recents(&mut self, cx: &mut Context<Self>) {
+        self.recents_gen = self.recents_gen.wrapping_add(1);
+        let generation = self.recents_gen;
+        let task = cx
+            .background_executor()
+            .spawn(async move { crate::recents::list() });
+        cx.spawn(async move |this, cx| {
+            let list = task.await;
+            this.update(cx, |this, cx| {
+                if this.recents_gen != generation || *this.recents == list {
+                    return;
+                }
+                this.recents = Rc::new(list);
+                this.rebuild_tree(cx);
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
     }
 
     fn rebuild_tree(&mut self, cx: &mut Context<Self>) {
-        let (catalog, attached_files) = {
+        let (items, meta, order) = {
             let state = self.state.read(cx);
-            (state.catalog.clone(), state.attached_files.clone())
+            let (items, meta) = build_tree_items(
+                &state.catalog,
+                &state.attached_files,
+                &self.recents,
+                self.s3_browse.as_ref(),
+            );
+            let order: Vec<i64> = state.attached_files.iter().map(|file| file.id).collect();
+            (items, meta, order)
         };
-        let (items, meta) = build_tree_items(
-            &catalog,
-            &attached_files,
-            &self.recents,
-            self.s3_browse.as_ref(),
-        );
         self.column_pick.retain(|table, name| {
             meta.values()
                 .filter_map(|meta| meta.column.as_ref())
                 .any(|column| column.table == *table && column.name == name)
         });
-        let items = filter_tree(items, &self.search.read(cx).value());
         self.node_meta = Rc::new(meta);
-        let order: Vec<i64> = attached_files.iter().map(|file| file.id).collect();
         self.file_selection.retain(&order);
         self.tree_language = crate::i18n::current();
+        self.unfiltered_items = items;
+        self.apply_search_filter(cx);
+    }
+
+    fn apply_search_filter(&mut self, cx: &mut Context<Self>) {
+        let query = self.search.read(cx).value();
+        let items = filter_tree(self.unfiltered_items.clone(), &query);
         self.tree_state.update(cx, |state, cx| {
             state.set_items(items, cx);
         });
@@ -300,11 +345,11 @@ impl Sidebar {
     fn render_history_item(
         &self,
         entry: &HistoryEntry,
+        today: &str,
         is_last: bool,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let first_line = entry.sql.lines().next().unwrap_or("").trim().to_string();
-        let today = chrono::Local::now().format("%Y-%m-%d").to_string();
         let time = match entry.started_at.split_once(' ') {
             Some((date, clock)) if date == today => clock.to_string(),
             Some((date, clock)) if date.len() >= 10 => {
@@ -636,20 +681,41 @@ impl Sidebar {
                                         })
                                         .on_click(move |_, window, cx| {
                                             let path = std::path::PathBuf::from(&doc.path);
-                                            if !path.exists() {
-                                                crate::recents::remove(&doc.path);
-                                                window.push_notification(
-                                                    trf("sidebar.recents.gone", &[&doc.title]),
-                                                    cx,
-                                                );
-                                                state.update(cx, |_, cx| {
-                                                    cx.emit(RecentsChanged);
-                                                });
-                                                return;
-                                            }
-                                            workspace.update(cx, |ws, cx| {
-                                                ws.open_dashboard(path, window, cx)
+                                            let doc_path = doc.path.clone();
+                                            let title = doc.title.clone();
+                                            let workspace = workspace.clone();
+                                            let state = state.clone();
+                                            let check = cx.background_executor().spawn(async move {
+                                                let exists = path.exists();
+                                                if !exists {
+                                                    crate::recents::remove(&doc_path);
+                                                }
+                                                (exists, path)
                                             });
+                                            window
+                                                .spawn(cx, async move |cx| {
+                                                    let (exists, path) = check.await;
+                                                    cx.update(|window, cx| {
+                                                        if !exists {
+                                                            window.push_notification(
+                                                                trf(
+                                                                    "sidebar.recents.gone",
+                                                                    &[&title],
+                                                                ),
+                                                                cx,
+                                                            );
+                                                            state.update(cx, |_, cx| {
+                                                                cx.emit(RecentsChanged);
+                                                            });
+                                                            return;
+                                                        }
+                                                        workspace.update(cx, |ws, cx| {
+                                                            ws.open_dashboard(path, window, cx)
+                                                        });
+                                                    })
+                                                    .ok();
+                                                })
+                                                .detach();
                                         })
                                 }),
                         )
@@ -769,10 +835,20 @@ impl Sidebar {
                                                     .icon(IconName::Close)
                                                     .tooltip(tr("sidebar.recent.remove"))
                                                     .on_click(move |_, _, cx| {
-                                                        crate::recents::remove(&doc.path);
-                                                        state.update(cx, |_, cx| {
-                                                            cx.emit(RecentsChanged);
-                                                        });
+                                                        let path = doc.path.clone();
+                                                        let state = state.clone();
+                                                        let task = cx
+                                                            .background_executor()
+                                                            .spawn(async move {
+                                                                crate::recents::remove(&path);
+                                                            });
+                                                        cx.spawn(async move |cx| {
+                                                            task.await;
+                                                            state.update(cx, |_, cx| {
+                                                                cx.emit(RecentsChanged);
+                                                            });
+                                                        })
+                                                        .detach();
                                                     }),
                                             )
                                         })
@@ -991,8 +1067,16 @@ impl RowMenu {
                 PopupMenuItem::new(tr("sidebar.menu.remove_recent"))
                     .icon(IconName::Close)
                     .on_click(move |_, _, cx| {
-                        crate::recents::remove(&doc.path);
-                        state.update(cx, |_, cx| cx.emit(RecentsChanged));
+                        let path = doc.path.clone();
+                        let state = state.clone();
+                        let task = cx
+                            .background_executor()
+                            .spawn(async move { crate::recents::remove(&path) });
+                        cx.spawn(async move |cx| {
+                            task.await;
+                            state.update(cx, |_, cx| cx.emit(RecentsChanged));
+                        })
+                        .detach();
                     }),
             );
         }
@@ -1119,16 +1203,118 @@ impl Render for Sidebar {
                             )
                             .into_any_element()
                     } else {
+                        let today = chrono::Local::now().format("%Y-%m-%d").to_string();
                         v_flex()
                             .id("history-list")
                             .size_full()
                             .overflow_y_scroll()
                             .children(history.iter().enumerate().map(|(ix, entry)| {
-                                self.render_history_item(entry, ix + 1 == history.len(), cx)
+                                self.render_history_item(
+                                    entry,
+                                    &today,
+                                    ix + 1 == history.len(),
+                                    cx,
+                                )
                             }))
                             .into_any_element()
                     }
                 }
             }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::rc::Rc;
+
+    use gpui_kit::{px, size, AppContext, Bounds, Point, WindowBounds, WindowOptions};
+
+    use super::{ExtensionList, S3Browse, Sidebar};
+    use crate::state::{AppState, AttachedFileView};
+    use crate::ui::workspace::Workspace;
+
+    #[gpui_kit::test]
+    fn stale_s3_completion_is_ignored_and_search_reuses_cached_meta(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        let _guard = crate::ui::language_toggle_tests::language_guard();
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+        });
+        let (window, sidebar) = cx
+            .update(|cx| {
+                gpui_kit::open_window(
+                    WindowOptions {
+                        window_bounds: Some(WindowBounds::Windowed(Bounds {
+                            origin: Point::default(),
+                            size: size(px(320.), px(600.)),
+                        })),
+                        ..Default::default()
+                    },
+                    cx,
+                    |window, cx| {
+                        let state = cx.new(AppState::new);
+                        let workspace = cx.new(|cx| Workspace::new(state.clone(), window, cx));
+                        let view = cx.new(|cx| Sidebar::new(state.clone(), workspace, window, cx));
+                        state.update(cx, |state, cx| {
+                            state.set_attached_files(
+                                vec![
+                                    AttachedFileView {
+                                        id: 1,
+                                        path: "orders.csv".into(),
+                                        view_name: "orders".into(),
+                                        row_count: Some(10),
+                                    },
+                                    AttachedFileView {
+                                        id: 2,
+                                        path: "users.csv".into(),
+                                        view_name: "users".into(),
+                                        row_count: Some(20),
+                                    },
+                                ],
+                                cx,
+                            );
+                        });
+                        view
+                    },
+                )
+            })
+            .expect("open test window");
+
+        cx.update_window(window, |_, window, cx| {
+            // Filtering by search keeps the exact same `Rc` metadata map (no catalog rebuild).
+            let meta_before = sidebar.read(cx).node_meta.clone();
+            let search = sidebar.read(cx).search.clone();
+            search.update(cx, |input, cx| input.set_value("users", window, cx));
+            sidebar.update(cx, |this, cx| this.apply_search_filter(cx));
+            let meta_after = sidebar.read(cx).node_meta.clone();
+            assert!(Rc::ptr_eq(&meta_before, &meta_after));
+
+            // A stale S3 load completion with an older generation is discarded.
+            sidebar.update(cx, |this, cx| {
+                this.s3_browse = Some(S3Browse::default());
+                this.s3_gen = 5;
+                this.finish_s3_load(
+                    4,
+                    super::s3::S3LoadTarget::Root,
+                    Ok(Vec::new()),
+                    cx,
+                );
+                assert!(matches!(
+                    this.s3_browse.as_ref().unwrap().children,
+                    super::s3::S3Children::NotLoaded
+                ));
+            });
+
+            // ConnectionChanged bumps extensions_gen and resets extensions to NotLoaded.
+            let gen_before = sidebar.read(cx).extensions_gen;
+            sidebar.update(cx, |this, _| {
+                this.extensions = ExtensionList::Loaded(Rc::new(Vec::new()));
+                this.extensions_gen = this.extensions_gen.wrapping_add(1);
+                this.extensions = ExtensionList::NotLoaded;
+            });
+            assert_eq!(sidebar.read(cx).extensions_gen, gen_before + 1);
+        })
+        .unwrap();
     }
 }

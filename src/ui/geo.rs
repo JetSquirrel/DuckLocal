@@ -101,23 +101,34 @@ impl SizeScale {
     /// The diameter for `value` on a map whose usable values run
     /// `min..=max`, or `None` when the value cannot be placed on the scale.
     fn diameter(self, value: f64, min: f64, max: f64) -> Option<f32> {
+        if !value.is_finite() || !min.is_finite() || !max.is_finite() {
+            return None;
+        }
         match self {
             Self::Sqrt if value >= 0. && max > 0. => {
-                Some((MAX_SIZED * (value / max).sqrt() as f32).max(MIN_SIZED))
+                let ratio = (value / max).clamp(0., 1.);
+                let d = (MAX_SIZED * ratio.sqrt() as f32).clamp(MIN_SIZED, MAX_SIZED);
+                d.is_finite().then_some(d)
             }
-            Self::Log if value > 0. => {
-                let t = if max > min {
-                    (value.ln() - min.ln()) / (max.ln() - min.ln())
+            Self::Log if value > 0. && min > 0. && max >= min => {
+                let denom = max.ln() - min.ln();
+                let t = if denom > 0. && denom.is_finite() {
+                    ((value.ln() - min.ln()) / denom).clamp(0., 1.)
                 } else {
                     1.
                 };
-                Some(MIN_SIZED + (MAX_SIZED - MIN_SIZED) * t as f32)
+                let d = (MIN_SIZED + (MAX_SIZED - MIN_SIZED) * t as f32)
+                    .clamp(MIN_SIZED, MAX_SIZED);
+                d.is_finite().then_some(d)
             }
             _ => None,
         }
     }
 
     fn usable(self, value: f64) -> bool {
+        if !value.is_finite() {
+            return false;
+        }
         match self {
             Self::Sqrt => value >= 0.,
             Self::Log => value > 0.,
@@ -246,7 +257,8 @@ impl GeoData {
                 .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), v| {
                     (lo.min(v), hi.max(v))
                 });
-            (min <= max).then_some((column, SizeKey { scale, min, max }))
+            (min.is_finite() && max.is_finite() && min <= max)
+                .then_some((column, SizeKey { scale, min, max }))
         });
         let mut size_missing = 0;
 
@@ -602,11 +614,19 @@ pub(crate) fn project_lat(lat: f64) -> f64 {
 const OUTLIER_SHARE: f64 = 0.005;
 const OUTLIER_MIN: usize = 3;
 
+fn extent_is_finite(extent: (f64, f64, f64, f64)) -> bool {
+    let (x0, x1, y0, y1) = extent;
+    x0.is_finite() && x1.is_finite() && y0.is_finite() && y1.is_finite() && x0 <= x1 && y0 <= y1
+}
+
 /// The extent the view fits, and how many points it leaves out. Every point,
 /// unless cutting the outermost few at each end of either axis at least
 /// halves the area: then the bulk of the points fill the plot, and the
 /// few far out are counted and said, not silently shrunk away from.
 fn fitted_extent(points: &[GeoPoint]) -> ((f64, f64, f64, f64), usize) {
+    if points.is_empty() {
+        return ((0., 0., 0., 0.), 0);
+    }
     let full = points.iter().fold(
         (
             f64::INFINITY,
@@ -673,6 +693,9 @@ fn inverse_mercator_y(y: f64) -> f64 {
 /// A round graticule step for `span` degrees across `pixels`, near one line
 /// per `LINE_SPACING`: 1, 2 or 5 times a power of ten.
 fn nice_step(span: f64, pixels: f64) -> f64 {
+    if !span.is_finite() || span <= 0. || !pixels.is_finite() || pixels <= 0. {
+        return 30.;
+    }
     let lines = (pixels / LINE_SPACING).max(2.);
     let raw = (span / lines).max(1e-9);
     let magnitude = 10f64.powf(raw.log10().floor());
@@ -685,10 +708,32 @@ fn nice_step(span: f64, pixels: f64) -> f64 {
     step.min(30.)
 }
 
-/// The multiples of `step` within `[min, max]`.
+/// The multiples of `step` within `[min, max]`, bounded so degenerate or
+/// non-finite bounds can never allocate an unbounded graticule.
 fn steps_within(min: f64, max: f64, step: f64) -> impl Iterator<Item = f64> {
-    let first = (min / step).ceil() as i64;
-    let last = (max / step).floor() as i64;
+    const MAX_GRATICULE_STEPS: i64 = 10_000;
+    let (first, last) = if min.is_finite()
+        && max.is_finite()
+        && step.is_finite()
+        && step > 0.
+        && min <= max
+    {
+        let first_f = (min / step).ceil();
+        let last_f = (max / step).floor();
+        if first_f.is_finite()
+            && last_f.is_finite()
+            && first_f >= i64::MIN as f64
+            && last_f <= i64::MAX as f64
+        {
+            let first = first_f as i64;
+            let last = (last_f as i64).min(first.saturating_add(MAX_GRATICULE_STEPS));
+            (first, last)
+        } else {
+            (1, 0)
+        }
+    } else {
+        (1, 0)
+    };
     (first..=last).map(move |k| k as f64 * step)
 }
 
@@ -794,7 +839,13 @@ impl IntoElement for GeoPlot {
 
 impl Plot for GeoPlot {
     fn paint(&mut self, bounds: Bounds<Pixels>, window: &mut Window, cx: &mut App) {
+        if self.data.points.is_empty() || !extent_is_finite(self.data.extent) {
+            return;
+        }
         let view = Viewport::fit(self.data.extent, bounds.size);
+        if !view.scale.is_finite() || view.scale <= 0. {
+            return;
+        }
         let area = Bounds {
             origin: bounds.origin + point(px(view.area.origin.x), px(view.area.origin.y)),
             size: size(px(view.area.size.width), px(view.area.size.height)),
@@ -966,6 +1017,9 @@ impl Plot for GeoPlot {
         bounds: Bounds<Pixels>,
         _cx: &App,
     ) -> Option<TooltipState> {
+        if self.data.points.is_empty() || !extent_is_finite(self.data.extent) {
+            return None;
+        }
         let view = Viewport::fit(self.data.extent, bounds.size);
         let (cx_, cy_) = (position.x.as_f32(), position.y.as_f32());
         // A point is under the pointer inside its own circle, or near a small
@@ -1048,6 +1102,9 @@ fn paint_size_key(
     window: &mut Window,
     cx: &mut App,
 ) {
+    if !key.min.is_finite() || !key.max.is_finite() {
+        return;
+    }
     let theme = cx.theme();
     let (muted, background) = (theme.muted_foreground, theme.background);
     let small = match key.scale {
@@ -1105,8 +1162,9 @@ mod tests {
     // Deliberately not `use super::*`: that pulls in `gpui_kit::*`, whose
     // `test` macro shadows the built-in `#[test]`.
     use super::{
-        format_degrees, inverse_mercator_y, is_lat_name, is_lng_name, mercator_y, nice_step,
-        GeoData, MapStyle, SizeScale, DOT_SIZE, MAX_CATEGORIES, MAX_SIZED, MIN_SIZED,
+        extent_is_finite, format_degrees, inverse_mercator_y, is_lat_name, is_lng_name,
+        mercator_y, nice_step, steps_within, GeoData, MapStyle, SizeScale, DOT_SIZE,
+        MAX_CATEGORIES, MAX_SIZED, MIN_SIZED,
     };
     use crate::query::{ColumnKind, ColumnMeta, QueryResult};
 
@@ -1365,5 +1423,64 @@ mod tests {
         assert!(geo.points.iter().all(|p| p.diameter == DOT_SIZE));
         assert_eq!(geo.size_name, None);
         assert_eq!(geo.measures, ["requests", "ips"]);
+    }
+
+    #[test]
+    fn non_finite_size_values_never_corrupt_scale_or_diameters() {
+        let mut table = traffic();
+        table.rows.push(vec![
+            "InfPlace".into(),
+            "30.0".into(),
+            "120.0".into(),
+            "inf".into(),
+            "5".into(),
+        ]);
+        table.rows.push(vec![
+            "NanPlace".into(),
+            "31.0".into(),
+            "121.0".into(),
+            "NaN".into(),
+            "5".into(),
+        ]);
+        for scale in [SizeScale::Sqrt, SizeScale::Log] {
+            let geo = GeoData::from_columns(
+                &table,
+                1,
+                2,
+                &MapStyle {
+                    color: None,
+                    size: Some((3, scale)),
+                    tooltip: None,
+                },
+            );
+            assert!(geo.points.iter().all(|p| p.diameter.is_finite()));
+            assert_eq!(diameter_of(&geo, "InfPlace"), MIN_SIZED);
+            assert_eq!(diameter_of(&geo, "NanPlace"), MIN_SIZED);
+            assert_eq!(diameter_of(&geo, "Hong Kong"), MAX_SIZED);
+            assert!(!scale.usable(f64::INFINITY));
+            assert!(!scale.usable(f64::NAN));
+            assert_eq!(scale.diameter(f64::INFINITY, 1.0, 100.0), None);
+            assert_eq!(scale.diameter(10.0, 1.0, f64::INFINITY), None);
+        }
+    }
+
+    #[test]
+    fn empty_geo_data_and_non_finite_graticule_bounds_stay_safe() {
+        let empty = GeoData::from_columns(
+            &stations(vec![["A", "a", "NULL", "NULL"]]),
+            2,
+            3,
+            &MapStyle::default(),
+        );
+        assert_eq!(empty.point_count(), 0);
+        assert!(extent_is_finite(empty.extent));
+
+        assert_eq!(nice_step(f64::NAN, 450.), 30.);
+        assert_eq!(nice_step(f64::INFINITY, 450.), 30.);
+        assert_eq!(nice_step(0., 450.), 30.);
+        assert!(steps_within(f64::NAN, 180., 1.0).next().is_none());
+        assert!(steps_within(-180., 180., 0.).next().is_none());
+        // Even a degenerate tiny step is capped instead of OOMing.
+        assert!(steps_within(-180., 180., 1e-9).count() <= 10_001);
     }
 }

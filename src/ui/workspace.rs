@@ -10,6 +10,7 @@
 //! editor" goes through `as_query` rather than assuming one.
 
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::dialog::DialogFooter;
@@ -60,6 +61,8 @@ pub struct QueryTab {
     /// This tab's own results. One panel shared by every tab showed tab A's
     /// rows under tab B's editor — and exported them with A's SQL.
     pub results: Entity<ResultsPanel>,
+    /// Editor change and secondary-enter subscription; dropped when the tab closes.
+    _subscription: Subscription,
 }
 
 /// A `.dash` spec, open as a tab.
@@ -335,6 +338,10 @@ pub struct Workspace {
     /// list is not rewritten: each reopening would write a partial list, and
     /// a tab closed before the restore landed would write none.
     dashboards_restored: bool,
+    /// Latest open dashboards snapshot waiting to be written off the UI thread,
+    /// serialized by `dashboards_write_lock` so rapid opens/closes stay ordered.
+    dashboards_pending: Arc<Mutex<Option<Vec<OpenDocument>>>>,
+    dashboards_write_lock: Arc<Mutex<()>>,
     /// The pending write of the open query tabs; replacing it debounces.
     _remember_query_tabs: Option<Task<()>>,
     _subscriptions: Vec<Subscription>,
@@ -355,6 +362,8 @@ impl Workspace {
             _rename_subscription: None,
             query_tabs_restored: false,
             dashboards_restored: false,
+            dashboards_pending: Arc::new(Mutex::new(None)),
+            dashboards_write_lock: Arc::new(Mutex::new(())),
             _remember_query_tabs: None,
             _subscriptions: vec![
                 cx.subscribe(&state, |this, _, _: &ConnectionChanged, cx| {
@@ -392,9 +401,15 @@ impl Workspace {
         // reached yet.
         let on_quit = cx.on_app_quit(|this, cx| {
             let tabs = this.query_tabs_restored.then(|| this.query_tabs_state(cx));
+            let dashboards = this
+                .dashboards_restored
+                .then(|| this.open_dashboards_state());
             async move {
                 if let Some(tabs) = tabs {
                     crate::query_tabs::remember(&tabs);
+                }
+                if let Some(open) = dashboards {
+                    crate::spec::tabs::remember(&open);
                 }
             }
         });
@@ -443,7 +458,6 @@ impl Workspace {
                 this.run_active(window, cx);
             }
         });
-        self._subscriptions.push(subscription);
         QueryTab {
             id,
             title: trf("workspace.tab.default_title", &[&id.to_string()]).into(),
@@ -451,6 +465,7 @@ impl Workspace {
             error_squiggles,
             error_fill,
             results: cx.new(|cx| ResultsPanel::new(window, cx)),
+            _subscription: subscription,
         }
     }
 
@@ -479,7 +494,7 @@ impl Workspace {
         let host = cx.new(|cx| Dashboard::new(id, path.clone(), cx));
         let events = cx.subscribe_in(&host, window, |this, _, event, window, cx| match event {
             DashboardEvent::OpenSql { sql, title } => {
-                this.open_query_tab(sql.clone(), Some(title.clone()), window, cx)
+                this.open_query_tab(sql.clone(), Some(title.clone()), window, cx);
             }
         });
         self.tabs.push(WorkspaceTab::Dashboard(DashboardTab {
@@ -492,12 +507,12 @@ impl Workspace {
         }));
         self.active = self.tabs.len() - 1;
         self.note_recent(&path, crate::recents::RecentKind::Dashboard, &title, cx);
-        self.remember_dashboards();
+        self.remember_dashboards(cx);
         cx.notify();
     }
 
-    /// Note an opening in the sidebar's recent-documents list, and let the
-    /// sidebar know its document groups changed.
+    /// Note an opening in the sidebar's recent-documents list off the UI thread,
+    /// and let the sidebar know its document groups changed.
     fn note_recent(
         &self,
         path: &std::path::Path,
@@ -505,16 +520,24 @@ impl Workspace {
         title: &str,
         cx: &mut Context<Self>,
     ) {
-        crate::recents::add(path, kind, title);
-        self.state
-            .update(cx, |_, cx| cx.emit(crate::state::RecentsChanged));
+        let path = path.to_path_buf();
+        let title = title.to_string();
+        let state = self.state.clone();
+        let task = cx
+            .background_executor()
+            .spawn(async move { crate::recents::add(&path, kind, &title) });
+        cx.spawn(async move |_, cx| {
+            task.await;
+            state.update(cx, |_, cx| cx.emit(crate::state::RecentsChanged));
+        })
+        .detach();
     }
 
     /// Startup has reopened the remembered dashboards: from here on the
     /// open set is written whenever it changes, starting now.
-    pub fn dashboards_restored(&mut self) {
+    pub fn dashboards_restored(&mut self, cx: &mut Context<Self>) {
         self.dashboards_restored = true;
-        self.remember_dashboards();
+        self.remember_dashboards(cx);
     }
 
     /// The open query tabs as the next launch should get them back.
@@ -624,21 +647,39 @@ impl Workspace {
         cx.notify();
     }
 
-    /// Write the open dashboards down, so the next launch can put them back.
-    fn remember_dashboards(&self) {
-        if !self.dashboards_restored {
-            return;
-        }
-        let open: Vec<OpenDocument> = self
-            .tabs
+    fn open_dashboards_state(&self) -> Vec<OpenDocument> {
+        self.tabs
             .iter()
             .filter_map(|tab| {
                 tab.as_dashboard().map(|dashboard| {
                     OpenDocument::new(dashboard.path.clone(), dashboard.title.to_string())
                 })
             })
-            .collect();
-        crate::spec::tabs::remember(&open);
+            .collect()
+    }
+
+    /// Write the open dashboards down off the UI thread, so the next launch
+    /// can put them back without blocking UI events on `history.duckdb`.
+    fn remember_dashboards(&self, cx: &mut Context<Self>) {
+        if !self.dashboards_restored {
+            return;
+        }
+        let open = self.open_dashboards_state();
+        *self
+            .dashboards_pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(open);
+        let pending = self.dashboards_pending.clone();
+        let write_lock = self.dashboards_write_lock.clone();
+        cx.background_executor()
+            .spawn(async move {
+                let _guard = write_lock.lock().unwrap_or_else(|e| e.into_inner());
+                let latest = pending.lock().unwrap_or_else(|e| e.into_inner()).take();
+                if let Some(open) = latest {
+                    crate::spec::tabs::remember(&open);
+                }
+            })
+            .detach();
     }
 
     pub fn focus_active_editor(&self, window: &mut Window, cx: &mut App) {
@@ -810,16 +851,18 @@ impl Workspace {
     }
 
     /// A new query tab holding `sql`, in front — what `ducklocal open --sql`
-    /// asks for. The SQL is the tab's own, not a history refill, so it never
-    /// overwrites a tab someone is writing in.
+    /// asks for. Returns the new tab's ID so callers can target it explicitly.
+    /// The SQL is the tab's own, not a history refill, so it never overwrites
+    /// a tab someone is writing in.
     pub fn open_query_tab(
         &mut self,
         sql: String,
         title: Option<String>,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) {
+    ) -> u64 {
         let mut tab = self.new_tab_editor(window, cx);
+        let id = tab.id;
         if let Some(title) = title.filter(|title| !title.trim().is_empty()) {
             tab.title = title.into();
         }
@@ -831,6 +874,15 @@ impl Workspace {
         self.remember_query_tabs(cx);
         cx.notify();
         self.focus_active_editor(window, cx);
+        id
+    }
+
+    pub(crate) fn has_tab(&self, tab_id: u64) -> bool {
+        self.tabs.iter().any(|tab| tab.id() == tab_id)
+    }
+
+    pub(crate) fn is_busy(&self) -> bool {
+        self.busy()
     }
 
     /// The `+` menu's "Open dashboard…": a `.dash` file, from the system
@@ -899,7 +951,7 @@ impl Workspace {
         self.tabs.remove(ix);
         self.active = active_after_close(self.active, ix, self.tabs.len());
         self.refresh_stale_dashboard(cx);
-        self.remember_dashboards();
+        self.remember_dashboards(cx);
         self.remember_query_tabs(cx);
         cx.notify();
         self.focus_active_editor(window, cx);
@@ -969,7 +1021,7 @@ impl Workspace {
             .iter()
             .position(|tab| tab.id() == active)
             .unwrap_or(to);
-        self.remember_dashboards();
+        self.remember_dashboards(cx);
         self.remember_query_tabs(cx);
         cx.notify();
     }
@@ -1096,6 +1148,19 @@ impl Workspace {
             .tabs
             .get(self.active)
             .and_then(WorkspaceTab::as_query)?;
+        Self::query_from_tab(tab, cx)
+    }
+
+    fn tab_sql(&self, tab_id: u64, cx: &App) -> Option<ActiveQuery> {
+        let tab = self
+            .tabs
+            .iter()
+            .find(|tab| tab.id() == tab_id)
+            .and_then(WorkspaceTab::as_query)?;
+        Self::query_from_tab(tab, cx)
+    }
+
+    fn query_from_tab(tab: &QueryTab, cx: &App) -> Option<ActiveQuery> {
         let sql = tab.editor.read(cx).value().to_string();
         (!sql.trim().is_empty()).then(|| ActiveQuery {
             sql,
@@ -1166,7 +1231,7 @@ impl Workspace {
             WorkspaceTab::Query(tab) => tab.title = title.into(),
             WorkspaceTab::Dashboard(tab) => tab.title = title.into(),
         }
-        self.remember_dashboards();
+        self.remember_dashboards(cx);
         self.remember_query_tabs(cx);
         cx.notify();
     }
@@ -1182,6 +1247,22 @@ impl Workspace {
         let Some(query) = self.active_sql(cx) else {
             return;
         };
+        self.run_query(query, window, cx);
+    }
+
+    /// Run a specific query tab by ID, ignoring the request if the tab was
+    /// closed or is not a query tab.
+    pub(crate) fn run_tab(&mut self, tab_id: u64, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy() {
+            return;
+        }
+        let Some(query) = self.tab_sql(tab_id, cx) else {
+            return;
+        };
+        self.run_query(query, window, cx);
+    }
+
+    fn run_query(&mut self, query: ActiveQuery, window: &mut Window, cx: &mut Context<Self>) {
         // ⌘↵ on the first-run screen means "I want to write SQL": show the
         // editor the results belong to instead of running behind it.
         self.editor_shown = true;
@@ -2077,5 +2158,64 @@ mod tests {
         let only_dashboards = [TabKind::Dashboard, TabKind::Dashboard];
         assert_eq!(editor_target(&only_dashboards, 0), EditorTarget::New);
         assert_eq!(editor_target(&[], 0), EditorTarget::New);
+    }
+
+    #[gpui_kit::test]
+    fn per_tab_subscriptions_do_not_accumulate_and_tab_sql_targets_exact_tab(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use gpui_kit::{px, size, AppContext, Bounds, Point, WindowBounds, WindowOptions};
+
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+        });
+        let (window, workspace) = cx
+            .update(|cx| {
+                gpui_kit::open_window(
+                    WindowOptions {
+                        window_bounds: Some(WindowBounds::Windowed(Bounds {
+                            origin: Point::default(),
+                            size: size(px(800.), px(600.)),
+                        })),
+                        ..Default::default()
+                    },
+                    cx,
+                    |window, cx| {
+                        let state = cx.new(crate::state::AppState::new);
+                        cx.new(|cx| super::Workspace::new(state, window, cx))
+                    },
+                )
+            })
+            .expect("open test window");
+
+        cx.update_window(window, |_, window, cx| {
+            let base_subs = workspace.read(cx)._subscriptions.len();
+            let id1 = workspace.update(cx, |ws, cx| {
+                ws.open_query_tab("SELECT 1".into(), Some("First".into()), window, cx)
+            });
+            let id2 = workspace.update(cx, |ws, cx| {
+                ws.open_query_tab("SELECT 2".into(), Some("Second".into()), window, cx)
+            });
+            // Workspace-level subscriptions must not grow with per-tab editors.
+            assert_eq!(workspace.read(cx)._subscriptions.len(), base_subs);
+            assert!(workspace.read(cx).has_tab(id1));
+            assert!(workspace.read(cx).has_tab(id2));
+            // Active tab is `id2`, yet `tab_sql(id1)` still resolves `id1`'s SQL.
+            assert_eq!(
+                workspace.read(cx).tab_sql(id1, cx).map(|q| q.sql),
+                Some("SELECT 1".to_string())
+            );
+            assert_eq!(
+                workspace.read(cx).tab_sql(id2, cx).map(|q| q.sql),
+                Some("SELECT 2".to_string())
+            );
+
+            // Closing `id1` removes it so `has_tab` / `tab_sql` return false / None.
+            workspace.update(cx, |ws, cx| ws.close_tab(id1, window, cx));
+            assert!(!workspace.read(cx).has_tab(id1));
+            assert!(workspace.read(cx).tab_sql(id1, cx).is_none());
+            assert_eq!(workspace.read(cx)._subscriptions.len(), base_subs);
+        })
+        .unwrap();
     }
 }

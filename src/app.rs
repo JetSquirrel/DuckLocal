@@ -180,7 +180,7 @@ impl DuckLocalApp {
                         ws.open_dashboard(path, window, cx);
                     }
                     // Written once, whole, now that they are all back.
-                    ws.dashboards_restored();
+                    ws.dashboards_restored(cx);
                     // The query tab that was in front last time is again,
                     // unless a dashboard was just asked for.
                     match query_in_front.filter(|_| !named_dashboards) {
@@ -325,25 +325,36 @@ impl DuckLocalApp {
         let Some(sql) = request.sql else {
             return;
         };
-        self.workspace.update(cx, |ws, cx| {
+        let tab_id = self.workspace.update(cx, |ws, cx| {
             ws.open_query_tab(sql, request.title, window, cx)
         });
         if !request.run {
             return;
         }
         // The SQL may name what the paths attach, and attaching is off the
-        // UI thread: run once no open request is in flight.
+        // UI thread: run once no open request or earlier query is in flight,
+        // targeting the exact tab this request opened.
         let state = self.state.clone();
         cx.spawn_in(window, async move |this, cx| {
-            while cx
-                .update(|_, cx| state.read(cx).is_opening())
-                .unwrap_or(false)
-            {
-                smol::Timer::after(Duration::from_millis(50)).await;
+            loop {
+                let status = this.read_with(cx, |this, cx| {
+                    let ws = this.workspace.read(cx);
+                    if !ws.has_tab(tab_id) {
+                        return None;
+                    }
+                    Some(state.read(cx).is_opening() || ws.is_busy())
+                });
+                match status {
+                    Ok(Some(true)) => {
+                        smol::Timer::after(Duration::from_millis(50)).await;
+                    }
+                    Ok(Some(false)) => break,
+                    Ok(None) | Err(_) => return,
+                }
             }
             this.update_in(cx, |this, window, cx| {
                 this.workspace
-                    .update(cx, |ws, cx| ws.run_active(window, cx));
+                    .update(cx, |ws, cx| ws.run_tab(tab_id, window, cx));
             })
             .ok();
         })

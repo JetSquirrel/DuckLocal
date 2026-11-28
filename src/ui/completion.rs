@@ -391,6 +391,36 @@ pub(crate) fn identifier_insert(name: &str) -> String {
     }
 }
 
+/// Return `(start, end, prefix)` for the identifier prefix immediately before
+/// UTF-8 byte `offset`, stepping backward by Unicode scalar values up to
+/// `MAX_PREFIX_SCAN` characters. Returns `None` at offset 0 or when no
+/// identifier character precedes the cursor.
+fn identifier_prefix_before(text: &Rope, offset: usize) -> Option<(usize, usize, String)> {
+    let mut end = offset.min(text.len());
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    if end == 0 {
+        return None;
+    }
+    let mut start = end;
+    let mut scanned = 0usize;
+    let mut chars = text.chars_at(end);
+    while scanned < MAX_PREFIX_SCAN {
+        match chars.prev() {
+            Some(c) if c.is_alphanumeric() || c == '_' => {
+                start -= c.len_utf8();
+                scanned += 1;
+            }
+            _ => break,
+        }
+    }
+    if start == end {
+        return None;
+    }
+    Some((start, end, text.slice(start..end).to_string()))
+}
+
 impl CompletionProvider for SqlCompletionProvider {
     fn completions(
         &self,
@@ -401,22 +431,9 @@ impl CompletionProvider for SqlCompletionProvider {
         cx: &mut App,
     ) -> Task<Result<CompletionResponse>> {
         // Identifier prefix immediately before the cursor.
-        let mut prefix_len = 0usize;
-        while prefix_len < MAX_PREFIX_SCAN {
-            let pos = offset.saturating_sub(prefix_len + 1);
-            match text.get_char(pos).ok() {
-                Some(c) if c.is_alphanumeric() || c == '_' => prefix_len += 1,
-                _ => break,
-            }
-            if pos == 0 {
-                break;
-            }
-        }
-        if prefix_len == 0 {
+        let Some((start, end, prefix)) = identifier_prefix_before(text, offset) else {
             return Task::ready(Ok(CompletionResponse::Array(vec![])));
-        }
-        let start = offset - prefix_len;
-        let prefix = text.slice(start..offset).to_string();
+        };
         let prefix_lower = prefix.to_lowercase();
 
         // Candidates are matched by name before anything is built for them:
@@ -427,7 +444,7 @@ impl CompletionProvider for SqlCompletionProvider {
         let search_path = state.search_path.clone();
 
         let start_pos = text.offset_to_position(start);
-        let end_pos = text.offset_to_position(offset);
+        let end_pos = text.offset_to_position(end);
         let replace_range = lsp_types::Range {
             start: start_pos,
             end: end_pos,
@@ -500,9 +517,11 @@ impl CompletionProvider for SqlCompletionProvider {
 #[cfg(test)]
 mod tests {
     use super::{
-        collect_candidates, identifier_insert, CandidateSource, MAX_CATALOG_ITEMS, MAX_ITEMS,
+        collect_candidates, identifier_insert, identifier_prefix_before, CandidateSource,
+        MAX_CATALOG_ITEMS, MAX_ITEMS, MAX_PREFIX_SCAN,
     };
     use crate::schema::{ColumnInfo, DatabaseInfo, NodeKind, TableInfo};
+    use gpui_kit::component::input::Rope;
 
     fn catalog(table_count: usize) -> Vec<DatabaseInfo> {
         Vec::from([DatabaseInfo {
@@ -623,5 +642,48 @@ mod tests {
         assert_eq!(identifier_insert("my table"), "\"my table\"");
         assert_eq!(identifier_insert("数码配件"), "\"数码配件\"");
         assert_eq!(identifier_insert("a\"b"), "\"a\"\"b\"");
+    }
+
+    #[test]
+    fn prefix_scan_at_offset_zero_does_not_underflow() {
+        let rope = Rope::from("SELECT 1");
+        assert_eq!(identifier_prefix_before(&rope, 0), None);
+        assert_eq!(identifier_prefix_before(&Rope::from(""), 0), None);
+        assert_eq!(identifier_prefix_before(&Rope::from("数码配件"), 0), None);
+    }
+
+    #[test]
+    fn prefix_scan_handles_ascii_and_cjk_identifiers() {
+        let ascii = Rope::from("SELECT ord");
+        assert_eq!(
+            identifier_prefix_before(&ascii, ascii.len()),
+            Some((7, 10, "ord".to_string()))
+        );
+
+        let cjk = Rope::from("SELECT 数码配件");
+        assert_eq!(
+            identifier_prefix_before(&cjk, cjk.len()),
+            Some((7, cjk.len(), "数码配件".to_string()))
+        );
+
+        // CJK starting at byte 0.
+        let at_start = Rope::from("数码_1");
+        assert_eq!(
+            identifier_prefix_before(&at_start, at_start.len()),
+            Some((0, at_start.len(), "数码_1".to_string()))
+        );
+
+        // Non-char boundary offset snaps safely without panicking.
+        let mid = identifier_prefix_before(&at_start, 4);
+        assert_eq!(mid, Some((0, 3, "数".to_string())));
+
+        // Long prefix stops at MAX_PREFIX_SCAN characters.
+        let long: String = std::iter::repeat_n('数', MAX_PREFIX_SCAN + 5).collect();
+        let long_rope = Rope::from(long.as_str());
+        let (start, end, prefix) =
+            identifier_prefix_before(&long_rope, long_rope.len()).unwrap();
+        assert_eq!(end, long_rope.len());
+        assert_eq!(prefix.chars().count(), MAX_PREFIX_SCAN);
+        assert_eq!(start, 5 * '数'.len_utf8());
     }
 }

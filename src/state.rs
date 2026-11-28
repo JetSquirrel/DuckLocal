@@ -2,6 +2,8 @@
 //! and status-bar data. Views subscribe to this entity for cross-panel refresh.
 
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 use gpui_kit::{Context, EventEmitter};
 
@@ -85,6 +87,10 @@ pub struct AppState {
     is_ready: bool,
     /// Whether the sidebar is hidden. Remembered between launches.
     sidebar_collapsed: bool,
+    /// Latest desired collapsed state shared with background persistence tasks,
+    /// serialized by `sidebar_write_lock` so rapid toggles never persist out of order.
+    sidebar_desired: Arc<AtomicBool>,
+    sidebar_write_lock: Arc<Mutex<()>>,
 }
 
 /// The `settings` key the sidebar's collapsed state lives under.
@@ -102,6 +108,12 @@ impl EventEmitter<SidebarToggled> for AppState {}
 
 impl AppState {
     pub fn new(_cx: &mut Context<Self>) -> Self {
+        // Read once, at construction: the history store is opened before
+        // the window, and a store that cannot be read means "shown".
+        let sidebar_collapsed = crate::history::get_setting(SIDEBAR_COLLAPSED)
+            .ok()
+            .flatten()
+            .is_some_and(|value| value == "true");
         Self {
             target: None,
             server: None,
@@ -114,12 +126,9 @@ impl AppState {
             s3_config: None,
             open_requests: 0,
             is_ready: false,
-            // Read once, at construction: the history store is opened before
-            // the window, and a store that cannot be read means "shown".
-            sidebar_collapsed: crate::history::get_setting(SIDEBAR_COLLAPSED)
-                .ok()
-                .flatten()
-                .is_some_and(|value| value == "true"),
+            sidebar_collapsed,
+            sidebar_desired: Arc::new(AtomicBool::new(sidebar_collapsed)),
+            sidebar_write_lock: Arc::new(Mutex::new(())),
         }
     }
 
@@ -128,17 +137,26 @@ impl AppState {
     }
 
     /// Hide the sidebar if it is shown, show it if it is hidden, and remember
-    /// which.
+    /// which off the UI thread without reordering rapid toggles.
     pub fn toggle_sidebar(&mut self, cx: &mut Context<Self>) {
         self.sidebar_collapsed = !self.sidebar_collapsed;
-        let value = if self.sidebar_collapsed {
-            "true"
-        } else {
-            "false"
-        };
-        if let Err(e) = crate::history::set_setting(SIDEBAR_COLLAPSED, value) {
-            tracing::warn!("Failed to persist the sidebar state: {e}");
-        }
+        self.sidebar_desired
+            .store(self.sidebar_collapsed, Ordering::SeqCst);
+        let desired = self.sidebar_desired.clone();
+        let write_lock = self.sidebar_write_lock.clone();
+        cx.background_executor()
+            .spawn(async move {
+                let _guard = write_lock.lock().unwrap_or_else(|e| e.into_inner());
+                let value = if desired.load(Ordering::SeqCst) {
+                    "true"
+                } else {
+                    "false"
+                };
+                if let Err(e) = crate::history::set_setting(SIDEBAR_COLLAPSED, value) {
+                    tracing::warn!("Failed to persist the sidebar state: {e}");
+                }
+            })
+            .detach();
         cx.emit(SidebarToggled);
         cx.notify();
     }

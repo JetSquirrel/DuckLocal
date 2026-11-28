@@ -113,9 +113,14 @@ impl Default for S3Browse {
 
 /// Which node's listing an in-flight S3 request belongs to.
 #[derive(Clone)]
-enum S3LoadTarget {
+pub(super) enum S3LoadTarget {
     Root,
     Node(SharedString),
+}
+
+enum S3FetchKind {
+    Buckets,
+    Objects { bucket: String, prefix: String },
 }
 
 /// Human-readable object size for the sidebar detail column.
@@ -175,21 +180,27 @@ impl Sidebar {
         let Some(config) = self.state.read(cx).s3_config.clone() else {
             return;
         };
-        let request = match &target {
-            S3LoadTarget::Root => None,
-            S3LoadTarget::Node(id) => self.s3_browse.as_ref().and_then(|browse| {
-                find_s3_node(&browse.children, id)
-                    .map(|node| (node.bucket.clone(), node.prefix.clone()))
-            }),
+        let fetch_kind = match &target {
+            S3LoadTarget::Root => S3FetchKind::Buckets,
+            S3LoadTarget::Node(id) => {
+                let Some((bucket, prefix)) = self.s3_browse.as_ref().and_then(|browse| {
+                    find_s3_node(&browse.children, id)
+                        .map(|node| (node.bucket.clone(), node.prefix.clone()))
+                }) else {
+                    return;
+                };
+                S3FetchKind::Objects { bucket, prefix }
+            }
         };
+        let generation = self.s3_gen;
         cx.spawn(async move |this, cx| {
             let result = smol::unblock(move || -> anyhow::Result<Vec<S3Node>> {
-                match &request {
-                    None => Ok(crate::s3::list_buckets(&config)?
+                match &fetch_kind {
+                    S3FetchKind::Buckets => Ok(crate::s3::list_buckets(&config)?
                         .into_iter()
                         .map(S3Node::bucket_node)
                         .collect()),
-                    Some((bucket, prefix)) => {
+                    S3FetchKind::Objects { bucket, prefix } => {
                         let listing = crate::s3::list_objects(&config, bucket, prefix)?;
                         let mut nodes: Vec<S3Node> = listing
                             .prefixes
@@ -208,19 +219,23 @@ impl Sidebar {
             })
             .await;
             this.update(cx, |this, cx| {
-                this.finish_s3_load(target, result, cx);
+                this.finish_s3_load(generation, target, result, cx);
             })
             .ok();
         })
         .detach();
     }
 
-    fn finish_s3_load(
+    pub(super) fn finish_s3_load(
         &mut self,
+        generation: u64,
         target: S3LoadTarget,
         result: anyhow::Result<Vec<S3Node>>,
         cx: &mut Context<Self>,
     ) {
+        if generation != self.s3_gen {
+            return;
+        }
         let children = match result {
             Ok(nodes) => S3Children::Loaded(nodes),
             Err(e) => S3Children::Failed(trf("sidebar.s3.load_failed", &[&e.to_string()])),
@@ -240,6 +255,7 @@ impl Sidebar {
 
     /// Reload the bucket list (also the retry path after a failure).
     pub(super) fn refresh_s3(&mut self, cx: &mut Context<Self>) {
+        self.s3_gen = self.s3_gen.wrapping_add(1);
         if let Some(browse) = self.s3_browse.as_mut() {
             browse.expanded = true;
             browse.children = S3Children::Loading;

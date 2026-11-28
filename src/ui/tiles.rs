@@ -14,8 +14,10 @@
 //! `map_tile_url` points at another `{z}/{x}/{y}` server for heavier use.
 
 use std::collections::{HashMap, VecDeque};
-use std::path::PathBuf;
-use std::sync::{Arc, OnceLock};
+use std::ffi::OsStr;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
 
 use gpui_kit::*;
@@ -33,6 +35,8 @@ const MAX_IN_FLIGHT: usize = 2;
 const MAX_QUEUED: usize = 64;
 /// Decoded tiles kept for drawing: 256 × 256 × 4 bytes each, so ~50 MB.
 const MAX_READY: usize = 200;
+/// Failed tile tombstones kept in memory for retry backoff.
+const MAX_FAILED: usize = 256;
 /// How long a tile on disk is used without asking again: the policy's floor.
 const FRESH_FOR: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 /// How long a failed tile waits before it is tried again.
@@ -71,8 +75,19 @@ impl Config {
 }
 
 #[derive(Default)]
+enum ConfigState {
+    #[default]
+    Unloaded,
+    Loading {
+        /// User toggled before the initial async load finished.
+        override_enabled: Option<bool>,
+    },
+    Loaded(Config),
+}
+
+#[derive(Default)]
 struct Tiles {
-    config: Option<Config>,
+    config: ConfigState,
     entries: HashMap<TileKey, Entry>,
     queue: VecDeque<TileKey>,
     in_flight: usize,
@@ -82,34 +97,99 @@ struct Tiles {
 
 impl Global for Tiles {}
 
+static MAP_TILES_DESIRED: AtomicBool = AtomicBool::new(false);
+static MAP_TILES_WRITE_LOCK: Mutex<()> = Mutex::new(());
+
+/// Start loading `map_tiles` / `map_tile_url` off the UI thread once, so
+/// neither `GeoPlot::paint` nor menu construction blocks on `history.duckdb`.
+fn ensure_config_loaded(cx: &mut App) {
+    let tiles = cx.default_global::<Tiles>();
+    if !matches!(tiles.config, ConfigState::Unloaded) {
+        return;
+    }
+    tiles.config = ConfigState::Loading {
+        override_enabled: None,
+    };
+    let task = cx.background_executor().spawn(async move { Config::load() });
+    cx.spawn(async move |cx| {
+        let loaded = task.await;
+        cx.update(|cx| {
+            let tiles = cx.default_global::<Tiles>();
+            let mut config = loaded;
+            let was_enabled = match &tiles.config {
+                ConfigState::Loading { override_enabled } => {
+                    if let Some(enabled) = *override_enabled {
+                        config.enabled = enabled;
+                    }
+                    override_enabled.unwrap_or(false)
+                }
+                ConfigState::Loaded(existing) => existing.enabled,
+                ConfigState::Unloaded => false,
+            };
+            let now_enabled = config.enabled;
+            tiles.config = ConfigState::Loaded(config);
+            if now_enabled != was_enabled {
+                crate::ui::set_menus(cx);
+                cx.refresh_windows();
+            }
+        });
+    })
+    .detach();
+}
+
 /// Whether the base map is on: only once someone has turned it on.
 pub(crate) fn enabled(cx: &mut App) -> bool {
-    let tiles = cx.default_global::<Tiles>();
-    tiles.config.get_or_insert_with(Config::load).enabled
+    ensure_config_loaded(cx);
+    match &cx.default_global::<Tiles>().config {
+        ConfigState::Loaded(config) => config.enabled,
+        ConfigState::Loading { override_enabled } => override_enabled.unwrap_or(false),
+        ConfigState::Unloaded => false,
+    }
 }
 
 /// Turn the base map on or off, remember the choice, and redraw every map.
 pub(crate) fn toggle(cx: &mut App) {
+    ensure_config_loaded(cx);
+    let next = !enabled(cx);
     let tiles = cx.default_global::<Tiles>();
-    let config = tiles.config.get_or_insert_with(Config::load);
-    config.enabled = !config.enabled;
-    let value = if config.enabled { "on" } else { "off" };
-    if let Err(error) = crate::history::set_setting("map_tiles", value) {
-        tracing::warn!("map_tiles not saved: {error:#}");
+    match &mut tiles.config {
+        ConfigState::Loaded(config) => config.enabled = next,
+        ConfigState::Loading { override_enabled } => *override_enabled = Some(next),
+        ConfigState::Unloaded => {
+            tiles.config = ConfigState::Loading {
+                override_enabled: Some(next),
+            };
+        }
     }
+    MAP_TILES_DESIRED.store(next, Ordering::SeqCst);
+    cx.background_executor()
+        .spawn(async move {
+            let _guard = MAP_TILES_WRITE_LOCK
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            let value = if MAP_TILES_DESIRED.load(Ordering::SeqCst) {
+                "on"
+            } else {
+                "off"
+            };
+            if let Err(error) = crate::history::set_setting("map_tiles", value) {
+                tracing::warn!("map_tiles not saved: {error:#}");
+            }
+        })
+        .detach();
     cx.refresh_windows();
 }
 
 /// The tiles among `wanted` that are ready to draw. The rest are asked for;
-/// the windows repaint as each arrives.
+/// the windows repaint as each arrives. Never performs blocking disk or DB I/O.
 pub(crate) fn visible(
     wanted: &[TileKey],
     window: &mut Window,
     cx: &mut App,
 ) -> Vec<(TileKey, Arc<RenderImage>)> {
     let now = Instant::now();
+    ensure_config_loaded(cx);
     let tiles = cx.default_global::<Tiles>();
-    tiles.config.get_or_insert_with(Config::load);
     tiles.frame += 1;
     let frame = tiles.frame;
     let mut ready = Vec::new();
@@ -133,12 +213,39 @@ pub(crate) fn visible(
             tiles.entries.remove(&stale);
         }
     }
+    evict_failed(tiles, now);
     let evicted = evict(tiles, frame);
     for image in evicted {
         cx.drop_image(image, Some(window));
     }
     pump(cx);
     ready
+}
+
+/// Drop expired `Entry::Failed` tombstones and cap remaining failures at
+/// `MAX_FAILED` (evicting oldest first) so offline panning never grows memory
+/// unboundedly.
+fn evict_failed(tiles: &mut Tiles, now: Instant) {
+    tiles.entries.retain(|_, entry| match entry {
+        Entry::Failed(at) => now.saturating_duration_since(*at) < RETRY_AFTER,
+        _ => true,
+    });
+    let mut failed: Vec<(Instant, TileKey)> = tiles
+        .entries
+        .iter()
+        .filter_map(|(key, entry)| match entry {
+            Entry::Failed(at) => Some((*at, *key)),
+            _ => None,
+        })
+        .collect();
+    if failed.len() <= MAX_FAILED {
+        return;
+    }
+    failed.sort_unstable_by_key(|(at, _)| *at);
+    let excess = failed.len() - MAX_FAILED;
+    for (_, key) in failed.into_iter().take(excess) {
+        tiles.entries.remove(&key);
+    }
 }
 
 /// Drop the least recently drawn tiles past `MAX_READY`, never one drawn in
@@ -185,11 +292,11 @@ fn pump(cx: &mut App) {
         };
         tiles.entries.insert(key, Entry::Loading);
         tiles.in_flight += 1;
-        let template = tiles
-            .config
-            .as_ref()
-            .map_or(DEFAULT_TEMPLATE, |config| config.template.as_str())
-            .to_string();
+        let template = match &tiles.config {
+            ConfigState::Loaded(config) => config.template.as_str(),
+            ConfigState::Unloaded | ConfigState::Loading { .. } => DEFAULT_TEMPLATE,
+        }
+        .to_string();
         let task = cx
             .background_executor()
             .spawn(async move { load(&template, key) });
@@ -207,7 +314,9 @@ fn pump(cx: &mut App) {
                     }
                     Err(error) => {
                         tracing::debug!("map tile {key:?}: {error:#}");
-                        tiles.entries.insert(key, Entry::Failed(Instant::now()));
+                        let now = Instant::now();
+                        tiles.entries.insert(key, Entry::Failed(now));
+                        evict_failed(tiles, now);
                     }
                 }
                 pump(cx);
@@ -275,18 +384,26 @@ pub(crate) fn tile_url(template: &str, key: TileKey) -> String {
         .replace("{y}", &key.y.to_string())
 }
 
-/// `<data>/tiles/<server>/<z>/<x>/<y>`: one directory per tile server, so a
+/// `<cache>/tiles/<server>/<z>/<x>/<y>`: one directory per tile server, so a
 /// changed `map_tile_url` never draws the old server's tiles.
 fn cache_path(template: &str, key: TileKey) -> Option<PathBuf> {
-    let dirs = directories::ProjectDirs::from("", "", "DuckLocal")?;
-    Some(
-        dirs.cache_dir()
-            .join("tiles")
-            .join(format!("{:016x}", fnv1a(template.as_bytes())))
-            .join(key.z.to_string())
-            .join(key.x.to_string())
-            .join(key.y.to_string()),
-    )
+    let base = cache_dir_with(std::env::var_os("DUCKLOCAL_CACHE_DIR").as_deref())?;
+    Some(cache_path_in(&base, template, key))
+}
+
+fn cache_dir_with(cache_override: Option<&OsStr>) -> Option<PathBuf> {
+    if let Some(dir) = cache_override.filter(|dir| !dir.is_empty()) {
+        return Some(PathBuf::from(dir));
+    }
+    directories::ProjectDirs::from("", "", "DuckLocal").map(|dirs| dirs.cache_dir().to_path_buf())
+}
+
+fn cache_path_in(base: &Path, template: &str, key: TileKey) -> PathBuf {
+    base.join("tiles")
+        .join(format!("{:016x}", fnv1a(template.as_bytes())))
+        .join(key.z.to_string())
+        .join(key.x.to_string())
+        .join(key.y.to_string())
 }
 
 /// Written whole and renamed into place, so a crash never leaves half a tile
@@ -357,7 +474,13 @@ pub(crate) fn extent_of(key: TileKey) -> (f64, f64, f64, f64) {
 
 #[cfg(test)]
 mod tests {
-    use super::{covering, extent_of, tile_url, zoom_for, TileKey, DEFAULT_TEMPLATE, MAX_ZOOM};
+    use super::{
+        cache_dir_with, cache_path_in, covering, evict_failed, extent_of, tile_url, zoom_for,
+        Entry, TileKey, Tiles, DEFAULT_TEMPLATE, MAX_FAILED, MAX_ZOOM, RETRY_AFTER,
+    };
+    use std::ffi::OsStr;
+    use std::path::PathBuf;
+    use std::time::{Duration, Instant};
 
     #[test]
     fn the_world_is_one_tile_at_zoom_zero() {
@@ -417,5 +540,49 @@ mod tests {
             ),
             "https://tile.openstreetmap.org/8/131/84.png"
         );
+    }
+
+    #[test]
+    fn failed_tile_entries_expire_and_stay_capped() {
+        let mut tiles = Tiles::default();
+        let now = Instant::now();
+        // Insert an expired entry and more fresh entries than MAX_FAILED.
+        let expired_key = TileKey { z: 1, x: 0, y: 0 };
+        if let Some(old) = now.checked_sub(RETRY_AFTER + Duration::from_secs(1)) {
+            tiles.entries.insert(expired_key, Entry::Failed(old));
+        }
+        let total = MAX_FAILED + 20;
+        for i in 0..total {
+            let key = TileKey {
+                z: 10,
+                x: i as u32,
+                y: 0,
+            };
+            // Older timestamps for smaller `i` so eviction drops the oldest first.
+            let at = now
+                .checked_sub(Duration::from_millis((total - i) as u64))
+                .unwrap_or(now);
+            tiles.entries.insert(key, Entry::Failed(at));
+        }
+
+        evict_failed(&mut tiles, now);
+        assert!(!tiles.entries.contains_key(&expired_key));
+        assert_eq!(tiles.entries.len(), MAX_FAILED);
+        // Oldest entries (0..20) were evicted; newest (total - 1) remain.
+        assert!(!tiles.entries.contains_key(&TileKey { z: 10, x: 0, y: 0 }));
+        assert!(tiles.entries.contains_key(&TileKey {
+            z: 10,
+            x: (total - 1) as u32,
+            y: 0
+        }));
+    }
+
+    #[test]
+    fn tile_cache_honors_cache_dir_override() {
+        let base = cache_dir_with(Some(OsStr::new("/tmp/ducklocal-cache"))).unwrap();
+        assert_eq!(base, PathBuf::from("/tmp/ducklocal-cache"));
+        let path = cache_path_in(&base, DEFAULT_TEMPLATE, TileKey { z: 4, x: 1, y: 2 });
+        assert!(path.starts_with(PathBuf::from("/tmp/ducklocal-cache").join("tiles")));
+        assert!(path.ends_with(PathBuf::from("4").join("1").join("2")));
     }
 }

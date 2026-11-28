@@ -99,14 +99,30 @@ pub fn at_launch(cx: &mut App) -> bool {
         })
 }
 
+static AT_LAUNCH_DESIRED: AtomicBool = AtomicBool::new(false);
+static AT_LAUNCH_WRITE_LOCK: Mutex<()> = Mutex::new(());
+
 /// Turn the launch check on or off and remember the choice. Turning it on
 /// checks now, rather than at the next launch.
 pub fn toggle_at_launch(cx: &mut App) {
     let on = !at_launch(cx);
     cx.default_global::<Update>().at_launch = Some(on);
-    if let Err(error) = crate::history::set_setting("update_check", if on { "on" } else { "off" }) {
-        tracing::warn!("update_check not saved: {error:#}");
-    }
+    AT_LAUNCH_DESIRED.store(on, Ordering::SeqCst);
+    cx.background_executor()
+        .spawn(async move {
+            let _guard = AT_LAUNCH_WRITE_LOCK
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            let value = if AT_LAUNCH_DESIRED.load(Ordering::SeqCst) {
+                "on"
+            } else {
+                "off"
+            };
+            if let Err(error) = crate::history::set_setting("update_check", value) {
+                tracing::warn!("update_check not saved: {error:#}");
+            }
+        })
+        .detach();
     if on {
         check(cx);
     }
@@ -141,12 +157,18 @@ pub fn check(cx: &mut App) {
             }
         };
         let tag = manifest.version.clone();
+        if !is_valid_version_tag(&tag) {
+            tracing::warn!("update manifest returned invalid version tag: {tag:?}");
+            cx.update(|cx| set(Status::Failed(format!("invalid release version: {tag}")), cx));
+            return;
+        }
         if !is_newer(&tag, CURRENT) {
             cx.update(|cx| set(Status::UpToDate, cx));
             return;
         }
         let package = PACKAGE.and_then(|name| Some((name, manifest.packages.get(name)?.clone())));
-        let (Some((name, package)), Some(target)) = (package, install_target()) else {
+        let target = smol::unblock(install_target).await;
+        let (Some((name, package)), Some(target)) = (package, target) else {
             let url = PACKAGE.map(|name| package_url(&tag, name));
             cx.update(|cx| set(Status::Available { tag, url }, cx));
             return;
@@ -269,8 +291,56 @@ fn install_target() -> Option<PathBuf> {
     Some(target)
 }
 
+/// Strict semver tag check (`^v?[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$`)
+/// rejecting path separators, parent traversal, and empty segments.
+pub(crate) fn is_valid_version_tag(tag: &str) -> bool {
+    if tag.is_empty()
+        || tag.contains("..")
+        || tag.contains('/')
+        || tag.contains('\\')
+        || tag.contains('\0')
+    {
+        return false;
+    }
+    let rest = tag.strip_prefix('v').unwrap_or(tag);
+    let (core, pre) = match rest.split_once('-') {
+        Some((core, pre)) => (core, Some(pre)),
+        None => (rest, None),
+    };
+    let mut parts = core.split('.');
+    let valid_core = (0..3).all(|_| {
+        parts
+            .next()
+            .is_some_and(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
+    }) && parts.next().is_none();
+    if !valid_core {
+        return false;
+    }
+    if let Some(pre) = pre {
+        if pre.is_empty() {
+            return false;
+        }
+        if !pre.split('.').all(|ident| {
+            !ident.is_empty()
+                && ident
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        }) {
+            return false;
+        }
+    }
+    true
+}
+
 /// Where downloaded releases are unpacked.
 fn updates_dir() -> anyhow::Result<PathBuf> {
+    updates_dir_with(std::env::var_os("DUCKLOCAL_CACHE_DIR").as_deref())
+}
+
+fn updates_dir_with(cache_override: Option<&std::ffi::OsStr>) -> anyhow::Result<PathBuf> {
+    if let Some(dir) = cache_override.filter(|dir| !dir.is_empty()) {
+        return Ok(PathBuf::from(dir).join("updates"));
+    }
     let dirs = directories::ProjectDirs::from("", "", "DuckLocal")
         .ok_or_else(|| anyhow::anyhow!("no cache directory"))?;
     Ok(dirs.cache_dir().join("updates"))
@@ -279,6 +349,10 @@ fn updates_dir() -> anyhow::Result<PathBuf> {
 /// Download package `name` of release `tag`, check it, and unpack the app
 /// or executable that replaces `target`.
 fn stage(tag: &str, name: &str, package: &Package, target: PathBuf) -> anyhow::Result<Staged> {
+    anyhow::ensure!(
+        is_valid_version_tag(tag),
+        "invalid release version tag: {tag:?}"
+    );
     let dir = updates_dir()?.join(tag);
     // A half-finished earlier attempt is started over.
     let _ = std::fs::remove_dir_all(&dir);
@@ -475,12 +549,36 @@ fn install_staged(staged: &Staged, relaunch: bool) -> anyhow::Result<()> {
         // Windows will not replace a running executable, only rename it;
         // the next launch deletes it.
         let old = old_executable(target);
-        let _ = std::fs::remove_file(&old);
-        std::fs::rename(target, &old)?;
+        replace_executable_with_rollback(&incoming, target, &old)?;
+    } else {
+        std::fs::rename(&incoming, target)?;
     }
-    std::fs::rename(&incoming, target)?;
     if relaunch {
         std::process::Command::new(target).spawn()?;
+    }
+    Ok(())
+}
+
+/// Move `target` aside to `old`, then move `incoming` into `target`. If moving
+/// `incoming` fails, restore `old` back to `target` so the installation is not
+/// left missing its executable.
+#[cfg(any(not(target_os = "macos"), test))]
+fn replace_executable_with_rollback(
+    incoming: &Path,
+    target: &Path,
+    old: &Path,
+) -> anyhow::Result<()> {
+    let _ = std::fs::remove_file(old);
+    std::fs::rename(target, old)?;
+    if let Err(error) = std::fs::rename(incoming, target) {
+        if let Err(rollback_error) = std::fs::rename(old, target) {
+            tracing::warn!(
+                "restoring {} from {} failed: {rollback_error:#}",
+                target.display(),
+                old.display()
+            );
+        }
+        return Err(error.into());
     }
     Ok(())
 }
@@ -526,7 +624,12 @@ pub fn is_newer(tag: &str, current: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{is_newer, package_url, team_identifier, Manifest};
+    use super::{
+        is_newer, is_valid_version_tag, package_url, replace_executable_with_rollback, stage,
+        team_identifier, updates_dir_with, Manifest, Package,
+    };
+    use std::ffi::OsStr;
+    use std::path::PathBuf;
 
     #[test]
     fn versions_compare_by_number_not_by_text() {
@@ -537,6 +640,101 @@ mod tests {
         assert!(!is_newer("0.2", "0.2.0"));
         assert!(!is_newer("v0.1.9", "0.2.0"));
         assert!(!is_newer("v0.2.0-beta.1", "0.2.0"));
+    }
+
+    #[test]
+    fn valid_semver_tags_pass_and_traversal_tags_are_rejected() {
+        for valid in [
+            "v0.3.0",
+            "0.3.0",
+            "v1.12.34",
+            "v0.2.0-beta.1",
+            "1.0.0-rc-2.alpha",
+        ] {
+            assert!(is_valid_version_tag(valid), "expected valid: {valid}");
+        }
+        for invalid in [
+            "",
+            "v999/../../../../../target",
+            "v999\\..\\..\\target",
+            "../v0.3.0",
+            "/v0.3.0",
+            "C:\\Windows\\System32",
+            "v0.3",
+            "v0.3.0.1",
+            "v0.3.0-",
+            "v0.3.0-..",
+            "v0.3.0-a..b",
+            "v0.3.0-.beta",
+            "v0.3.0-beta.",
+            "v0.3.0 ",
+            "V0.3.0",
+            "v0.3.0\0",
+        ] {
+            assert!(!is_valid_version_tag(invalid), "expected invalid: {invalid}");
+        }
+    }
+
+    #[test]
+    fn stage_refuses_traversal_tag_before_touching_filesystem() {
+        let dir = std::env::temp_dir().join(format!(
+            "ducklocal_update_traversal_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let pkg = Package {
+            sha256: "00".into(),
+            size: 0,
+        };
+        let err = stage(
+            "v999/../../../../../nonexistent_target",
+            "ducklocal.zip",
+            &pkg,
+            dir.join("ducklocal.exe"),
+        );
+        assert!(err.is_err());
+        assert!(dir.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn windows_executable_swap_rolls_back_when_incoming_rename_fails() {
+        let dir = std::env::temp_dir().join(format!(
+            "ducklocal_update_rollback_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("ducklocal.exe");
+        let old = dir.join("ducklocal.old");
+        let missing_incoming = dir.join("ducklocal.update");
+        std::fs::write(&target, b"original-binary").unwrap();
+
+        let err = replace_executable_with_rollback(&missing_incoming, &target, &old);
+        assert!(err.is_err());
+        assert!(target.exists(), "original executable must be restored");
+        assert_eq!(std::fs::read(&target).unwrap(), b"original-binary");
+        assert!(!old.exists(), "rollback moves .old back to target");
+
+        // Happy path: incoming exists and replaces target while keeping old.
+        std::fs::write(&missing_incoming, b"new-binary").unwrap();
+        replace_executable_with_rollback(&missing_incoming, &target, &old).unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), b"new-binary");
+        assert_eq!(std::fs::read(&old).unwrap(), b"original-binary");
+        assert!(!missing_incoming.exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn updates_dir_honors_cache_dir_override() {
+        let dir = updates_dir_with(Some(OsStr::new("/custom/cache"))).unwrap();
+        assert_eq!(dir, PathBuf::from("/custom/cache").join("updates"));
+        // Empty override falls back to ProjectDirs.
+        let fallback = updates_dir_with(Some(OsStr::new(""))).unwrap();
+        assert!(fallback.ends_with("updates"));
+        assert_ne!(fallback, PathBuf::from("updates"));
     }
 
     #[test]

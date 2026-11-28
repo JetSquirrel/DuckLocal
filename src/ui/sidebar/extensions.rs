@@ -27,11 +27,14 @@ pub(super) enum ExtensionList {
 }
 
 impl Sidebar {
-    /// Re-read the list from the engine.
+    /// Re-read the list from the engine. Uses a monotonic generation counter
+    /// so stale completions from an earlier connection or load are discarded.
     pub(super) fn reload_extensions(&mut self, cx: &mut Context<Self>) {
         if matches!(self.extensions, ExtensionList::Loading) {
             return;
         }
+        self.extensions_gen = self.extensions_gen.wrapping_add(1);
+        let generation = self.extensions_gen;
         // Keep showing the old list while the new one loads, so a row's
         // buttons do not flicker away after every action.
         if !matches!(self.extensions, ExtensionList::Loaded(_)) {
@@ -42,6 +45,9 @@ impl Sidebar {
             let result =
                 smol::unblock(|| crate::db::with_connection(crate::extensions::list_of)).await;
             this.update(cx, |this, cx| {
+                if this.extensions_gen != generation {
+                    return;
+                }
                 this.extensions = match result {
                     Ok(list) => ExtensionList::Loaded(Rc::new(list)),
                     Err(e) => ExtensionList::Failed(e.to_string()),
