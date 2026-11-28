@@ -14,11 +14,20 @@
 
 use std::ffi::{c_char, CStr, CString};
 use std::path::Path;
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::Duration;
 
 use duckdb::Connection;
 
 /// Rows the preview shows.
 const PREVIEW_ROWS: usize = 50;
+/// Columns the preview renders, so very wide files stay fast and readable.
+const MAX_PREVIEW_COLUMNS: usize = 100;
+/// Rows DuckDB's CSV/JSON sniffer inspects for schema inference.
+const SAMPLE_ROWS: usize = 2048;
+/// Hard ceiling on preview query runtime so a huge or pathological file cannot
+/// hang Quick Look.
+const PREVIEW_TIMEOUT: Duration = Duration::from_secs(5);
 /// A longer cell is cut, so one wide JSON value cannot make the page huge.
 const MAX_CELL_CHARS: usize = 200;
 
@@ -98,6 +107,8 @@ struct Table {
     /// A database table's name; `None` for a data file.
     name: Option<String>,
     columns: Vec<(String, String)>,
+    /// Total columns in the relation before `MAX_PREVIEW_COLUMNS` truncation.
+    total_columns: usize,
     rows: Vec<Vec<Option<String>>>,
     /// Known without a scan, or not shown.
     row_count: Option<i64>,
@@ -118,14 +129,71 @@ fn literal(value: &str) -> String {
     format!("'{}'", value.replace('\'', "''"))
 }
 
+/// Escape DuckDB glob metacharacters (`*`, `?`, `[`) so a single file whose
+/// name contains them (e.g. `report[2026].parquet`) is read literally instead
+/// of failing or matching sibling files.
+fn glob_literal(path: &str) -> String {
+    let mut escaped = String::with_capacity(path.len());
+    for ch in path.chars() {
+        match ch {
+            '*' => escaped.push_str("[*]"),
+            '?' => escaped.push_str("[?]"),
+            '[' => escaped.push_str("[[]"),
+            _ => escaped.push(ch),
+        }
+    }
+    literal(&escaped)
+}
+
 fn quote(name: &str) -> String {
     format!("\"{}\"", name.replace('"', "\"\""))
+}
+
+/// Interrupts a DuckDB connection if a preview takes longer than `timeout`.
+/// Dropping the guard wakes and joins the timer thread immediately.
+struct PreviewDeadline {
+    done: Arc<(Mutex<bool>, Condvar)>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl PreviewDeadline {
+    fn start(conn: &Connection, timeout: Duration) -> Self {
+        let interrupt = conn.interrupt_handle();
+        let done = Arc::new((Mutex::new(false), Condvar::new()));
+        let done_bg = Arc::clone(&done);
+        let handle = std::thread::spawn(move || {
+            let (lock, cvar) = &*done_bg;
+            let finished = lock.lock().unwrap_or_else(|e| e.into_inner());
+            let (finished, _) = cvar
+                .wait_timeout_while(finished, timeout, |done| !*done)
+                .unwrap_or_else(|e| e.into_inner());
+            if !*finished {
+                interrupt.interrupt();
+            }
+        });
+        Self {
+            done,
+            handle: Some(handle),
+        }
+    }
+}
+
+impl Drop for PreviewDeadline {
+    fn drop(&mut self) {
+        let (lock, cvar) = &*self.done;
+        *lock.lock().unwrap_or_else(|e| e.into_inner()) = true;
+        cvar.notify_one();
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
 }
 
 fn build(path: &str) -> Result<Preview> {
     let format = Format::of(path).ok_or("DuckLocal does not preview this kind of file.")?;
     let file_size = std::fs::metadata(path)?.len();
     let conn = Connection::open_in_memory()?;
+    let _deadline = PreviewDeadline::start(&conn, PREVIEW_TIMEOUT);
     // The sandbox has no network, and a preview has no business downloading.
     conn.execute_batch(
         "SET autoinstall_known_extensions = false; SET autoload_known_extensions = false;",
@@ -133,11 +201,11 @@ fn build(path: &str) -> Result<Preview> {
     let mut facts = Vec::new();
     let tables = match format {
         Format::Parquet => {
+            let escaped = glob_literal(path);
             let (rows, groups, created_by): (i64, i64, Option<String>) = conn.query_row(
                 &format!(
                     "SELECT num_rows, num_row_groups, created_by \
-                     FROM parquet_file_metadata({})",
-                    literal(path)
+                     FROM parquet_file_metadata({escaped})"
                 ),
                 [],
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
@@ -147,8 +215,7 @@ fn build(path: &str) -> Result<Preview> {
                 .query_row(
                     &format!(
                         "SELECT string_agg(DISTINCT compression, ', ') \
-                         FROM parquet_metadata({})",
-                        literal(path)
+                         FROM parquet_metadata({escaped})"
                     ),
                     [],
                     |r| r.get(0),
@@ -161,20 +228,26 @@ fn build(path: &str) -> Result<Preview> {
             if let Some(created_by) = created_by {
                 facts.push(("Written by".into(), created_by));
             }
-            let mut table = read_table(&conn, &format!("read_parquet({})", literal(path)), None)?;
+            let mut table = read_table(&conn, &format!("read_parquet({escaped})"), None)?;
             table.row_count = Some(rows);
             vec![table]
         }
-        Format::Csv => vec![read_table(
-            &conn,
-            &format!("read_csv_auto({})", literal(path)),
-            None,
-        )?],
-        Format::Json => vec![read_table(
-            &conn,
-            &format!("read_json_auto({})", literal(path)),
-            None,
-        )?],
+        Format::Csv => {
+            let escaped = glob_literal(path);
+            vec![read_table_single_pass(
+                &conn,
+                &format!("read_csv_auto({escaped}, sample_size = {SAMPLE_ROWS})"),
+                None,
+            )?]
+        }
+        Format::Json => {
+            let escaped = glob_literal(path);
+            vec![read_table_single_pass(
+                &conn,
+                &format!("read_json_auto({escaped}, sample_size = {SAMPLE_ROWS})"),
+                None,
+            )?]
+        }
         Format::Database => {
             conn.execute_batch(&format!("ATTACH {} AS f (READ_ONLY)", literal(path)))?;
             let version: Option<String> = conn
@@ -228,12 +301,30 @@ fn build(path: &str) -> Result<Preview> {
     })
 }
 
-/// The columns and first rows of `relation`, every value as text.
+/// Materialize at most `PREVIEW_ROWS` once into an in-memory temp table so
+/// text readers (`read_csv_auto` / `read_json_auto`) do not open and sniff the
+/// file twice (once for `DESCRIBE`, again for `SELECT`).
+fn read_table_single_pass(
+    conn: &Connection,
+    relation: &str,
+    name: Option<String>,
+) -> Result<Table> {
+    conn.execute_batch(&format!(
+        "CREATE OR REPLACE TEMP TABLE __preview AS SELECT * FROM {relation} LIMIT {PREVIEW_ROWS}"
+    ))?;
+    read_table(conn, "__preview", name)
+}
+
+/// The columns and first rows of `relation`, every value as text, capped to
+/// `MAX_PREVIEW_COLUMNS` columns and `PREVIEW_ROWS` rows.
 fn read_table(conn: &Connection, relation: &str, name: Option<String>) -> Result<Table> {
     let mut describe = conn.prepare(&format!("DESCRIBE SELECT * FROM {relation}"))?;
-    let columns: Vec<(String, String)> = describe
+    let all_columns: Vec<(String, String)> = describe
         .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
         .collect::<std::result::Result<_, _>>()?;
+    let total_columns = all_columns.len();
+    let columns: Vec<(String, String)> =
+        all_columns.into_iter().take(MAX_PREVIEW_COLUMNS).collect();
     let mut rows = Vec::new();
     if !columns.is_empty() {
         let select = columns
@@ -256,6 +347,7 @@ fn read_table(conn: &Connection, relation: &str, name: Option<String>) -> Result
     Ok(Table {
         name,
         columns,
+        total_columns,
         rows,
         row_count: None,
     })
@@ -338,7 +430,7 @@ impl Preview {
             if let Some(rows) = table.row_count {
                 meta.push(format!("{} rows", group_digits(rows)));
             }
-            meta.push(format!("{} columns", table.columns.len()));
+            meta.push(format!("{} columns", table.total_columns));
         }
         meta.extend(self.facts.iter().map(|(k, v)| format!("{k}: {v}")));
 
@@ -395,6 +487,13 @@ fn table_html(table: &Table) -> String {
     if table.rows.len() == PREVIEW_ROWS && more {
         out.push_str(&format!(
             "<p class=\"note\">First {PREVIEW_ROWS} rows. Open in DuckLocal for the rest.</p>"
+        ));
+    }
+    if table.total_columns > table.columns.len() {
+        out.push_str(&format!(
+            "<p class=\"note\">First {} of {} columns. Open in DuckLocal for the rest.</p>",
+            table.columns.len(),
+            table.total_columns
         ));
     }
     out
@@ -508,5 +607,67 @@ mod tests {
             assert!(CStr::from_ptr(html).to_string_lossy().contains("<table>"));
             ducklocal_preview_free(html);
         }
+    }
+
+    #[test]
+    fn filenames_with_glob_characters_are_read_literally() {
+        let sub = dir().join("glob_literal");
+        std::fs::create_dir_all(&sub).unwrap();
+
+        // Sibling files that an unescaped `[1]` / `[2]` glob would match instead.
+        std::fs::write(sub.join("sales1.csv"), "k\nwrong_sibling\n").unwrap();
+        let bracket_csv = sub.join("sales[1].csv");
+        std::fs::write(&bracket_csv, "k\nliteral_csv\n").unwrap();
+        let html = preview_html(bracket_csv.to_str().unwrap());
+        assert!(html.contains("literal_csv"), "{html}");
+        assert!(!html.contains("wrong_sibling"), "{html}");
+
+        std::fs::write(sub.join("events1.jsonl"), "{\"k\":\"wrong_json\"}\n").unwrap();
+        let bracket_json = sub.join("events[1].jsonl");
+        std::fs::write(&bracket_json, "{\"k\":\"literal_json\"}\n").unwrap();
+        let html = preview_html(bracket_json.to_str().unwrap());
+        assert!(html.contains("literal_json"), "{html}");
+        assert!(!html.contains("wrong_json"), "{html}");
+
+        let conn = Connection::open_in_memory().unwrap();
+        let sibling_pq = sub.join("report2.parquet");
+        conn.execute_batch(&format!(
+            "COPY (SELECT 'wrong_parquet' AS k) TO {} (FORMAT parquet)",
+            literal(sibling_pq.to_str().unwrap())
+        ))
+        .unwrap();
+        let bracket_pq = sub.join("report[2].parquet");
+        conn.execute_batch(&format!(
+            "COPY (SELECT 'literal_parquet' AS k) TO {} (FORMAT parquet)",
+            literal(bracket_pq.to_str().unwrap())
+        ))
+        .unwrap();
+        let html = preview_html(bracket_pq.to_str().unwrap());
+        assert!(html.contains("literal_parquet"), "{html}");
+        assert!(!html.contains("wrong_parquet"), "{html}");
+    }
+
+    #[test]
+    fn wide_tables_cap_rendered_columns() {
+        let wide_csv = dir().join("wide.csv");
+        let total = MAX_PREVIEW_COLUMNS + 25;
+        let headers: Vec<String> = (0..total).map(|i| format!("c{i}")).collect();
+        let values: Vec<String> = (0..total).map(|i| i.to_string()).collect();
+        std::fs::write(
+            &wide_csv,
+            format!("{}\n{}\n", headers.join(","), values.join(",")),
+        )
+        .unwrap();
+        let html = preview_html(wide_csv.to_str().unwrap());
+        assert!(html.contains(&format!("{total} columns")), "{html}");
+        assert!(
+            html.contains(&format!("First {MAX_PREVIEW_COLUMNS} of {total} columns")),
+            "{html}"
+        );
+        assert!(html.contains("<th>c0<small>"), "{html}");
+        assert!(
+            !html.contains(&format!("<th>c{MAX_PREVIEW_COLUMNS}<small>")),
+            "{html}"
+        );
     }
 }

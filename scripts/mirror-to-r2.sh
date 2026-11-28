@@ -23,7 +23,13 @@ set -eu
 
 tag=${1:?usage: mirror-to-r2.sh <tag> [package ...]}
 shift
+# Validate tag format before interpolating it into URLs, object keys, or JSON.
+if ! printf '%s' "$tag" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'; then
+  echo "invalid release tag: $tag" >&2
+  exit 1
+fi
 bucket=${R2_BUCKET:-ducklocalapp}
+wrangler_version=${WRANGLER_VERSION:-4.169.0}
 names="ducklocal-macos-arm64.dmg ducklocal-linux-x86_64.tar.gz ducklocal-windows-x86_64.zip"
 
 manifest=$(mktemp)
@@ -39,8 +45,16 @@ if [ $# -eq 0 ]; then
 fi
 
 put() {
-  npx --yes wrangler@4 r2 object put "$bucket/$1" --remote \
-    --file "$2" --content-type "$3" --cache-control "$4"
+  if command -v wrangler >/dev/null 2>&1; then
+    wrangler r2 object put "$bucket/$1" --remote \
+      --file "$2" --content-type "$3" --cache-control "$4"
+  elif [ -z "${CI:-}" ]; then
+    npx --yes "wrangler@${wrangler_version}" r2 object put "$bucket/$1" --remote \
+      --file "$2" --content-type "$3" --cache-control "$4"
+  else
+    echo "mirror-to-r2.sh: wrangler must be pre-installed in CI without R2 credentials in env" >&2
+    exit 1
+  fi
 }
 
 sha256() {

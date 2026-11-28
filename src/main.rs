@@ -14,6 +14,8 @@ mod history;
 mod i18n;
 mod overview;
 #[cfg(test)]
+// Counting global allocator is opt-in (`--features perf-probe`) and heavy
+// benchmarks are `#[ignore]`.
 mod perf_probe;
 mod profile;
 mod query;

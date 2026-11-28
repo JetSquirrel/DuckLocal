@@ -28,6 +28,8 @@ impl Sandbox {
             .env("HOME", self.0.join("home"))
             .env("XDG_CONFIG_HOME", self.0.join("home"))
             .env("XDG_DATA_HOME", self.0.join("home"))
+            .env("DUCKLOCAL_DATA_DIR", self.0.join("home"))
+            .env("DUCKLOCAL_CACHE_DIR", self.0.join("home"))
             .env("RUST_LOG", "trace")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -143,7 +145,16 @@ impl Sandbox {
 
 impl Drop for Sandbox {
     fn drop(&mut self) {
-        std::fs::remove_dir_all(&self.0).unwrap();
+        if let Err(err) = std::fs::remove_dir_all(&self.0) {
+            // Never panic inside Drop: panicking during unwind aborts the
+            // entire test binary, and Windows may transiently hold file locks.
+            if !std::thread::panicking() && err.kind() != std::io::ErrorKind::NotFound {
+                eprintln!(
+                    "warning: failed to remove test sandbox {}: {err}",
+                    self.0.display()
+                );
+            }
+        }
     }
 }
 

@@ -47,6 +47,12 @@ jobs:
       - name: Run tests
         run: cargo test --locked --workspace
 
+      # Keep optional profiling and benchmark features compiling on every PR.
+      - name: Check optional features
+        run: |
+          cargo check --locked --features hotpath,scroll-bench
+          cargo check --locked --tests --features perf-probe
+
   build:
     # The release ships Linux and Windows builds too; nothing else compiles
     # them, so a change that breaks either shows up here, on the pull request,
@@ -65,6 +71,8 @@ jobs:
 
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
 
       # PDBs and C++ debug information are expensive to compile, link and
       # cache on Windows. Keep the existing dependency optimization levels;
@@ -93,18 +101,30 @@ jobs:
 
       - name: Build
         if: runner.os == 'Linux'
-        run: cargo build --locked
+        run: cargo build --locked --workspace
+
+      - name: Check Linux tests and optional features
+        if: runner.os == 'Linux'
+        run: |
+          cargo check --locked --workspace --tests
+          cargo check --locked --features hotpath,scroll-bench
+
+      # Lint Windows-only code (`#[cfg(windows)]`, e.g. `src/windows.rs`) with
+      # the same `-D warnings` bar macOS enforces.
+      - name: Clippy
+        if: runner.os == 'Windows'
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
 
       # cargo test builds the app for the CLI/LSP integration tests too.
       # Building it separately first repeats GPUI compilation with different
       # test-support features. Report compilation separately from execution.
       - name: Compile Windows tests
         if: runner.os == 'Windows'
-        run: cargo test --locked --no-run
+        run: cargo test --locked --workspace --no-run
 
       - name: Run tests
         if: runner.os == 'Windows'
-        run: "cargo test --locked -- --skip perf_probe::"
+        run: cargo test --locked --workspace
 
       - name: Verify Windows executable
         if: runner.os == 'Windows'

@@ -1,61 +1,81 @@
 //! Performance probe harness (test-only).
 //!
-//! Reports wall time, allocation count, and allocated bytes for the paths that
-//! scale with result-set size or catalog size. Allocation counts come from a
-//! counting global allocator installed only in the test binary.
+//! Reports wall time (and, with `--features perf-probe`, allocation count and
+//! allocated bytes) for the paths that scale with result-set size or catalog
+//! size. The counting global allocator is opt-in behind `--features perf-probe`
+//! so regular `cargo test` runs do not replace the global allocator or race on
+//! shared counters, and the heavy assertion-less benchmarks are `#[ignore]`.
 //!
 //! Run one probe at a time so the numbers are not interleaved:
 //!
 //! ```text
-//! cargo test --release perf_a -- --nocapture --test-threads=1
+//! cargo test --release --features perf-probe perf_a -- --ignored --nocapture --test-threads=1
 //! ```
 //!
 //! Probes: A row materialization, B result filter, C catalog load,
 //! D chart data, E completion candidates.
 
-use std::alloc::{GlobalAlloc, Layout, System};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
-static ALLOCS: AtomicU64 = AtomicU64::new(0);
-static BYTES: AtomicU64 = AtomicU64::new(0);
+#[cfg(all(feature = "perf-probe", not(feature = "hotpath-alloc")))]
+mod alloc_counter {
+    use std::alloc::{GlobalAlloc, Layout, System};
+    use std::sync::atomic::{AtomicU64, Ordering};
 
-struct Counting;
+    static ALLOCS: AtomicU64 = AtomicU64::new(0);
+    static BYTES: AtomicU64 = AtomicU64::new(0);
 
-unsafe impl GlobalAlloc for Counting {
-    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        ALLOCS.fetch_add(1, Ordering::Relaxed);
-        BYTES.fetch_add(layout.size() as u64, Ordering::Relaxed);
-        unsafe { System.alloc(layout) }
+    struct Counting;
+
+    unsafe impl GlobalAlloc for Counting {
+        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+            ALLOCS.fetch_add(1, Ordering::Relaxed);
+            BYTES.fetch_add(layout.size() as u64, Ordering::Relaxed);
+            unsafe { System.alloc(layout) }
+        }
+        unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+            unsafe { System.dealloc(ptr, layout) }
+        }
+        unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+            ALLOCS.fetch_add(1, Ordering::Relaxed);
+            BYTES.fetch_add(new_size as u64, Ordering::Relaxed);
+            unsafe { System.realloc(ptr, layout, new_size) }
+        }
     }
-    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-        unsafe { System.dealloc(ptr, layout) }
-    }
-    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-        ALLOCS.fetch_add(1, Ordering::Relaxed);
-        BYTES.fetch_add(new_size as u64, Ordering::Relaxed);
-        unsafe { System.realloc(ptr, layout, new_size) }
+
+    #[global_allocator]
+    static GLOBAL: Counting = Counting;
+
+    pub fn snapshot() -> (u64, u64) {
+        (
+            ALLOCS.load(Ordering::Relaxed),
+            BYTES.load(Ordering::Relaxed),
+        )
     }
 }
 
-#[global_allocator]
-static GLOBAL: Counting = Counting;
-
-/// Time a closure and report allocations made inside it.
+/// Time a closure and report allocations made inside it (when built with
+/// `--features perf-probe`).
 fn probe<T>(name: &str, f: impl FnOnce() -> T) -> T {
-    let a0 = ALLOCS.load(Ordering::Relaxed);
-    let b0 = BYTES.load(Ordering::Relaxed);
+    #[cfg(all(feature = "perf-probe", not(feature = "hotpath-alloc")))]
+    let (a0, b0) = alloc_counter::snapshot();
     let t = Instant::now();
     let out = f();
     let dt = t.elapsed();
-    let allocs = ALLOCS.load(Ordering::Relaxed) - a0;
-    let bytes = BYTES.load(Ordering::Relaxed) - b0;
-    println!(
-        "{name:<44} {:>9.2} ms  {:>12} allocs  {:>10.2} MB",
-        dt.as_secs_f64() * 1000.0,
-        allocs,
-        bytes as f64 / 1e6
-    );
+    #[cfg(all(feature = "perf-probe", not(feature = "hotpath-alloc")))]
+    {
+        let (a1, b1) = alloc_counter::snapshot();
+        let allocs = a1 - a0;
+        let bytes = b1 - b0;
+        println!(
+            "{name:<44} {:>9.2} ms  {:>12} allocs  {:>10.2} MB",
+            dt.as_secs_f64() * 1000.0,
+            allocs,
+            bytes as f64 / 1e6
+        );
+    }
+    #[cfg(not(all(feature = "perf-probe", not(feature = "hotpath-alloc"))))]
+    println!("{name:<44} {:>9.2} ms", dt.as_secs_f64() * 1000.0);
     out
 }
 
@@ -117,6 +137,7 @@ fn wide_table(conn: &duckdb::Connection) {
 }
 
 #[test]
+#[ignore = "perf probe benchmark; run with --features perf-probe -- --ignored --nocapture --test-threads=1"]
 fn perf_a_row_materialization() {
     let conn = duckdb::Connection::open_in_memory().unwrap();
     probe("A0 create 100k x 8 table", || wide_table(&conn));
@@ -144,6 +165,7 @@ fn perf_a_row_materialization() {
 }
 
 #[test]
+#[ignore = "perf probe benchmark; run with --features perf-probe -- --ignored --nocapture --test-threads=1"]
 fn perf_a_temporal_cells() {
     // Dates and timestamps are formatted per cell; at the cell cap that is
     // up to 2M calls, so the formatter's own cost shows directly.
@@ -163,6 +185,7 @@ fn perf_a_temporal_cells() {
 }
 
 #[test]
+#[ignore = "perf probe benchmark; run with --features perf-probe -- --ignored --nocapture --test-threads=1"]
 fn perf_b_filter() {
     let conn = duckdb::Connection::open_in_memory().unwrap();
     wide_table(&conn);
@@ -178,6 +201,7 @@ fn perf_b_filter() {
 }
 
 #[test]
+#[ignore = "perf probe benchmark; run with --features perf-probe -- --ignored --nocapture --test-threads=1"]
 fn perf_c_catalog() {
     let conn = duckdb::Connection::open_in_memory().unwrap();
     probe("C0 create 300 tables x 8 cols", || {
@@ -202,6 +226,7 @@ fn perf_c_catalog() {
 }
 
 #[test]
+#[ignore = "perf probe benchmark; run with --features perf-probe -- --ignored --nocapture --test-threads=1"]
 fn perf_d_chart_build() {
     let conn = duckdb::Connection::open_in_memory().unwrap();
     wide_table(&conn);
@@ -222,6 +247,7 @@ fn perf_d_chart_build() {
 }
 
 #[test]
+#[ignore = "perf probe benchmark; run with --features perf-probe -- --ignored --nocapture --test-threads=1"]
 fn perf_e_completion_candidates() {
     let conn = duckdb::Connection::open_in_memory().unwrap();
     for i in 0..300 {
@@ -240,6 +266,7 @@ fn perf_e_completion_candidates() {
 /// Reproduces the reported hang: a wide PIVOT of node metrics, as used for
 /// "one line per node" charting.
 #[test]
+#[ignore = "perf probe benchmark; run with --features perf-probe -- --ignored --nocapture --test-threads=1"]
 fn perf_f_wide_pivot() {
     for (nodes, minutes) in [(20usize, 20_160usize), (100, 20_160), (500, 20_160)] {
         println!("\n--- {nodes} nodes x {minutes} timestamps ---");

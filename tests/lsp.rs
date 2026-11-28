@@ -14,7 +14,7 @@ use serde_json::{json, Value};
 /// stuck server fails the test on a timeout instead of hanging it forever.
 struct Lsp {
     child: Child,
-    stdin: ChildStdin,
+    stdin: Option<ChildStdin>,
     inbox: Receiver<Value>,
 }
 
@@ -40,15 +40,16 @@ impl Lsp {
         });
         Lsp {
             child,
-            stdin,
+            stdin: Some(stdin),
             inbox: rx,
         }
     }
 
     fn send(&mut self, message: Value) {
         let body = message.to_string();
-        write!(self.stdin, "Content-Length: {}\r\n\r\n{}", body.len(), body)
-            .and_then(|_| self.stdin.flush())
+        let stdin = self.stdin.as_mut().expect("stdin is open");
+        write!(stdin, "Content-Length: {}\r\n\r\n{}", body.len(), body)
+            .and_then(|_| stdin.flush())
             .expect("the frame is written");
     }
 
@@ -122,6 +123,19 @@ impl Lsp {
             .expect("the server exits")
             .code()
             .expect("the server was not killed by a signal")
+    }
+}
+
+impl Drop for Lsp {
+    fn drop(&mut self) {
+        // Close stdin first so the server does not block waiting for input,
+        // then kill and reap the subprocess if it has not already exited
+        // (for example, when a test assertion panicked before shutdown).
+        self.stdin.take();
+        if !matches!(self.child.try_wait(), Ok(Some(_))) {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
     }
 }
 

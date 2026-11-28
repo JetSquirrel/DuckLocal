@@ -55,6 +55,10 @@ hotpath-cpu = ["hotpath/hotpath-cpu"]
 # `ducklocal __scroll-bench`: scroll the results grid in a real window and
 # report GPUI's own frame timings. Never part of a release build.
 scroll-bench = ["gpui-kit/profiler"]
+# Test-only counting global allocator for `src/perf_probe.rs`: opt-in so normal
+# `cargo test` runs do not hijack the global allocator or clash with
+# `hotpath-alloc`.
+perf-probe = []
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem", "Win32_System_Console"] }
@@ -80,8 +84,12 @@ gpui-kit = { git = "https://github.com/longbridge/gpui-kit", rev = "99576db58ec8
 [profile.release]
 opt-level = 3
 lto = true               # Link-time optimization
-strip = true             # Strip symbols
-panic = "abort"          # Smaller panic handling
+# Keep symbol tables so `src/crash.rs` panic backtraces symbolize function
+# names in release builds; full DWARF debug info is still stripped.
+strip = "debuginfo"
+# Unwind (not abort) so `quicklook/src/lib.rs`'s `catch_unwind` FFI guard
+# catches panics instead of aborting the Quick Look XPC host process.
+panic = "unwind"
 codegen-units = 1        # Better optimization
 
 # Optional smaller distribution, without compiling DuckDB's hot C++ loops
