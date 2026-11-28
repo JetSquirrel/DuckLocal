@@ -44,11 +44,18 @@ pub struct AttachedDatabase {
     pub read_only: bool,
 }
 
-fn history_path() -> Result<PathBuf> {
+fn resolve_data_dir(override_dir: Option<std::ffi::OsString>) -> Result<PathBuf> {
+    if let Some(dir) = override_dir.filter(|v| !v.is_empty()) {
+        return Ok(PathBuf::from(dir));
+    }
     let dirs = directories::ProjectDirs::from("", "", "DuckLocal")
         .ok_or_else(|| anyhow!("Cannot resolve app data directory"))?;
-    let data_dir = dirs.data_dir();
-    std::fs::create_dir_all(data_dir)?;
+    Ok(dirs.data_dir().to_path_buf())
+}
+
+fn history_path() -> Result<PathBuf> {
+    let data_dir = resolve_data_dir(std::env::var_os("DUCKLOCAL_DATA_DIR"))?;
+    std::fs::create_dir_all(&data_dir)?;
     Ok(data_dir.join("history.duckdb"))
 }
 
@@ -89,6 +96,20 @@ pub(crate) fn with_test_history(f: impl FnOnce()) {
     f();
 }
 
+fn in_transaction<T>(conn: &Connection, f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
+    conn.execute_batch("BEGIN TRANSACTION")?;
+    match f(conn) {
+        Ok(value) => {
+            conn.execute_batch("COMMIT")?;
+            Ok(value)
+        }
+        Err(error) => {
+            let _ = conn.execute_batch("ROLLBACK");
+            Err(error)
+        }
+    }
+}
+
 pub(crate) fn prepare_schema(conn: &Connection) -> Result<()> {
     conn.execute_batch("CREATE TABLE IF NOT EXISTS schema_version(version BIGINT NOT NULL);")?;
     let version: i64 = conn
@@ -98,67 +119,76 @@ pub(crate) fn prepare_schema(conn: &Connection) -> Result<()> {
         .unwrap_or(0);
 
     if version < 1 {
-        conn.execute_batch(
-            "CREATE TABLE IF NOT EXISTS query_history(
-                id BIGINT PRIMARY KEY,
-                sql VARCHAR NOT NULL,
-                started_at VARCHAR NOT NULL,
-                duration_ms BIGINT NOT NULL,
-                row_count BIGINT,
-                ok BOOLEAN NOT NULL,
-                error VARCHAR
-            );
-            CREATE SEQUENCE IF NOT EXISTS query_history_id START 1;",
-        )?;
-        conn.execute("INSERT INTO schema_version(version) VALUES (?1)", [1])?;
+        in_transaction(conn, |conn| {
+            conn.execute_batch(
+                "CREATE TABLE IF NOT EXISTS query_history(
+                    id BIGINT PRIMARY KEY,
+                    sql VARCHAR NOT NULL,
+                    started_at VARCHAR NOT NULL,
+                    duration_ms BIGINT NOT NULL,
+                    row_count BIGINT,
+                    ok BOOLEAN NOT NULL,
+                    error VARCHAR
+                );
+                CREATE SEQUENCE IF NOT EXISTS query_history_id START 1;",
+            )?;
+            conn.execute("INSERT INTO schema_version(version) VALUES (?1)", [1])?;
+            Ok(())
+        })?;
     }
     if version < 2 {
-        conn.execute_batch(
-            "CREATE TABLE IF NOT EXISTS attached_files(
-                id BIGINT PRIMARY KEY,
-                path VARCHAR NOT NULL,
-                view_name VARCHAR NOT NULL,
-                kind VARCHAR NOT NULL,
-                attached_at VARCHAR NOT NULL
-            );
-            CREATE SEQUENCE IF NOT EXISTS attached_files_id START 1;",
-        )?;
-        conn.execute("INSERT INTO schema_version(version) VALUES (?1)", [2])?;
+        in_transaction(conn, |conn| {
+            conn.execute_batch(
+                "CREATE TABLE IF NOT EXISTS attached_files(
+                    id BIGINT PRIMARY KEY,
+                    path VARCHAR NOT NULL,
+                    view_name VARCHAR NOT NULL,
+                    kind VARCHAR NOT NULL,
+                    attached_at VARCHAR NOT NULL
+                );
+                CREATE SEQUENCE IF NOT EXISTS attached_files_id START 1;",
+            )?;
+            conn.execute("INSERT INTO schema_version(version) VALUES (?1)", [2])?;
+            Ok(())
+        })?;
     }
     if version < 3 {
-        conn.execute_batch(
-            "CREATE TABLE IF NOT EXISTS settings(
-                key VARCHAR PRIMARY KEY,
-                value VARCHAR
-            );",
-        )?;
-        conn.execute(
-            "INSERT INTO schema_version(version) VALUES (?1)",
-            [SCHEMA_VERSION],
-        )?;
+        in_transaction(conn, |conn| {
+            conn.execute_batch(
+                "CREATE TABLE IF NOT EXISTS settings(
+                    key VARCHAR PRIMARY KEY,
+                    value VARCHAR
+                );",
+            )?;
+            conn.execute("INSERT INTO schema_version(version) VALUES (?1)", [3])?;
+            Ok(())
+        })?;
     }
     if version < 4 {
-        conn.execute_batch("ALTER TABLE attached_files ADD COLUMN sheet VARCHAR;")?;
-        conn.execute(
-            "INSERT INTO schema_version(version) VALUES (?1)",
-            [SCHEMA_VERSION],
-        )?;
+        in_transaction(conn, |conn| {
+            conn.execute_batch("ALTER TABLE attached_files ADD COLUMN sheet VARCHAR;")?;
+            conn.execute("INSERT INTO schema_version(version) VALUES (?1)", [4])?;
+            Ok(())
+        })?;
     }
     if version < 5 {
-        conn.execute_batch(
-            "CREATE TABLE IF NOT EXISTS attached_databases(
-                id BIGINT PRIMARY KEY,
-                path VARCHAR NOT NULL,
-                alias VARCHAR NOT NULL UNIQUE,
-                read_only BOOLEAN NOT NULL,
-                attached_at VARCHAR NOT NULL
-            );
-            CREATE SEQUENCE IF NOT EXISTS attached_databases_id START 1;",
-        )?;
-        conn.execute(
-            "INSERT INTO schema_version(version) VALUES (?1)",
-            [SCHEMA_VERSION],
-        )?;
+        in_transaction(conn, |conn| {
+            conn.execute_batch(
+                "CREATE TABLE IF NOT EXISTS attached_databases(
+                    id BIGINT PRIMARY KEY,
+                    path VARCHAR NOT NULL,
+                    alias VARCHAR NOT NULL UNIQUE,
+                    read_only BOOLEAN NOT NULL,
+                    attached_at VARCHAR NOT NULL
+                );
+                CREATE SEQUENCE IF NOT EXISTS attached_databases_id START 1;",
+            )?;
+            conn.execute(
+                "INSERT INTO schema_version(version) VALUES (?1)",
+                [SCHEMA_VERSION],
+            )?;
+            Ok(())
+        })?;
     }
     Ok(())
 }
@@ -261,15 +291,17 @@ pub fn register_attached_sheets_to(
     kind: &str,
     entries: &[(Option<String>, String)],
 ) -> Result<()> {
-    conn.execute("DELETE FROM attached_files WHERE path = ?1", [path])?;
-    for (sheet, view_name) in entries {
-        conn.execute(
-            "INSERT INTO attached_files(id, path, view_name, kind, attached_at, sheet)
-             VALUES (nextval('attached_files_id'), ?1, ?2, ?3, ?4, ?5)",
-            duckdb::params![path, view_name, kind, now_timestamp(), sheet],
-        )?;
-    }
-    Ok(())
+    in_transaction(conn, |conn| {
+        conn.execute("DELETE FROM attached_files WHERE path = ?1", [path])?;
+        for (sheet, view_name) in entries {
+            conn.execute(
+                "INSERT INTO attached_files(id, path, view_name, kind, attached_at, sheet)
+                 VALUES (nextval('attached_files_id'), ?1, ?2, ?3, ?4, ?5)",
+                duckdb::params![path, view_name, kind, now_timestamp(), sheet],
+            )?;
+        }
+        Ok(())
+    })
 }
 
 /// Registration order (oldest first), matching the sidebar display order.
@@ -313,21 +345,23 @@ pub fn register_attached_database(database: &AttachedDatabase) -> Result<()> {
 }
 
 pub fn register_attached_database_to(conn: &Connection, database: &AttachedDatabase) -> Result<()> {
-    conn.execute(
-        "DELETE FROM attached_databases WHERE path = ?1",
-        [&database.path],
-    )?;
-    conn.execute(
-        "INSERT INTO attached_databases(id, path, alias, read_only, attached_at)
-         VALUES (nextval('attached_databases_id'), ?1, ?2, ?3, ?4)",
-        duckdb::params![
-            database.path,
-            database.alias,
-            database.read_only,
-            now_timestamp()
-        ],
-    )?;
-    Ok(())
+    in_transaction(conn, |conn| {
+        conn.execute(
+            "DELETE FROM attached_databases WHERE path = ?1",
+            [&database.path],
+        )?;
+        conn.execute(
+            "INSERT INTO attached_databases(id, path, alias, read_only, attached_at)
+             VALUES (nextval('attached_databases_id'), ?1, ?2, ?3, ?4)",
+            duckdb::params![
+                database.path,
+                database.alias,
+                database.read_only,
+                now_timestamp()
+            ],
+        )?;
+        Ok(())
+    })
 }
 
 /// Registration order, oldest first: the order they are attached in.
@@ -593,5 +627,130 @@ mod tests {
             get_setting_of(&conn, "language").unwrap(),
             Some("zh".into())
         );
+    }
+
+    #[test]
+    fn migrations_record_step_versions_and_recover_from_failed_step() {
+        let fresh = Connection::open_in_memory().unwrap();
+        prepare_schema(&fresh).unwrap();
+        let mut stmt = fresh
+            .prepare("SELECT version FROM schema_version ORDER BY version")
+            .unwrap();
+        let versions: Vec<i64> = stmt
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        assert_eq!(versions, vec![1, 2, 3, 4, 5]);
+
+        // Simulate a v2 store where step 4 fails (`attached_files` missing).
+        // Step 3 must stamp version 3 (not 5) so step 4 & 5 still run later.
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE schema_version(version BIGINT NOT NULL);
+             INSERT INTO schema_version(version) VALUES (1), (2);",
+        )
+        .unwrap();
+        assert!(prepare_schema(&conn).is_err());
+        let max_version: i64 = conn
+            .query_row("SELECT max(version) FROM schema_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(max_version, 3);
+
+        // Once the v2 table is present, re-running completes v4 and v5.
+        conn.execute_batch(
+            "CREATE TABLE attached_files(
+                id BIGINT PRIMARY KEY,
+                path VARCHAR NOT NULL,
+                view_name VARCHAR NOT NULL,
+                kind VARCHAR NOT NULL,
+                attached_at VARCHAR NOT NULL
+            );
+            CREATE SEQUENCE attached_files_id START 1;",
+        )
+        .unwrap();
+        prepare_schema(&conn).unwrap();
+        let max_version: i64 = conn
+            .query_row("SELECT max(version) FROM schema_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(max_version, SCHEMA_VERSION);
+        assert!(attached_databases_of(&conn).unwrap().is_empty());
+    }
+
+    #[test]
+    fn failed_registration_rolls_back_and_preserves_prior_rows() {
+        let conn = Connection::open_in_memory().unwrap();
+        prepare_schema(&conn).unwrap();
+        let logs = AttachedDatabase {
+            path: "/a/logs.duckdb".into(),
+            alias: "logs".into(),
+            read_only: false,
+        };
+        let metrics = AttachedDatabase {
+            path: "/a/metrics.duckdb".into(),
+            alias: "metrics".into(),
+            read_only: false,
+        };
+        register_attached_database_to(&conn, &logs).unwrap();
+        register_attached_database_to(&conn, &metrics).unwrap();
+
+        // Re-registering an existing path with a colliding alias must fail
+        // atomically without deleting its previous registration.
+        let colliding = AttachedDatabase {
+            path: "/a/metrics.duckdb".into(),
+            alias: "logs".into(),
+            read_only: true,
+        };
+        assert!(register_attached_database_to(&conn, &colliding).is_err());
+        assert_eq!(attached_databases_of(&conn).unwrap(), vec![logs, metrics]);
+
+        // Mid-loop failure in `register_attached_sheets_to` must also roll back
+        // the preceding DELETE so prior sheet rows are preserved.
+        let constrained = Connection::open_in_memory().unwrap();
+        constrained
+            .execute_batch(
+                "CREATE TABLE attached_files(
+                    id BIGINT PRIMARY KEY,
+                    path VARCHAR NOT NULL,
+                    view_name VARCHAR NOT NULL CHECK (view_name <> 'bad'),
+                    kind VARCHAR NOT NULL,
+                    attached_at VARCHAR NOT NULL,
+                    sheet VARCHAR
+                );
+                CREATE SEQUENCE attached_files_id START 1;",
+            )
+            .unwrap();
+        register_attached_sheets_to(
+            &constrained,
+            "/data/book.xlsx",
+            "excel",
+            &[(Some("Initial".into()), "initial_view".into())],
+        )
+        .unwrap();
+        let err = register_attached_sheets_to(
+            &constrained,
+            "/data/book.xlsx",
+            "excel",
+            &[
+                (Some("First".into()), "ok_view".into()),
+                (Some("Second".into()), "bad".into()),
+            ],
+        );
+        assert!(err.is_err());
+        let files = attached_files_of(&constrained).unwrap();
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].view_name, "initial_view");
+        assert_eq!(files[0].sheet.as_deref(), Some("Initial"));
+    }
+
+    #[test]
+    fn data_dir_override_uses_non_empty_env_value() {
+        let custom = PathBuf::from("/tmp/ducklocal-isolated-history");
+        assert_eq!(
+            resolve_data_dir(Some(custom.as_os_str().to_os_string())).unwrap(),
+            custom
+        );
+        let fallback = resolve_data_dir(Some(std::ffi::OsString::new())).unwrap();
+        assert_eq!(fallback, resolve_data_dir(None).unwrap());
     }
 }

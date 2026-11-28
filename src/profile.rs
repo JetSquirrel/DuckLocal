@@ -47,8 +47,14 @@ fn shape_of(data_type: &str) -> Shape {
         "TINYINT" | "SMALLINT" | "INTEGER" | "BIGINT" | "HUGEINT" | "UTINYINT" | "USMALLINT"
         | "UINTEGER" | "UBIGINT" | "UHUGEINT" | "FLOAT" | "REAL" | "DOUBLE" | "DECIMAL"
         | "NUMERIC" => Shape::Numeric,
-        "DATE" | "TIMESTAMP" | "DATETIME" | "TIMESTAMP_S" | "TIMESTAMP_MS" | "TIMESTAMP_NS"
-        | "TIMESTAMPTZ" => Shape::Temporal,
+        "DATE"
+        | "TIMESTAMP"
+        | "DATETIME"
+        | "TIMESTAMP_S"
+        | "TIMESTAMP_MS"
+        | "TIMESTAMP_NS"
+        | "TIMESTAMPTZ"
+        | "TIMESTAMP WITH TIME ZONE" => Shape::Temporal,
         _ => Shape::Plain,
     }
 }
@@ -141,13 +147,25 @@ fn branch(name: &str, data_type: &str, relation: &str) -> String {
         ),
     };
 
+    let as_date = |expr: &str| {
+        if is_timestamptz(data_type) {
+            // Bundled DuckDB ships without ICU, so `CAST(TIMESTAMPTZ AS DATE)`
+            // fails; project via UTC microseconds instead.
+            format!("CAST(make_timestamp(epoch_us({expr})) AS DATE)")
+        } else {
+            format!("CAST({expr} AS DATE)")
+        }
+    };
+
     let (covered, span) = match shape {
         // Days the column names, against days between its ends. Equal means
         // continuous; fewer means holes, and the difference is how many.
         Shape::Temporal => (
-            format!("CAST(count(DISTINCT CAST({column} AS DATE)) AS BIGINT)"),
+            format!("CAST(count(DISTINCT {}) AS BIGINT)", as_date(&column)),
             format!(
-                "CAST(CAST(max({column}) AS DATE) - CAST(min({column}) AS DATE) + 1 AS BIGINT)"
+                "CAST({} - {} + 1 AS BIGINT)",
+                as_date(&format!("max({column})")),
+                as_date(&format!("min({column})")),
             ),
         ),
         _ => (
@@ -194,6 +212,11 @@ fn branch(name: &str, data_type: &str, relation: &str) -> String {
          {numbers} AS numbers \
          FROM {relation}"
     )
+}
+
+fn is_timestamptz(data_type: &str) -> bool {
+    let upper = data_type.trim().to_uppercase();
+    upper == "TIMESTAMPTZ" || upper == "TIMESTAMP WITH TIME ZONE"
 }
 
 fn is_text(data_type: &str) -> bool {
@@ -414,4 +437,34 @@ fn spread(median: &str, max: Option<&str>) -> Option<f64> {
     }
     let ratio = (max / median).abs();
     Some((ratio * 10.0).round() / 10.0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shape_of_recognizes_timestamp_with_time_zone() {
+        assert!(shape_of("TIMESTAMP WITH TIME ZONE") == Shape::Temporal);
+        assert!(shape_of("TIMESTAMPTZ") == Shape::Temporal);
+    }
+
+    #[test]
+    fn profiles_timestamp_with_time_zone_without_icu() {
+        let conn = Connection::open_in_memory_with_flags(crate::db::config().unwrap()).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE events (ts TIMESTAMPTZ);
+             INSERT INTO events VALUES
+                (TIMESTAMPTZ '2026-01-01 01:00:00+00'),
+                (TIMESTAMPTZ '2026-01-01 23:00:00+00'),
+                (TIMESTAMPTZ '2026-01-03 12:00:00+00');",
+        )
+        .unwrap();
+        let profile = run(&conn, "events", "events").unwrap();
+        let col = &profile["columns"][0];
+        assert_eq!(col["type"], "TIMESTAMP WITH TIME ZONE");
+        assert_eq!(col["covered_days"], 2);
+        assert_eq!(col["span_days"], 3);
+        assert_eq!(col["missing_days"], 1);
+    }
 }

@@ -29,10 +29,19 @@ const PENDING_MARKER: &str = "crash.pending";
 /// How many crash reports are kept, newest first.
 const KEPT_REPORTS: usize = 10;
 
+fn resolve_logs_dir(override_dir: Option<std::ffi::OsString>) -> Option<PathBuf> {
+    let data_dir = match override_dir.filter(|v| !v.is_empty()) {
+        Some(dir) => PathBuf::from(dir),
+        None => directories::ProjectDirs::from("", "", "DuckLocal")?
+            .data_dir()
+            .to_path_buf(),
+    };
+    Some(data_dir.join("logs"))
+}
+
 /// Where the log and the crash reports live: beside the history store.
 pub fn logs_dir() -> Option<PathBuf> {
-    let dirs = directories::ProjectDirs::from("", "", "DuckLocal")?;
-    Some(dirs.data_dir().join("logs"))
+    resolve_logs_dir(std::env::var_os("DUCKLOCAL_DATA_DIR"))
 }
 
 /// Log to stderr as before and to the log file, then install the panic hook.
@@ -226,5 +235,18 @@ mod tests {
         left.sort();
         assert_eq!(left, ["crash-100.log", "crash-2000.log", "ducklocal.log"]);
         fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn logs_dir_override_uses_non_empty_env_value() {
+        let custom = PathBuf::from("/tmp/ducklocal-isolated-crash");
+        assert_eq!(
+            resolve_logs_dir(Some(custom.as_os_str().to_os_string())),
+            Some(custom.join("logs"))
+        );
+        assert_eq!(
+            resolve_logs_dir(Some(std::ffi::OsString::new())),
+            resolve_logs_dir(None)
+        );
     }
 }

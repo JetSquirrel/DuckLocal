@@ -90,9 +90,7 @@ fn skip_trivia(script: &str, mut from: usize) -> Option<usize> {
                 .find('\n')
                 .map_or(bytes.len(), |ix| from + ix);
         } else if script[from..].starts_with("/*") {
-            from = script[from + 2..]
-                .find("*/")
-                .map_or(bytes.len(), |ix| from + 2 + ix + 2);
+            from = skip_block_comment(bytes, from);
         } else {
             return (from < bytes.len()).then_some(from);
         }
@@ -107,12 +105,15 @@ fn statement_end(script: &str, start: usize) -> usize {
     while i < bytes.len() {
         match bytes[i] {
             b';' => return i,
+            b'E' | b'e'
+                if bytes.get(i + 1) == Some(&b'\'')
+                    && (i == start || !is_ident_byte(bytes[i - 1])) =>
+            {
+                i = skip_escape_string(script, i + 1);
+                continue;
+            }
             quote @ (b'\'' | b'"') => {
-                // A doubled quote inside is an escaped one: closing and
-                // reopening lands in the same place.
-                i = script[i + 1..]
-                    .find(quote as char)
-                    .map_or(bytes.len(), |ix| i + 1 + ix + 1);
+                i = skip_quoted(bytes, i, quote);
                 continue;
             }
             b'-' if script[i..].starts_with("--") => {
@@ -120,9 +121,7 @@ fn statement_end(script: &str, start: usize) -> usize {
                 continue;
             }
             b'/' if script[i..].starts_with("/*") => {
-                i = script[i + 2..]
-                    .find("*/")
-                    .map_or(bytes.len(), |ix| i + 2 + ix + 2);
+                i = skip_block_comment(bytes, i);
                 continue;
             }
             b'$' => {
@@ -137,6 +136,78 @@ fn statement_end(script: &str, start: usize) -> usize {
             _ => {}
         }
         i += 1;
+    }
+    bytes.len()
+}
+
+/// Whether `byte` can continue an identifier before a quote, so `col_e'...'`
+/// is not misread as an `E'...'` escape string.
+fn is_ident_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'$' || byte >= 0x80
+}
+
+/// Skip a standard single- or double-quoted literal starting at `start`,
+/// where doubled quotes (`''` / `""`) stay inside the literal.
+fn skip_quoted(bytes: &[u8], start: usize, quote: u8) -> usize {
+    let mut i = start + 1;
+    while i < bytes.len() {
+        if bytes[i] == quote {
+            if bytes.get(i + 1) == Some(&quote) {
+                i += 2;
+                continue;
+            }
+            return i + 1;
+        }
+        i += 1;
+    }
+    bytes.len()
+}
+
+/// Skip a DuckDB/PostgreSQL C-style escape string (`E'...'` / `e'...'`)
+/// whose opening quote sits at `quote_start`. Both `\` escapes (`\'`, `\\`)
+/// and doubled quotes (`''`) stay inside the literal.
+fn skip_escape_string(script: &str, quote_start: usize) -> usize {
+    let bytes = script.as_bytes();
+    let mut i = quote_start + 1;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' => {
+                i += 1;
+                if let Some(ch) = script[i..].chars().next() {
+                    i += ch.len_utf8();
+                }
+            }
+            b'\'' => {
+                if bytes.get(i + 1) == Some(&b'\'') {
+                    i += 2;
+                } else {
+                    return i + 1;
+                }
+            }
+            _ => i += 1,
+        }
+    }
+    bytes.len()
+}
+
+/// Skip a block comment starting at `start`, tracking nested `/* ... */`
+/// pairs as DuckDB does.
+fn skip_block_comment(bytes: &[u8], start: usize) -> usize {
+    let mut depth = 1usize;
+    let mut i = start + 2;
+    while i + 1 < bytes.len() {
+        if bytes[i] == b'/' && bytes[i + 1] == b'*' {
+            depth += 1;
+            i += 2;
+        } else if bytes[i] == b'*' && bytes[i + 1] == b'/' {
+            depth -= 1;
+            i += 2;
+            if depth == 0 {
+                return i;
+            }
+        } else {
+            i += 1;
+        }
     }
     bytes.len()
 }
@@ -491,5 +562,57 @@ mod tests {
     fn summaries_are_one_short_line() {
         assert_eq!(summary("SELECT *\n  FROM t", 40), "SELECT * FROM t");
         assert_eq!(summary("SELECT something_long", 8), "SELECT …");
+    }
+
+    #[test]
+    fn escape_strings_and_nested_block_comments_split_accurately() {
+        // C-style escape strings: `\'` stays inside the literal, so the
+        // closing `'` ends the string and the following `;` splits statements.
+        assert_eq!(
+            texts(r"SELECT E'\''; DELETE FROM t; SELECT 'x'"),
+            [
+                (PieceKind::Sql, r"SELECT E'\''"),
+                (PieceKind::Sql, "DELETE FROM t"),
+                (PieceKind::Sql, "SELECT 'x'"),
+            ]
+        );
+        assert_eq!(
+            texts(r"SELECT e'\''; DELETE FROM t; SELECT 'x'"),
+            [
+                (PieceKind::Sql, r"SELECT e'\''"),
+                (PieceKind::Sql, "DELETE FROM t"),
+                (PieceKind::Sql, "SELECT 'x'"),
+            ]
+        );
+        // `\\` escapes the backslash itself, so the next `'` closes the literal.
+        assert_eq!(
+            texts(r"SELECT E'\\'; DELETE FROM t;"),
+            [
+                (PieceKind::Sql, r"SELECT E'\\'"),
+                (PieceKind::Sql, "DELETE FROM t"),
+            ]
+        );
+        // Semicolons inside `E'...'` (including after `\'` or `''`) do not split.
+        assert_eq!(texts(r"SELECT E'a\'b;c'").len(), 1);
+        assert_eq!(texts(r"SELECT E'a''b;c'").len(), 1);
+        // An identifier ending in `e` before a string is not an escape string.
+        assert_eq!(texts(r"SELECT col_e'\'; SELECT 2").len(), 2);
+
+        // Nested block comments track depth in both trivia and statement bodies.
+        assert_eq!(
+            texts("/* outer /* nested ; */ still comment ; */ SELECT 1; SELECT 2"),
+            [
+                (PieceKind::Sql, "SELECT 1"),
+                (PieceKind::Sql, "SELECT 2"),
+            ]
+        );
+        assert_eq!(
+            texts("SELECT /* /* ; */ ; */ 1; SELECT 2"),
+            [
+                (PieceKind::Sql, "SELECT /* /* ; */ ; */ 1"),
+                (PieceKind::Sql, "SELECT 2"),
+            ]
+        );
+        assert_eq!(texts("/* /* nested; */ */"), []);
     }
 }

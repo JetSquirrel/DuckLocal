@@ -20,11 +20,11 @@
 //! channel to answer on, and the window's poll (app.rs) answers it from the
 //! UI thread.
 
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::sync::mpsc;
-use std::sync::{Mutex, PoisonError};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{mpsc, Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -114,6 +114,16 @@ const STATE_TIMEOUT: Duration = Duration::from_secs(5);
 /// with no end should not grow without bound.
 const MAX_REQUEST_BYTES: u64 = 16 * 1024 * 1024;
 
+/// Largest reply line a CLI client reads from the window.
+const MAX_REPLY_BYTES: u64 = 16 * 1024 * 1024;
+
+/// Total wall-clock deadline to receive one request line from a peer.
+const REQUEST_READ_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Cap on simultaneous connection handler threads so slow or stalled clients
+/// cannot block other callers or exhaust thread limits.
+const MAX_CONCURRENT_CONNECTIONS: usize = 16;
+
 /// How long a presence update waits on the window: it answers at once, and
 /// an agent's command must never stall on the courtesy.
 /// A listening loopback port accepts in well under a millisecond; Windows
@@ -185,23 +195,33 @@ pub(crate) fn take_presence() -> Vec<crate::spec::presence::Update> {
 /// Tell the running window what an agent is doing, without starting one or
 /// waiting long on it. Whether a window took it.
 pub(crate) fn notify(update: &crate::spec::presence::Update) -> bool {
-    // A command sends several (`check` one per query): once no window
-    // answered, none will for the rest of this process, and each try would
+    let Some(dir) = data_dir() else {
+        NO_WINDOW.store(true, Ordering::Relaxed);
+        return false;
+    };
+    notify_in(&dir, update, &NO_WINDOW)
+}
+
+fn notify_in(dir: &Path, update: &crate::spec::presence::Update, no_window: &AtomicBool) -> bool {
+    // A command sends several (`check` one per query): once no window is
+    // listening, none will for the rest of this process, and each try would
     // cost a connect timeout against an endpoint a closed window left behind.
-    if NO_WINDOW.load(std::sync::atomic::Ordering::Relaxed) {
+    // Transient timeouts against a live listener do not latch `no_window`.
+    if no_window.load(Ordering::Relaxed) {
         return false;
     }
-    let delivered = data_dir().is_some_and(|dir| {
-        exchange_with(&dir, None, false, Some(update.clone()), NOTIFY_TIMEOUT).is_ok()
-    });
-    if !delivered {
-        NO_WINDOW.store(true, std::sync::atomic::Ordering::Relaxed);
+    match exchange_with(dir, None, false, Some(update.clone()), NOTIFY_TIMEOUT) {
+        Ok(_) => true,
+        Err(Unreachable::NotRunning) => {
+            no_window.store(true, Ordering::Relaxed);
+            false
+        }
+        Err(Unreachable::Timeout(_) | Unreachable::Refused(_)) => false,
     }
-    delivered
 }
 
 /// No window took a presence update from this process.
-static NO_WINDOW: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static NO_WINDOW: AtomicBool = AtomicBool::new(false);
 
 /// State requests waiting for the window, each with where to send it.
 static STATE_WAITERS: Mutex<Vec<mpsc::Sender<Value>>> = Mutex::new(Vec::new());
@@ -236,8 +256,15 @@ fn ask_window_for_state() -> Result<Value, String> {
         .map_err(|_| "the window did not answer within 5s".to_string())
 }
 
-fn data_dir() -> Option<PathBuf> {
+fn resolve_data_dir(override_dir: Option<std::ffi::OsString>) -> Option<PathBuf> {
+    if let Some(dir) = override_dir.filter(|v| !v.is_empty()) {
+        return Some(PathBuf::from(dir));
+    }
     directories::ProjectDirs::from("", "", "DuckLocal").map(|dirs| dirs.data_dir().to_path_buf())
+}
+
+fn data_dir() -> Option<PathBuf> {
+    resolve_data_dir(std::env::var_os("DUCKLOCAL_DATA_DIR"))
 }
 
 /// Start listening for `ducklocal open`, on a thread of its own. A window
@@ -298,43 +325,136 @@ fn listen(dir: &Path) -> anyhow::Result<(TcpListener, String)> {
 
 fn accept_loop(
     (listener, token): (TcpListener, String),
-    accept: impl Fn(Request),
-    state: impl Fn() -> Result<Value, String>,
+    accept: impl Fn(Request) + Send + 'static,
+    state: impl Fn() -> Result<Value, String> + Send + Sync + 'static,
 ) {
+    let token = Arc::new(token);
+    let accept = Arc::new(Mutex::new(accept));
+    let state = Arc::new(state);
+    let active = Arc::new(AtomicUsize::new(0));
+
     for stream in listener.incoming() {
-        let Ok(stream) = stream else { continue };
-        // One connection at a time is plenty for a command a person or an
-        // agent runs; the timeouts keep a stalled one from holding the rest.
-        let reply = match receive(&stream, &token) {
-            Ok(Incoming::Open(request)) => {
-                accept(request);
-                json!({"ok": true})
-            }
-            Ok(Incoming::State) => match state() {
-                Ok(state) => json!({"ok": true, "state": state}),
-                Err(message) => json!({"error": message, "kind": "timeout"}),
-            },
-            Ok(Incoming::Presence(update)) => {
-                PRESENCE
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .push(update);
-                json!({"ok": true})
-            }
-            Err(message) => json!({"error": message}),
-        };
-        let mut stream = stream;
-        let _ = writeln!(stream, "{reply}").and_then(|_| stream.flush());
+        let Ok(mut stream) = stream else { continue };
+        let acquired = active
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+                (n < MAX_CONCURRENT_CONNECTIONS).then_some(n + 1)
+            })
+            .is_ok();
+        if !acquired {
+            let _ = stream.set_write_timeout(Some(Duration::from_millis(200)));
+            let reply = json!({"error": "too many concurrent requests"});
+            let _ = writeln!(stream, "{reply}").and_then(|_| stream.flush());
+            continue;
+        }
+        let token = Arc::clone(&token);
+        let accept = Arc::clone(&accept);
+        let state = Arc::clone(&state);
+        let active_guard = Arc::clone(&active);
+        let spawned = std::thread::Builder::new()
+            .name("ducklocal-open-conn".into())
+            .spawn(move || {
+                struct Release(Arc<AtomicUsize>);
+                impl Drop for Release {
+                    fn drop(&mut self) {
+                        self.0.fetch_sub(1, Ordering::AcqRel);
+                    }
+                }
+                let _release = Release(active_guard);
+                let reply = match receive(&stream, &token) {
+                    Ok(Incoming::Open(request)) => {
+                        accept.lock().unwrap_or_else(PoisonError::into_inner)(request);
+                        json!({"ok": true})
+                    }
+                    Ok(Incoming::State) => match state() {
+                        Ok(state) => json!({"ok": true, "state": state}),
+                        Err(message) => json!({"error": message, "kind": "timeout"}),
+                    },
+                    Ok(Incoming::Presence(update)) => {
+                        PRESENCE
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .push(update);
+                        json!({"ok": true})
+                    }
+                    Err(message) => json!({"error": message}),
+                };
+                let _ = writeln!(stream, "{reply}").and_then(|_| stream.flush());
+            });
+        if spawned.is_err() {
+            active.fetch_sub(1, Ordering::AcqRel);
+        }
     }
 }
 
+enum LineError {
+    TimedOut,
+    TooLarge,
+    Io(std::io::Error),
+    InvalidUtf8,
+}
+
+/// Read one `\n`-terminated UTF-8 line from `stream` within a total wall-clock
+/// `timeout` and at most `max_bytes` bytes. Using a single total deadline
+/// prevents a peer from holding a slot indefinitely by trickling bytes faster
+/// than the per-syscall read timeout.
+fn read_bounded_line(
+    mut stream: &TcpStream,
+    max_bytes: u64,
+    timeout: Duration,
+) -> Result<String, LineError> {
+    let deadline = Instant::now() + timeout;
+    let max_bytes = usize::try_from(max_bytes).unwrap_or(usize::MAX);
+    let mut bytes = Vec::new();
+    let mut chunk = [0u8; 4096];
+
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(LineError::TimedOut);
+        }
+        let _ = stream.set_read_timeout(Some(remaining));
+        let limit = (max_bytes.saturating_sub(bytes.len()) + 1).min(chunk.len());
+        match stream.read(&mut chunk[..limit]) {
+            Ok(0) => break,
+            Ok(n) => {
+                if let Some(nl) = chunk[..n].iter().position(|&b| b == b'\n') {
+                    if bytes.len() + nl + 1 > max_bytes {
+                        return Err(LineError::TooLarge);
+                    }
+                    bytes.extend_from_slice(&chunk[..=nl]);
+                    break;
+                }
+                if bytes.len() + n > max_bytes {
+                    return Err(LineError::TooLarge);
+                }
+                bytes.extend_from_slice(&chunk[..n]);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+                ) =>
+            {
+                return Err(LineError::TimedOut);
+            }
+            Err(e) => return Err(LineError::Io(e)),
+        }
+    }
+
+    String::from_utf8(bytes).map_err(|_| LineError::InvalidUtf8)
+}
+
 fn receive(stream: &TcpStream, token: &str) -> Result<Incoming, String> {
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
-    let mut line = String::new();
-    BufReader::new(stream.take(MAX_REQUEST_BYTES))
-        .read_line(&mut line)
-        .map_err(|e| format!("reading the request: {e}"))?;
+    let _ = stream.set_write_timeout(Some(REQUEST_READ_TIMEOUT));
+    let line = read_bounded_line(stream, MAX_REQUEST_BYTES, REQUEST_READ_TIMEOUT).map_err(|e| {
+        match e {
+            LineError::TimedOut => "reading the request: timed out".to_string(),
+            LineError::TooLarge => "reading the request: request too large".to_string(),
+            LineError::InvalidUtf8 => "reading the request: invalid UTF-8".to_string(),
+            LineError::Io(err) => format!("reading the request: {err}"),
+        }
+    })?;
     let envelope: Envelope =
         serde_json::from_str(&line).map_err(|e| format!("malformed request: {e}"))?;
     if envelope.token != token {
@@ -397,6 +517,7 @@ fn exchange_with(
         TcpStream::connect_timeout(&address, reply_timeout.min(Duration::from_secs(2)))
             .map_err(|_| Unreachable::NotRunning)?;
     let _ = stream.set_read_timeout(Some(reply_timeout));
+    let _ = stream.set_write_timeout(Some(reply_timeout));
     let envelope = Envelope {
         token: endpoint.token,
         request,
@@ -406,11 +527,24 @@ fn exchange_with(
     let line = serde_json::to_string(&envelope).map_err(|e| Unreachable::Refused(e.to_string()))?;
     writeln!(stream, "{line}")
         .and_then(|_| stream.flush())
-        .map_err(|e| Unreachable::Refused(e.to_string()))?;
-    let mut reply = String::new();
-    BufReader::new(&stream)
-        .read_line(&mut reply)
-        .map_err(|e| Unreachable::Refused(e.to_string()))?;
+        .map_err(|e| {
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+            ) {
+                Unreachable::Timeout(e.to_string())
+            } else {
+                Unreachable::Refused(e.to_string())
+            }
+        })?;
+    let reply = read_bounded_line(&stream, MAX_REPLY_BYTES, reply_timeout).map_err(|e| match e {
+        LineError::TimedOut => Unreachable::Timeout("the window did not answer in time".into()),
+        LineError::TooLarge => Unreachable::Refused("the window reply was too large".into()),
+        LineError::InvalidUtf8 => {
+            Unreachable::Refused("the port answered with something other than DuckLocal".into())
+        }
+        LineError::Io(err) => Unreachable::Refused(err.to_string()),
+    })?;
     let reply: serde_json::Value = serde_json::from_str(&reply).map_err(|_| {
         Unreachable::Refused("the port answered with something other than DuckLocal".into())
     })?;
@@ -868,5 +1002,119 @@ mod tests {
         } else {
             assert_eq!(bundle_of(inside), None);
         }
+    }
+
+    #[test]
+    fn stalled_connection_does_not_block_other_clients() {
+        let dir = scratch("no-hol");
+        let listening = listen(&dir).unwrap();
+        let port = listening.0.local_addr().unwrap().port();
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            accept_loop(
+                listening,
+                move |r| tx.send(r).unwrap(),
+                || Ok(json!({"tabs": []})),
+            )
+        });
+
+        // Open a stalled peer that sends a partial line and holds the socket open.
+        let mut stalled = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
+        stalled.write_all(b"{\"partial\":").unwrap();
+        stalled.flush().unwrap();
+
+        let started = Instant::now();
+        deliver(&dir, &request()).unwrap();
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "stalled peer caused head-of-line blocking"
+        );
+        assert_eq!(rx.recv_timeout(Duration::from_secs(2)).unwrap(), request());
+        drop(stalled);
+    }
+
+    #[test]
+    fn read_bounded_line_enforces_total_deadline_and_size_cap() {
+        // Slow-drip peer: sends 1 byte every 40ms with a 120ms total deadline.
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let drip = std::thread::spawn(move || {
+            let (mut peer, _) = listener.accept().unwrap();
+            for _ in 0..10 {
+                if peer.write_all(b"a").is_err() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(40));
+            }
+        });
+        let stream = TcpStream::connect(addr).unwrap();
+        let res = read_bounded_line(&stream, 1024, Duration::from_millis(120));
+        assert!(matches!(res, Err(LineError::TimedOut)));
+        drop(stream);
+        let _ = drip.join();
+
+        // Oversized line exceeds cap.
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let flood = std::thread::spawn(move || {
+            let (mut peer, _) = listener.accept().unwrap();
+            let _ = peer.write_all(&vec![b'x'; 128]);
+        });
+        let stream = TcpStream::connect(addr).unwrap();
+        let res = read_bounded_line(&stream, 32, Duration::from_secs(2));
+        assert!(matches!(res, Err(LineError::TooLarge)));
+        drop(stream);
+        let _ = flood.join();
+    }
+
+    #[test]
+    fn notify_does_not_latch_no_window_on_transient_timeout() {
+        let dir = scratch("notify-latch");
+        let (listener, _token) = listen(&dir).unwrap();
+        let server = std::thread::spawn(move || {
+            // First connection stalls past NOTIFY_TIMEOUT without answering.
+            let (first, _) = listener.accept().unwrap();
+            std::thread::sleep(NOTIFY_TIMEOUT + Duration::from_millis(100));
+            drop(first);
+
+            // Second connection answers normally.
+            let (mut second, _) = listener.accept().unwrap();
+            let _ = read_bounded_line(&second, MAX_REQUEST_BYTES, Duration::from_secs(2));
+            let _ = writeln!(second, "{{\"ok\":true}}");
+            let _ = second.flush();
+        });
+
+        let update = crate::spec::presence::Update {
+            path: "/tmp/demo.dash".into(),
+            agent: "test".into(),
+            activity: crate::spec::presence::Activity::Reading,
+            plots: Vec::new(),
+        };
+        let no_window = AtomicBool::new(false);
+        assert!(!notify_in(&dir, &update, &no_window));
+        assert!(
+            !no_window.load(Ordering::Relaxed),
+            "transient timeout against live listener must not latch NO_WINDOW"
+        );
+        assert!(notify_in(&dir, &update, &no_window));
+        server.join().unwrap();
+
+        // Missing/dead window still latches NO_WINDOW.
+        let dead_dir = scratch("notify-dead");
+        assert!(!notify_in(&dead_dir, &update, &no_window));
+        assert!(no_window.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn data_dir_override_uses_non_empty_env_value() {
+        let custom = PathBuf::from("/tmp/ducklocal-isolated-remote");
+        assert_eq!(
+            resolve_data_dir(Some(custom.as_os_str().to_os_string())),
+            Some(custom)
+        );
+        assert_eq!(
+            resolve_data_dir(Some(std::ffi::OsString::new())),
+            resolve_data_dir(None)
+        );
     }
 }

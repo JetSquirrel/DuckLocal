@@ -4,6 +4,9 @@
 //! sidebar talks to the S3 REST API directly (ListBuckets / ListObjectsV2).
 //! All functions here are blocking; UI code must call them via `smol::unblock`.
 
+use std::sync::LazyLock;
+use std::time::Duration;
+
 use anyhow::{anyhow, Result};
 use hmac::{Hmac, Mac};
 use sha2::{Digest, Sha256};
@@ -13,13 +16,43 @@ use crate::i18n::trf;
 /// Entries returned per prefix level before the listing stops paginating.
 const MAX_LIST_ENTRIES: usize = 1000;
 
+/// Connection establishment timeout for S3 REST calls.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Total per-request timeout so hung endpoints never wedge `smol::unblock` threads.
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Shared HTTP agent for S3 REST calls: explicit timeouts, status codes
+/// inspected directly, and redirects disabled so 301 region redirects are
+/// re-signed rather than auto-followed with stale credentials.
+static HTTP_AGENT: LazyLock<ureq::Agent> = LazyLock::new(|| {
+    ureq::Agent::config_builder()
+        .http_status_as_error(false)
+        .timeout_connect(Some(CONNECT_TIMEOUT))
+        .timeout_global(Some(REQUEST_TIMEOUT))
+        .max_redirects(0)
+        .build()
+        .into()
+});
+
 /// In-memory S3 credentials. Lives only for the session, never written to disk.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct S3Config {
     pub endpoint: String,
     pub region: String,
     pub key_id: String,
     pub secret: String,
+}
+
+impl std::fmt::Debug for S3Config {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("S3Config")
+            .field("endpoint", &self.endpoint)
+            .field("region", &self.region)
+            .field("key_id", &self.key_id)
+            .field("secret", &"<redacted>")
+            .finish()
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -34,6 +67,10 @@ pub struct S3Object {
 pub struct S3Listing {
     pub prefixes: Vec<String>,
     pub objects: Vec<S3Object>,
+    /// True when the server reported more entries (`IsTruncated`) than were
+    /// fetched before hitting [`MAX_LIST_ENTRIES`] (or without a continuation
+    /// token).
+    pub truncated: bool,
 }
 
 pub fn list_buckets(config: &S3Config) -> Result<Vec<String>> {
@@ -75,15 +112,15 @@ pub fn list_objects(config: &S3Config, bucket: &str, prefix: &str) -> Result<S3L
                     size: c.size,
                 }),
         );
-        let done = !page.is_truncated
-            || listing.prefixes.len() + listing.objects.len() >= MAX_LIST_ENTRIES;
-        if done {
+        let hit_cap = listing.prefixes.len() + listing.objects.len() >= MAX_LIST_ENTRIES;
+        if page.is_truncated && (hit_cap || page.next_continuation_token.is_none()) {
+            listing.truncated = true;
+            break;
+        }
+        if !page.is_truncated {
             break;
         }
         token = page.next_continuation_token;
-        if token.is_none() {
-            break;
-        }
     }
     listing.prefixes.sort();
     Ok(listing)
@@ -99,16 +136,26 @@ struct Endpoint {
 
 fn parse_endpoint(raw: &str) -> Endpoint {
     let (scheme, rest) = match raw.split_once("://") {
-        Some(("http", rest)) => ("http", rest),
+        Some((scheme, rest)) if scheme.eq_ignore_ascii_case("http") => ("http", rest),
         Some((_, rest)) => ("https", rest),
         None => ("https", raw),
     };
     let host = rest.trim_end_matches('/').to_string();
-    let virtual_hosted = host.contains("amazonaws.com");
+    let virtual_hosted = host.to_ascii_lowercase().contains("amazonaws.com");
     Endpoint {
         scheme,
         host,
         virtual_hosted,
+    }
+}
+
+fn request_target(endpoint: &Endpoint, bucket: Option<&str>) -> (String, String) {
+    match bucket {
+        Some(bucket) if endpoint.virtual_hosted => {
+            (format!("{bucket}.{}", endpoint.host), "/".to_string())
+        }
+        Some(bucket) => (endpoint.host.clone(), format!("/{}", uri_encode(bucket))),
+        None => (endpoint.host.clone(), "/".to_string()),
     }
 }
 
@@ -156,13 +203,7 @@ fn s3_get_once(
     query: &[(String, String)],
 ) -> Result<S3Response> {
     let endpoint = parse_endpoint(&config.endpoint);
-    let (host, path) = match bucket {
-        Some(bucket) if endpoint.virtual_hosted => {
-            (format!("{bucket}.{}", endpoint.host), "/".to_string())
-        }
-        Some(bucket) => (endpoint.host.clone(), format!("/{bucket}")),
-        None => (endpoint.host.clone(), "/".to_string()),
-    };
+    let (host, path) = request_target(&endpoint, bucket);
     let url = format!(
         "{}://{}{}{}",
         endpoint.scheme,
@@ -171,31 +212,20 @@ fn s3_get_once(
         encode_query(query)
     );
     let amz_date = chrono::Utc::now().format("%Y%m%dT%H%M%SZ").to_string();
-    let headers = vec![
-        ("host".to_string(), host),
-        ("x-amz-date".to_string(), amz_date.clone()),
-    ];
-    let auth = sigv4_authorization(
-        "s3",
+    let (payload_hash, auth) = sign_s3_get(
         region,
         &config.key_id,
         &config.secret,
-        "GET",
+        &host,
         &path,
         query,
-        &headers,
         &amz_date,
-        "UNSIGNED-PAYLOAD",
     );
 
-    let agent: ureq::Agent = ureq::Agent::config_builder()
-        .http_status_as_error(false)
-        .build()
-        .into();
-    let mut response = agent
+    let mut response = HTTP_AGENT
         .get(&url)
         .header("x-amz-date", &amz_date)
-        .header("x-amz-content-sha256", "UNSIGNED-PAYLOAD")
+        .header("x-amz-content-sha256", &payload_hash)
         .header("Authorization", &auth)
         .call()?;
     let status = response.status();
@@ -262,10 +292,42 @@ fn hmac_sha256(key: &[u8], data: &[u8]) -> Vec<u8> {
     mac.finalize().into_bytes().to_vec()
 }
 
+/// Build the empty-body SHA-256 payload hash and SigV4 `Authorization` header
+/// for an S3 `GET` request, signing `host`, `x-amz-content-sha256`, and
+/// `x-amz-date`.
+fn sign_s3_get(
+    region: &str,
+    key_id: &str,
+    secret: &str,
+    host: &str,
+    path: &str,
+    query: &[(String, String)],
+    amz_date: &str,
+) -> (String, String) {
+    let payload_hash = sha256_hex(b"");
+    let headers = vec![
+        ("host".to_string(), host.to_string()),
+        ("x-amz-content-sha256".to_string(), payload_hash.clone()),
+        ("x-amz-date".to_string(), amz_date.to_string()),
+    ];
+    let auth = sigv4_authorization(
+        "s3",
+        region,
+        key_id,
+        secret,
+        "GET",
+        path,
+        query,
+        &headers,
+        amz_date,
+        &payload_hash,
+    );
+    (payload_hash, auth)
+}
+
 /// AWS Signature Version 4, header-based auth. `headers` are the headers that
 /// will be sent and signed (must include `host` and `x-amz-date`); they are
-/// sorted internally. `payload_hash` is the hex SHA-256 of the body, or
-/// `UNSIGNED-PAYLOAD` for S3 HTTPS requests.
+/// sorted internally. `payload_hash` is the hex SHA-256 of the body.
 #[allow(clippy::too_many_arguments)]
 fn sigv4_authorization(
     service: &str,
@@ -506,5 +568,102 @@ mod tests {
         let config = test_config();
         assert_eq!(config.region, "us-east-1");
         assert!(!config.secret.is_empty());
+    }
+
+    #[test]
+    fn config_debug_redacts_secret() {
+        let config = test_config();
+        let rendered = format!("{config:?}");
+        assert!(!rendered.contains(&config.secret), "{rendered}");
+        assert!(rendered.contains("<redacted>"), "{rendered}");
+        assert!(rendered.contains(&config.key_id), "{rendered}");
+    }
+
+    #[test]
+    fn sign_s3_get_uses_empty_payload_hash_and_signs_content_sha256() {
+        let (payload_hash, auth) = sign_s3_get(
+            "us-east-1",
+            "AKIDEXAMPLE",
+            "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY",
+            "localhost:9000",
+            "/my-bucket",
+            &[("list-type".to_string(), "2".to_string())],
+            "20150830T123600Z",
+        );
+        assert_eq!(
+            payload_hash,
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        assert!(
+            auth.contains("SignedHeaders=host;x-amz-content-sha256;x-amz-date,"),
+            "{auth}"
+        );
+    }
+
+    #[test]
+    fn endpoint_parsing_is_case_insensitive_and_encodes_path_style_bucket() {
+        let http = parse_endpoint("HTTP://localhost:9000/");
+        assert_eq!(http.scheme, "http");
+        assert_eq!(http.host, "localhost:9000");
+        assert!(!http.virtual_hosted);
+        assert_eq!(
+            request_target(&http, Some("my bucket/a")),
+            ("localhost:9000".to_string(), "/my%20bucket%2Fa".to_string())
+        );
+
+        let aws = parse_endpoint("HTTPS://S3.US-EAST-1.AMAZONAWS.COM/");
+        assert_eq!(aws.scheme, "https");
+        assert!(aws.virtual_hosted);
+    }
+
+    #[test]
+    fn list_objects_sends_signed_sha256_and_exposes_truncation() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 4096];
+            let n = stream.read(&mut buf).unwrap();
+            let req = String::from_utf8_lossy(&buf[..n]).to_string();
+            let body = r#"<?xml version="1.0" encoding="UTF-8"?>
+                <ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">
+                  <IsTruncated>true</IsTruncated>
+                  <Contents><Key>a.parquet</Key><Size>12</Size></Contents>
+                </ListBucketResult>"#;
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/xml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            stream.write_all(response.as_bytes()).unwrap();
+            req
+        });
+
+        let config = S3Config {
+            endpoint: format!("HTTP://{addr}"),
+            region: "us-east-1".to_string(),
+            key_id: "AKIDEXAMPLE".to_string(),
+            secret: "SECRET".to_string(),
+        };
+        let listing = list_objects(&config, "my bucket", "").unwrap();
+        let request = server.join().unwrap();
+
+        assert!(listing.truncated);
+        assert_eq!(listing.objects.len(), 1);
+        assert!(request.starts_with("GET /my%20bucket?"), "{request}");
+        let lower = request.to_ascii_lowercase();
+        assert!(
+            lower.contains(
+                "x-amz-content-sha256: e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+            ),
+            "{request}"
+        );
+        assert!(
+            request.contains("SignedHeaders=host;x-amz-content-sha256;x-amz-date,"),
+            "{request}"
+        );
     }
 }

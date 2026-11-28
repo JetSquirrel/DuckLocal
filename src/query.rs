@@ -804,10 +804,23 @@ fn is_read_only_query(conn: &Connection, sql: &str) -> Result<bool> {
     Ok(failed == Some(false))
 }
 
+/// Verify with DuckDB's own C API parser (`duckdb_extract_statements`) that
+/// `statement` parses as strictly one SQL statement, without executing it.
+fn validate_one_statement(statement: &str) -> Result<()> {
+    match crate::cli::validate_sql(statement) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind == "argument" => {
+            anyhow::bail!(crate::i18n::tr("query.single_statement"))
+        }
+        Err(error) => anyhow::bail!("{}", error.message),
+    }
+}
+
 /// `EXPLAIN <sql>` rendered as plain text lines.
 pub fn explain_of(conn: &Connection, sql: &str) -> Result<(Vec<String>, u128)> {
     let started = Instant::now();
     let statement = single_statement(sql)?;
+    validate_one_statement(statement)?;
     // On its own line: a trailing `-- comment` stays a comment.
     let mut stmt = conn.prepare(&format!("EXPLAIN {statement}\n"))?;
     let mut rows = stmt.query([])?;
@@ -885,6 +898,7 @@ impl QueryProfile {
 /// `WITH x AS (…) INSERT …` starts like a query — so DuckDB's parser decides.
 pub fn profile_of(conn: &Connection, sql: &str) -> Result<QueryProfile> {
     let statement = single_statement(sql)?;
+    validate_one_statement(statement)?;
     if !is_read_only_query(conn, statement)? {
         anyhow::bail!(crate::i18n::tr("query.profile.read_only"));
     }
@@ -1027,14 +1041,18 @@ impl ExportFormat {
 }
 
 pub fn export_of(conn: &Connection, sql: &str, path: &str, format: ExportFormat) -> Result<()> {
-    let trimmed = sql.trim().trim_end_matches(';');
-    let escaped_path = path.replace('\'', "''");
-    let expanded = crate::db::expand_tilde(&escaped_path);
-    conn.execute_batch(&format!(
-        "COPY ({trimmed}) TO '{expanded}' (FORMAT {}{})",
-        format.duckdb_format(),
-        format.copy_options()
-    ))?;
+    let statement = single_statement(sql)?;
+    validate_one_statement(statement)?;
+    let expanded = crate::db::expand_tilde(path);
+    let escaped_path = expanded.replace('\'', "''");
+    conn.execute(
+        &format!(
+            "COPY ({statement}\n) TO '{escaped_path}' (FORMAT {}{})",
+            format.duckdb_format(),
+            format.copy_options()
+        ),
+        [],
+    )?;
     Ok(())
 }
 
@@ -1270,7 +1288,10 @@ pub fn value_to_string(value: &Value) -> String {
 // outside 0..=9999 keep chrono's rendering (a sign, more digits).
 fn format_date(days: i32) -> String {
     use chrono::Datelike as _;
-    match chrono::NaiveDate::from_num_days_from_ce_opt(days + 719_163) {
+    match days
+        .checked_add(719_163)
+        .and_then(chrono::NaiveDate::from_num_days_from_ce_opt)
+    {
         Some(d) if (0..=9999).contains(&d.year()) => {
             format!("{:04}-{:02}-{:02}", d.year(), d.month(), d.day())
         }
@@ -2192,5 +2213,84 @@ mod tests {
         let sql = "select error('boom')";
         let error = run_of(&conn, sql).unwrap_err().to_string();
         assert_eq!(error_byte_range(sql, &error), None, "{error}");
+    }
+
+    #[test]
+    fn explain_rejects_escape_string_and_nested_comment_smuggling() {
+        let conn = mem();
+        conn.execute_batch("CREATE TABLE t AS SELECT 1 AS i")
+            .unwrap();
+        for sql in [
+            r"SELECT E'\''; DELETE FROM t; SELECT 'x'",
+            r"SELECT e'\''; DELETE FROM t; SELECT 'x'",
+            r"SELECT E'\\'; DELETE FROM t",
+            "/* outer /* inner */ ; */ DELETE FROM t; SELECT 1",
+            "SELECT /* /* */ */ 1; DELETE FROM t",
+        ] {
+            assert!(explain_of(&conn, sql).is_err(), "{sql}");
+        }
+        // Valid single statements using escape strings or nested comments still work.
+        assert!(explain_of(&conn, r"SELECT E'it\'s; fine'").is_ok());
+        assert!(explain_of(&conn, "/* outer /* nested */ */ SELECT 1").is_ok());
+        let count: i64 = conn
+            .query_row("SELECT count(*) FROM t", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(count, 1, "EXPLAIN must never execute smuggled DML");
+    }
+
+    #[test]
+    fn export_handles_quotes_comments_and_rejects_multi_statement() {
+        let conn = mem();
+        let quoted_path = std::env::temp_dir().join(format!(
+            "ducklocal_o'brien_export_{}.csv",
+            std::process::id()
+        ));
+        let path_str = quoted_path.to_str().unwrap();
+        export_of(
+            &conn,
+            "SELECT 1 AS a -- trailing comment",
+            path_str,
+            ExportFormat::Csv,
+        )
+        .unwrap();
+        let content = std::fs::read_to_string(&quoted_path).unwrap();
+        assert!(content.contains("a\n1") || content.contains("a\r\n1"), "{content:?}");
+        std::fs::remove_file(&quoted_path).ok();
+
+        for bad in [
+            "SELECT 1; CREATE TABLE export_pwned(x INT)",
+            "SELECT 1) TO 'ignored.csv'; CREATE TABLE export_pwned(x INT); --",
+        ] {
+            assert!(
+                export_of(&conn, bad, path_str, ExportFormat::Csv).is_err(),
+                "{bad}"
+            );
+        }
+        let exists: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM duckdb_tables() WHERE table_name = 'export_pwned'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(exists, 0);
+    }
+
+    #[test]
+    fn format_date_guards_overflow_and_infinity() {
+        assert_eq!(format_date(i32::MAX), format!("{} days", i32::MAX));
+        assert_eq!(format_date(i32::MIN), format!("{} days", i32::MIN));
+        assert_eq!(
+            format_date(i32::MAX - 719_162),
+            format!("{} days", i32::MAX - 719_162)
+        );
+        let conn = mem();
+        let QueryOutcome::Rows(result) =
+            run_of(&conn, "SELECT DATE 'infinity' AS pos, DATE '-infinity' AS neg").unwrap()
+        else {
+            panic!("expected rows");
+        };
+        assert_eq!(result.rows[0][0], format!("{} days", i32::MAX));
+        assert_eq!(result.rows[0][1], format!("{} days", -i32::MAX));
     }
 }
