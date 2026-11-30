@@ -1314,6 +1314,10 @@ static STRINGS: &[(&str, &str, &str)] = &[
         "重新读取 spec 文件，并重跑它的所有查询",
         "Re-read the spec file and re-run its queries",
     ),
+    ("dashboard.updated.just_now", "刚刚更新", "Updated just now"),
+    ("dashboard.updated.minutes", "{} 分钟前更新", "Updated {} min ago"),
+    ("dashboard.updated.hours", "{} 小时前更新", "Updated {} h ago"),
+    ("dashboard.updated.tooltip", "数据读取于 {}", "Data read at {}"),
     (
         "dashboard.source.back",
         "返回视图",
