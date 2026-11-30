@@ -2065,6 +2065,7 @@ impl Workspace {
             ),
             _ => (None, None, false, false, false),
         };
+        let fetched_at = host.as_ref().and_then(|host| host.read(cx).fetched_at());
         let (host_for_share, path_for_share) = (host.clone(), path.clone());
 
         h_flex()
@@ -2089,6 +2090,28 @@ impl Workspace {
                     .text_color(cx.theme().muted_foreground)
                     .children(path.as_ref().map(|path| path.to_string_lossy().to_string())),
             )
+            // How old the numbers are, beside the button that renews them;
+            // the source view shows the text, not the data.
+            .when_some(fetched_at.filter(|_| !showing_source), |this, at| {
+                let clock = chrono::DateTime::<chrono::Local>::from(at)
+                    .format("%H:%M:%S")
+                    .to_string();
+                this.child(
+                    div()
+                        .id("dashboard-updated")
+                        .flex_none()
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(updated_text(at))
+                        .tooltip(move |window, cx| {
+                            gpui_kit::component::tooltip::Tooltip::new(trf(
+                                "dashboard.updated.tooltip",
+                                &[&clock],
+                            ))
+                            .build(window, cx)
+                        }),
+                )
+            })
             .child(
                 Button::new("dashboard-save")
                     .outline()
@@ -2340,6 +2363,17 @@ fn rename_width(input: &Entity<InputState>, cx: &App) -> f32 {
 /// Ask where, beside the spec by default, and write the dashboard there as
 /// one HTML page. The page is rendered before the panel opens, so what is
 /// saved is what was on screen when the button was pressed.
+/// The toolbar's "updated" line: how long ago the dashboard's data was read,
+/// in the coarse steps a glance wants.
+fn updated_text(at: std::time::SystemTime) -> String {
+    let minutes = at.elapsed().map(|d| d.as_secs() / 60).unwrap_or(0);
+    match minutes {
+        0 => tr("dashboard.updated.just_now").to_string(),
+        1..=59 => trf("dashboard.updated.minutes", &[&minutes.to_string()]),
+        _ => trf("dashboard.updated.hours", &[&(minutes / 60).to_string()]),
+    }
+}
+
 fn export_dashboard_html(
     host: &Entity<crate::spec::view::Dashboard>,
     spec_path: &std::path::Path,

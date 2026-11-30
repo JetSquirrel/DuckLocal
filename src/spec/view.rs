@@ -198,6 +198,17 @@ pub struct Dashboard {
     outcomes: Outcomes,
     /// A pick changed while a run was in flight: run again when it lands.
     refilter_pending: bool,
+    /// The picks the plots on screen were drawn with, to tell which queries
+    /// a new pick will re-run.
+    ran_picks: HashMap<String, Pick>,
+    /// The queries the run in flight runs again rather than reuses, by name:
+    /// their plots show that what they draw is about to change.
+    pending: HashSet<String>,
+    /// When every query last read its data afresh — a reload, not a pick
+    /// that reused some results — for the toolbar's "updated" line.
+    fetched_at: Option<std::time::SystemTime>,
+    /// Redraws now and then so the "updated" line keeps up with the clock.
+    _fresh_tick: Option<Task<()>>,
     /// Where each pickable plot was last laid out, by plot name, for a click
     /// to find its bar.
     plot_bounds: HashMap<String, Rc<Cell<Option<Bounds<Pixels>>>>>,
@@ -343,6 +354,10 @@ impl Dashboard {
             picks: HashMap::new(),
             outcomes: HashMap::new(),
             refilter_pending: false,
+            ran_picks: HashMap::new(),
+            pending: HashSet::new(),
+            fetched_at: None,
+            _fresh_tick: None,
             plot_bounds: HashMap::new(),
             pie_picked: HashMap::new(),
             table_subscriptions: Vec::new(),
@@ -371,6 +386,20 @@ impl Dashboard {
 
     pub fn is_running(&self) -> bool {
         self.running
+    }
+
+    /// When the data on screen was last read in full, if it has been.
+    pub fn fetched_at(&self) -> Option<std::time::SystemTime> {
+        self.fetched_at
+    }
+
+    /// The queries a run with `reuse` will run again: every one on a reload,
+    /// and on a pick only those whose picks it changes.
+    fn queries_to_rerun(&self, reuse: &Outcomes) -> HashSet<String> {
+        match self.spec.as_ref() {
+            Some(spec) => rerun_set(spec, reuse.is_empty(), &self.picks, &self.ran_picks),
+            None => HashSet::new(),
+        }
     }
 
     /// What the tab shows, for `ducklocal open --state`: each plot and whether it
@@ -933,14 +962,25 @@ impl Dashboard {
 
     fn start_run(&mut self, reuse: Outcomes, cx: &mut Context<Self>) {
         self.running = true;
+        self.pending = self.queries_to_rerun(&reuse);
+        let fresh = reuse.is_empty();
         cx.notify();
         let path = self.path.clone();
         let picks = self.picks.clone();
+        let ran_picks = picks.clone();
         let inline = self.inline.clone();
         cx.spawn(async move |this, cx| {
             let run = smol::unblock(move || load(&path, inline.as_deref(), &picks, &reuse)).await;
             this.update(cx, |this, cx| {
                 this.running = false;
+                this.pending.clear();
+                if run.spec_error.is_none() {
+                    this.ran_picks = ran_picks;
+                    if fresh {
+                        this.fetched_at = Some(std::time::SystemTime::now());
+                        this.keep_fresh_line_ticking(cx);
+                    }
+                }
                 match run.spec_error {
                     // A reload that failed never replaces a working dashboard:
                     // the previous one stays up and the reason appears above
@@ -1350,11 +1390,15 @@ impl Dashboard {
                     .group_hover(group.clone(), |style| style.opacity(1.))
             }
         };
+        let rerunning = self.running
+            && self.plots[ix].kind != "text"
+            && self.pending.contains(&self.plots[ix].query);
         div()
             .size_full()
             .relative()
             .group(group.clone())
             .child(face)
+            .when(rerunning, |this| this.child(self.render_rerunning(ix, cx)))
             .child(
                 h_flex()
                     .absolute()
@@ -1378,6 +1422,46 @@ impl Dashboard {
                     ),
             )
             .into_any_element()
+    }
+
+    /// A veil over a plot whose query is running again: what it draws is
+    /// about to change, so it steps back and a small spinner says why. Like
+    /// the loading state, it waits out the runs that land within a few
+    /// frames, so a quick pick never flickers.
+    fn render_rerunning(&self, ix: usize, cx: &App) -> AnyElement {
+        let delay = LOADING_DELAY.as_secs_f32() / LOADING_FADE.as_secs_f32();
+        div()
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(crate::ui::palette::panel(cx).opacity(0.6))
+            .child(Spinner::new().small().color(cx.theme().muted_foreground))
+            .with_animation(
+                SharedString::from(format!("dashboard-rerun-{}-{ix}", self.id)),
+                Animation::new(LOADING_FADE)
+                    .with_easing(move |t| ((t - delay) / (1. - delay)).clamp(0., 1.)),
+                |this, opacity| this.opacity(opacity),
+            )
+            .into_any_element()
+    }
+
+    /// Keep the toolbar's "updated" line current: a redraw every so often
+    /// while the tab is open. Started on the first fresh run; dropping the
+    /// dashboard drops the task.
+    fn keep_fresh_line_ticking(&mut self, cx: &mut Context<Self>) {
+        if self._fresh_tick.is_some() {
+            return;
+        }
+        self._fresh_tick = Some(cx.spawn(async move |this, cx| loop {
+            cx.background_executor().timer(FRESH_TICK).await;
+            if this.update(cx, |_, cx| cx.notify()).is_err() {
+                break;
+            }
+        }));
     }
 
     /// Blow plot `name` up to fill the dashboard, or put it back.
@@ -3120,6 +3204,9 @@ const PRESENCE_TICK: std::time::Duration = std::time::Duration::from_millis(250)
 const LOADING_DELAY: std::time::Duration = std::time::Duration::from_millis(400);
 const LOADING_FADE: std::time::Duration = std::time::Duration::from_millis(600);
 
+/// How often the toolbar's "updated" line is redrawn: it counts in minutes.
+const FRESH_TICK: std::time::Duration = std::time::Duration::from_secs(20);
+
 /// The height of the place held for a plot an agent is about to add.
 const ADDING_HEIGHT: f32 = 56.;
 
@@ -3376,6 +3463,22 @@ fn picked_columns(spec: &Spec, query: &str) -> Vec<String> {
                 .any(|plot| plot.name == filter.plot && plot.query == query)
         })
         .map(|filter| filter.column.clone())
+        .collect()
+}
+
+/// The queries of `spec` a run will run again: all of them when nothing is
+/// reused, otherwise those whose picks differ between `ran` and `picks` —
+/// the rest come back as they were.
+fn rerun_set(
+    spec: &Spec,
+    reload: bool,
+    picks: &HashMap<String, Pick>,
+    ran: &HashMap<String, Pick>,
+) -> HashSet<String> {
+    spec.queries
+        .iter()
+        .filter(|query| reload || picks_for(spec, query, picks) != picks_for(spec, query, ran))
+        .map(|query| query.name.clone())
         .collect()
 }
 
@@ -4182,12 +4285,13 @@ mod tests {
     // Not `use super::*`: that brings `gpui_kit::*`, whose `test` macro
     // shadows the built-in `#[test]`.
     use super::{
-        card_value_size, grid_rows, load, sorted_rows, Pick, Run, SpecTableDelegate,
+        card_value_size, grid_rows, load, rerun_set, sorted_rows, Pick, Run, SpecTableDelegate,
         CARD_VALUE_MAX, CARD_VALUE_MIN,
     };
     use crate::query::{ColumnKind, ColumnMeta, QueryResult};
+    use crate::spec::model;
     use gpui_kit::component::table::ColumnSort;
-    use std::collections::HashMap;
+    use std::collections::{HashMap, HashSet};
 
     /// Several picks, a timeline and a time zone in a real window.
     mod board {
@@ -4583,6 +4687,35 @@ filter "channel" { plot = plot.channels }
 
     fn total(run: &Run) -> String {
         run.results["total"].rows[0][0].clone()
+    }
+
+    #[test]
+    fn only_the_queries_a_pick_narrows_are_marked_as_rerunning() {
+        let file = model::parse(BOARD).unwrap();
+        let spec = model::validate(&file).unwrap();
+        let none = HashMap::new();
+        let mut web = HashMap::new();
+        web.insert(
+            "channel".to_string(),
+            Pick {
+                column: "channel".into(),
+                values: vec![Some("web".into())],
+            },
+        );
+        let names = |set: HashSet<String>| {
+            let mut names: Vec<String> = set.into_iter().collect();
+            names.sort();
+            names
+        };
+        // A reload reads everything again.
+        assert_eq!(
+            names(rerun_set(&spec, true, &none, &none)),
+            ["by_channel", "count", "total"]
+        );
+        // A pick re-runs the query that reads it — not the picking plot's own.
+        assert_eq!(names(rerun_set(&spec, false, &web, &none)), ["total"]);
+        // The same pick again changes nothing.
+        assert!(rerun_set(&spec, false, &web, &web).is_empty());
     }
 
     #[test]
