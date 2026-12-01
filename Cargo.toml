@@ -1,6 +1,6 @@
 [package]
 name = "ducklocal"
-version = "0.6.0"
+version = "0.6.1"
 edition = "2021"
 description = "A local-first workspace for querying and exploring your data, built natively on DuckDB"
 license = "Apache-2.0"
@@ -21,7 +21,7 @@ members = ["quicklook"]
 # crates.io one) would put two incompatible `gpui-base` crates in the build.
 # `tree-sitter-sql`: the SQL editor and the SQL in `.dash` heredocs are the only
 # code DuckLocal highlights, so it links that one grammar rather than the set.
-gpui-kit = { version = "0.10.0", features = ["tree-sitter-sql"] }
+gpui-kit = { version = "0.11.0", features = ["tree-sitter-sql"] }
 duckdb = { version = "1.20001.0", features = ["bundled", "json", "parquet"] }
 calamine = { version = "0.36", features = ["dates"] }
 smol = "2"
@@ -82,7 +82,7 @@ rust_xlsxwriter = "0.99"
 flate2 = "1"
 # Same version as the build dependency (see above); the extra feature only
 # joins the test build, where `gpui_kit::test` and `#[gpui_kit::test]` live.
-gpui-kit = { version = "0.10.0", features = ["test-support"] }
+gpui-kit = { version = "0.11.0", features = ["test-support"] }
 
 # Fast over small. The opt-level reaches DuckDB's C++ too: libduckdb-sys
 # builds it with the `cc` crate, which passes Cargo's level on to the

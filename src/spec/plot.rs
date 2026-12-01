@@ -1679,7 +1679,7 @@ impl Plot for SeriesPlot {
                 // layer for all of them, so the scene orders them as a group
                 // in paint order rather than placing each of up to 18,000 in
                 // its bounds tree.
-                window.paint_layer(bounds, |window| {
+                window.paint_layer(|window| {
                     for (i, d) in self.points.iter().enumerate() {
                         let Some(x_tick) = x.tick_at(i) else { continue };
                         for s in 0..self.series.len() {

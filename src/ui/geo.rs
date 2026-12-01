@@ -943,9 +943,8 @@ impl Plot for GeoPlot {
         // One layer for every point: the scene then orders them as a group,
         // in paint order, instead of searching its bounds tree once a point
         // for what each overlaps — most of what a dense map's frame cost.
-        let layer = sheet.bounds;
         window.with_content_mask(Some(sheet), |window| {
-            window.paint_layer(layer, |window| {
+            window.paint_layer(|window| {
                 for p in self.data.points.iter() {
                     let (x, y) = view.project(p.x, p.y);
                     let color = match p.category {
