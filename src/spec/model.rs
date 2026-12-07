@@ -1,51 +1,14 @@
-//! What the tree means: three block kinds, a fixed set of attributes, and
-//! references that must resolve.
-//!
-//! The rules a `.dash` file lives by:
-//!
-//! * a `source` block names data files: one `path` (a file or a glob, relative
-//!   to the `.dash` file), and its name is a relation every query may read;
-//! * a `query` block holds one `sql` attribute — one statement, nothing else;
-//! * a `plot` block holds `type`, `query`, `x` and `y`, plus an optional
-//!   `series` and `title`; a `table` shows its query's every column and
-//!   needs neither `x` nor `y`;
-//! * a `pie` takes `x` (the slices) and `y` (their sizes), and no `series`;
-//! * a `map` takes `lat` and `lng` instead of `x` and `y` — either may be left
-//!   out when a column's name says what it is (`geo_lat`, `longitude`) — and
-//!   optionally `color`, `size` (with `size_scale`, `"sqrt"` or `"log"`) and
-//!   `tooltip`, a list of the columns its tooltip shows;
-//! * a `card` shows one number: its `value` column (the first column when left
-//!   out) from the query's first row, and takes no `x`, `y` or `series`;
-//! * `width` is how many of the dashboard's twelve columns a plot spans —
-//!   plots fill a row left to right and wrap; 12 unless a card, which is 3;
-//! * a `filter` block names a plot a click picks a value on — a `bar` (its
-//!   bars) or a `table` (its rows) — and optionally the `column` whose value
-//!   is picked (a bar's `x` when left out; a table must name one); a query
-//!   reads it as `$name`, a predicate (see `filter.rs`);
-//! * `query = query.latency` names a query block that exists;
-//! * `x`, `y`, `series` name result columns — as bare identifiers when the
-//!   column allows it, as strings when it does not (`"Revenue (USD)"`).
-//!
-//! Everything here is checked without a database. What a column name resolves
-//! *to* — whether the query returns it, whether `y` is numeric — needs a
-//! connection, and that half lives in `mod.rs` behind `--database`.
+//! Semantic validation and source location model for `.dash` dashboard specs.
 
 use std::collections::HashSet;
 
 use super::format::{NumberFormat, FORMATS};
 use super::syntax::{self, Attr, Block, File, RefSite, Value};
 
-/// The plot types the format knows. Each is a promise the renderer can keep:
-/// x/y for the continuous ones and `pie`, anything tabular for `table`,
-/// coordinates for `map`, words and no query at all for `text`.
 pub(crate) const PLOT_TYPES: &[&str] = &[
     "line", "bar", "area", "scatter", "pie", "map", "table", "card", "text",
 ];
-
-/// The attributes only a `map` takes.
 const MAP_ATTRS: &[&str] = &["lat", "lng", "color", "size", "size_scale", "tooltip"];
-
-/// The attributes only a `card` takes.
 const CARD_ATTRS: &[&str] = &[
     "value",
     "note",
@@ -54,18 +17,9 @@ const CARD_ATTRS: &[&str] = &[
     "delta_format",
     "down_is_good",
 ];
-
-/// What a `card`'s `tone` may say: the series accent, or a status.
 pub(crate) const TONES: &[&str] = &["accent", "good", "warning", "critical"];
-
-/// The dashboard's grid: a row is this many columns wide.
 pub(crate) const GRID_COLUMNS: u8 = 12;
-
-/// How a map's `size` may scale its points.
 pub(crate) const SIZE_SCALES: &[&str] = &["sqrt", "log"];
-
-/// The plot types a filter can pick a value on: a bar by its band, a table
-/// by its row.
 pub(crate) const FILTER_PLOTS: &[&str] = &["bar", "table"];
 
 #[derive(Debug, Clone)]
@@ -74,20 +28,14 @@ pub(crate) struct Spec {
     pub queries: Vec<Query>,
     pub plots: Vec<Plot>,
     pub filters: Vec<Filter>,
-    /// Where every block and attribute sits in the source, in source order,
-    /// for `Spec::locate`.
     sites: Vec<Site>,
 }
 
-/// Data files under a name the queries read: `source "orders" { path = ... }`.
 #[derive(Debug, Clone)]
 pub(crate) struct Source {
     pub name: String,
-    /// As written: a file or a glob, relative to the `.dash` file's folder
-    /// unless absolute or `~`-led. `source::resolve` makes it a real path.
     pub path: String,
     pub line: usize,
-    /// The quoted name's span, quotes included: the definition target.
     pub name_span: (usize, usize),
 }
 
@@ -95,80 +43,52 @@ pub(crate) struct Source {
 pub(crate) struct Query {
     pub name: String,
     pub sql: String,
-    /// Line and column of the block's kind keyword.
     pub line: usize,
     pub col: usize,
-    /// The kind keyword's span: where the block starts.
     pub span: (usize, usize),
-    /// The quoted name's span, quotes included: the definition target.
     pub name_span: (usize, usize),
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub(crate) struct Plot {
     pub name: String,
     pub kind: String,
-    /// The name of the query block this plot draws.
     pub query: String,
     pub x: String,
     pub y: Option<String>,
     pub series: Option<String>,
     pub title: Option<String>,
-    /// A `map`'s coordinate columns; `None` finds them by name.
     pub lat: Option<String>,
     pub lng: Option<String>,
-    /// The column a `map` colors its points by; `None` picks one.
     pub color: Option<String>,
-    /// The numeric column a `map` sizes its points by, and the scale:
-    /// `"sqrt"` (the default, area follows value) or `"log"`.
     pub size: Option<String>,
     pub size_scale: Option<String>,
-    /// The columns a `map`'s tooltip lists; `None` picks the numbers.
     pub tooltip: Option<Vec<String>>,
-    /// The column a `card` shows; `None` shows the first.
     pub value: Option<String>,
-    /// The line under a `card`'s value.
     pub note: Option<Note>,
-    /// A `card`'s colour, one of [`TONES`]; `None` is plain ink.
     pub tone: Option<String>,
-    /// How the plot's numbers read, one of [`FORMATS`]; `None` is as before.
     pub format: Option<String>,
-    /// The column in a `card`'s row that holds its change: drawn under the
-    /// value with an arrow, green when the change is good.
     pub delta: Option<String>,
-    /// How the change reads, one of [`FORMATS`]; `None` takes `format`.
     pub delta_format: Option<String>,
-    /// A fall is the good direction: costs, latency, churn.
     pub down_is_good: bool,
-    /// A `text` panel's words under its title.
     pub text: Option<String>,
-    /// Grid columns spanned as written; `Plot::width` applies the default.
     pub width: Option<u8>,
-    /// Line and column of the block's kind keyword.
     pub line: usize,
     pub col: usize,
-    /// The kind keyword's span: where the block starts.
     pub span: (usize, usize),
-    /// The quoted name's span, quotes included: the definition target.
     pub name_span: (usize, usize),
 }
 
-/// A `card`'s note: words as written, or a column's value from the row the
-/// card shows — so "Sat, Jul 11" can come from the same query as its number.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum Note {
     Text(String),
     Column(String),
 }
 
-/// A value a click on one plot picks, for the queries that read `$name`.
 #[derive(Debug, Clone)]
 pub(crate) struct Filter {
     pub name: String,
-    /// The plot block the value is picked on.
     pub plot: String,
-    /// The column picked and compared: as written, or the bar's `x`. Empty
-    /// only while the file has diagnostics.
     pub column: String,
     pub line: usize,
     pub col: usize,
@@ -176,28 +96,9 @@ pub(crate) struct Filter {
     pub name_span: (usize, usize),
 }
 
-impl Spec {
-    /// The filters a query reads, by name, in the order its SQL names them.
-    pub(crate) fn filters_of(&self, query: &Query) -> Vec<&Filter> {
-        let mut used: Vec<&Filter> = Vec::new();
-        for placeholder in super::filter::placeholders(&query.sql) {
-            if let Some(filter) = self.filters.iter().find(|f| f.name == placeholder.name) {
-                if !used.iter().any(|f| f.name == filter.name) {
-                    used.push(filter);
-                }
-            }
-        }
-        used
-    }
-}
-
-/// One thing wrong with the file, with its line, column, and span. Semantic
-/// checking collects rather than fails fast: a dashboard being written has
-/// all its mistakes worth saying in one pass.
 #[derive(Debug, Clone)]
 pub(crate) struct Diagnostic {
     pub line: usize,
-    // Only tests read it: the text output and the LSP use line and span.
     #[cfg_attr(not(test), allow(dead_code))]
     pub col: usize,
     pub span: (usize, usize),
@@ -205,61 +106,50 @@ pub(crate) struct Diagnostic {
 }
 
 impl Diagnostic {
-    /// At an attribute's name: the precise thing that is wrong.
-    fn at_attr(attr: &Attr, message: impl Into<String>) -> Self {
+    fn new(line: usize, col: usize, span: (usize, usize), message: impl Into<String>) -> Self {
         Self {
-            line: attr.line,
-            col: attr.col,
-            span: attr.name_span,
+            line,
+            col,
+            span,
             message: message.into(),
         }
     }
-
-    /// At a block's kind keyword: the fallback when the block as a whole is
-    /// to blame and nothing inside it can be pointed at.
+    fn at_attr(attr: &Attr, message: impl Into<String>) -> Self {
+        Self::new(attr.line, attr.col, attr.name_span, message)
+    }
     fn at_block(block: &Block, message: impl Into<String>) -> Self {
-        Self {
-            line: block.line,
-            col: block.col,
-            span: block.kind_span,
-            message: message.into(),
+        Self::new(block.line, block.col, block.kind_span, message)
+    }
+    fn at_block_attr(block: &Block, attr_name: &str, message: impl Into<String>) -> Self {
+        match block.attrs.iter().find(|a| a.name == attr_name) {
+            Some(attr) => Self::at_attr(attr, message),
+            None => Self::at_block(block, message),
         }
     }
 }
 
-/// Where one block and its attributes sit in the source: the data
-/// `Spec::locate` scans. Built from the syntax tree, kept in source order.
 #[derive(Debug, Clone)]
 struct Site {
     kind: String,
     name: String,
     name_span: (usize, usize),
-    /// Line and column of the kind keyword.
     line: usize,
     col: usize,
-    /// Line of the closing brace: with `line`, the block's extent.
     end_line: usize,
+    end_col: usize,
     attrs: Vec<AttrSite>,
 }
 
 #[derive(Debug, Clone)]
 struct AttrSite {
     name: String,
-    /// Line and column of the attribute's name: its column range is
-    /// `col .. col + name.len()` (names are ASCII identifiers).
     line: usize,
     col: usize,
     refs: Vec<RefSite>,
 }
 
-/// What a position in the source points at: the innermost named thing under
-/// the cursor, for the editor features (hover, definition, completion) that
-/// build on this.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum Hit {
-    /// On one segment of a reference like `query.latency`: the block and
-    /// attribute holding it, every segment's name, which segment the cursor
-    /// is on, and that segment's byte span.
     Ref {
         block: String,
         attr: String,
@@ -267,10 +157,10 @@ pub(crate) enum Hit {
         segment: usize,
         span: (usize, usize),
     },
-    /// On an attribute's name.
-    Attr { block: String, name: String },
-    /// Anywhere else inside a block — header, values, heredocs, whitespace.
-    /// The name span is the block's definition target.
+    Attr {
+        block: String,
+        name: String,
+    },
     Block {
         kind: String,
         name: String,
@@ -279,8 +169,6 @@ pub(crate) enum Hit {
 }
 
 impl Plot {
-    /// How many of the grid's columns this plot spans: as written, or a
-    /// quarter row for a card and the whole row for everything else.
     pub(crate) fn width(&self) -> u8 {
         self.width
             .unwrap_or(if self.kind == "card" { 3 } else { GRID_COLUMNS })
@@ -288,24 +176,24 @@ impl Plot {
 }
 
 impl Spec {
-    /// The innermost named thing at `(line, col)` — both 1-based, columns in
-    /// characters — or `None` outside every block. A linear scan; spec files
-    /// are small. Usage:
-    ///
-    /// ```text
-    /// // cursor on `latency` of `query = query.latency` inside plot "p":
-    /// spec.locate(11, 20)
-    /// // → Some(Hit::Ref { block: "p", attr: "query",
-    /// //      segments: ["query", "latency"], segment: 1, span })
-    /// // cursor on an attribute name:        Some(Hit::Attr { .. })
-    /// // elsewhere inside a block:           Some(Hit::Block { .. })
-    /// // between or outside blocks:          None
-    /// ```
+    pub(crate) fn filters_of(&self, query: &Query) -> Vec<&Filter> {
+        let mut used: Vec<&Filter> = Vec::new();
+        for ph in super::filter::placeholders(&query.sql) {
+            if let Some(f) = self.filters.iter().find(|f| f.name == ph.name) {
+                if !used.iter().any(|u| u.name == f.name) {
+                    used.push(f);
+                }
+            }
+        }
+        used
+    }
+
+    /// Innermost named thing at 1-based `(line, col)` in characters.
     pub(crate) fn locate(&self, line: usize, col: usize) -> Option<Hit> {
         let site = self
             .sites
             .iter()
-            .find(|s| (s.line, s.col) <= (line, col) && line <= s.end_line)?;
+            .find(|s| (s.line, s.col) <= (line, col) && (line, col) <= (s.end_line, s.end_col))?;
         for attr in &site.attrs {
             if attr.line == line && col >= attr.col && col < attr.col + attr.name.len() {
                 return Some(Hit::Attr {
@@ -314,17 +202,17 @@ impl Spec {
                 });
             }
             for reference in &attr.refs {
-                for (index, segment) in reference.segments.iter().enumerate() {
-                    if segment.line == line
-                        && col >= segment.col
-                        && col < segment.col + segment.name.len()
+                for (index, seg) in reference.segments.iter().enumerate() {
+                    if seg.line == line
+                        && col >= seg.col
+                        && col < seg.col + seg.name.chars().count()
                     {
                         return Some(Hit::Ref {
                             block: site.name.clone(),
                             attr: attr.name.clone(),
                             segments: reference.segments.iter().map(|s| s.name.clone()).collect(),
                             segment: index,
-                            span: segment.span,
+                            span: seg.span,
                         });
                     }
                 }
@@ -347,82 +235,66 @@ pub(crate) fn validate(file: &File) -> Result<Spec, Vec<Diagnostic>> {
     }
 }
 
-/// The spec as far as it goes, with what is wrong with it: each flawed block
-/// left out, every other block kept. `check` goes on to run the queries that
-/// made it in and check their plots' columns, so one run lists every mistake
-/// rather than one stage of them at a time.
+/// Validate a parsed file, collecting all semantic diagnostics while retaining valid blocks.
 pub(crate) fn validate_partial(file: &File) -> (Spec, Vec<Diagnostic>) {
-    let mut diagnostics = Vec::new();
-    let mut queries = Vec::new();
-    let mut plots = Vec::new();
-    let mut sources = Vec::new();
-    let mut sites = Vec::new();
-    let mut query_names: HashSet<String> = HashSet::new();
-    let mut plot_names: HashSet<String> = HashSet::new();
-    let mut source_names: HashSet<String> = HashSet::new();
-    let mut filters = Vec::new();
-    let mut filter_names: HashSet<String> = HashSet::new();
+    let mut diags = Vec::new();
+    let (mut sources, mut queries, mut plots, mut filters, mut sites) =
+        (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    let (mut source_names, mut query_names, mut plot_names, mut filter_names) = (
+        HashSet::new(),
+        HashSet::new(),
+        HashSet::new(),
+        HashSet::new(),
+    );
+
+    fn check_dup(
+        set: &mut HashSet<String>,
+        key: String,
+        block: &Block,
+        diags: &mut Vec<Diagnostic>,
+    ) {
+        if !set.insert(key) {
+            diags.push(Diagnostic::at_block(
+                block,
+                format!("Duplicate {} name: {:?}", block.kind, block.name),
+            ));
+        }
+    }
 
     for block in &file.blocks {
         match block.kind.as_str() {
             "source" => {
-                // SQL names are case-insensitive, so `Orders` and `orders`
-                // would be one relation.
-                if !source_names.insert(block.name.to_ascii_lowercase()) {
-                    diagnostics.push(Diagnostic::at_block(
-                        block,
-                        format!("Duplicate source name: {:?}", block.name),
-                    ));
-                }
-                if let Some(s) = source(block, &mut diagnostics) {
-                    sites.push(site(block, s.name_span));
-                    sources.push(s);
-                }
+                check_dup(&mut source_names, block.name.to_ascii_lowercase(), block, &mut diags);
+                let s = source(block, &mut diags);
+                sites.push(site(block, s.name_span));
+                sources.push(s);
             }
             "query" => {
-                if !query_names.insert(block.name.clone()) {
-                    diagnostics.push(Diagnostic::at_block(
-                        block,
-                        format!("Duplicate query name: {:?}", block.name),
-                    ));
-                }
-                if let Some(q) = query(block, &mut diagnostics) {
-                    sites.push(site(block, q.name_span));
-                    queries.push(q);
-                }
+                check_dup(&mut query_names, block.name.clone(), block, &mut diags);
+                let q = query(block, &mut diags);
+                sites.push(site(block, q.name_span));
+                queries.push(q);
             }
             "plot" => {
-                if !plot_names.insert(block.name.clone()) {
-                    diagnostics.push(Diagnostic::at_block(
-                        block,
-                        format!("Duplicate plot name: {:?}", block.name),
-                    ));
-                }
-                if let Some(p) = plot(block, &mut diagnostics) {
-                    sites.push(site(block, p.name_span));
-                    plots.push(p);
-                }
+                check_dup(&mut plot_names, block.name.clone(), block, &mut diags);
+                let p = plot(block, &mut diags);
+                sites.push(site(block, p.name_span));
+                plots.push(p);
             }
             "filter" => {
-                if !filter_names.insert(block.name.clone()) {
-                    diagnostics.push(Diagnostic::at_block(
-                        block,
-                        format!("Duplicate filter name: {:?}", block.name),
-                    ));
-                }
-                let f = filter(block, &mut diagnostics);
+                check_dup(&mut filter_names, block.name.clone(), block, &mut diags);
+                let f = filter(block, &mut diags);
                 sites.push(site(block, f.name_span));
                 filters.push((f, block));
             }
-            // `card "total" { … }` reads naturally, but a card is a plot.
-            other if PLOT_TYPES.contains(&other) => diagnostics.push(Diagnostic::at_block(
+            other if PLOT_TYPES.contains(&other) => diags.push(Diagnostic::at_block(
                 block,
                 format!(
                     "Unknown block: {other:?}; a {other} is a plot: plot {:?} {{ type = {other:?} … }}",
                     block.name
                 ),
             )),
-            other => diagnostics.push(Diagnostic::at_block(
+            other => diags.push(Diagnostic::at_block(
                 block,
                 format!(
                     "Unknown block: {other:?}; the file holds source, query, plot and filter blocks{}",
@@ -432,74 +304,60 @@ pub(crate) fn validate_partial(file: &File) -> (Spec, Vec<Diagnostic>) {
         }
     }
 
-    // References resolve against the names collected above — including a query
-    // that was itself flawed, so one mistake does not cascade into another.
-    // Plots were built in block order, one per plot block: walking the blocks
-    // again pairs each plot with its own `query` attribute to point at.
     let mut plot_iter = plots.iter();
-    for block in &file.blocks {
-        if block.kind != "plot" {
-            continue;
-        }
+    for block in file.blocks.iter().filter(|b| b.kind == "plot") {
         let plot = plot_iter.next().expect("one plot per plot block");
         if !plot.query.is_empty() && !query_names.contains(&plot.query) {
-            let message = format!(
+            let msg = format!(
                 "plot {:?} draws query {:?}, which the file does not define{}",
                 plot.name,
                 plot.query,
                 did_you_mean(&plot.query, query_names.iter().map(String::as_str))
             );
-            let attr = block.attrs.iter().find(|a| a.name == "query");
-            diagnostics.push(match attr {
-                Some(attr) => Diagnostic::at_attr(attr, message),
-                None => Diagnostic {
-                    line: plot.line,
-                    col: plot.col,
-                    span: plot.span,
-                    message,
-                },
-            });
+            diags.push(Diagnostic::at_block_attr(block, "query", msg));
         }
     }
 
-    // A filter picks on a plot that exists and can be picked on; a bar's
-    // column defaults to its x, a table has no such default.
-    for (filter, block) in filters.iter_mut() {
-        let at_plot = |message: String| match block.attrs.iter().find(|a| a.name == "plot") {
-            Some(attr) => Diagnostic::at_attr(attr, message),
-            None => Diagnostic::at_block(block, message),
-        };
-        if filter.plot.is_empty() {
-            continue; // its own diagnostic already says so
-        }
-        let Some(plot) = plots.iter().find(|p| p.name == filter.plot) else {
-            diagnostics.push(at_plot(format!(
-                "filter {:?} picks on plot {:?}, which the file does not define{}",
-                filter.name,
-                filter.plot,
-                did_you_mean(&filter.plot, plots.iter().map(|p| p.name.as_str()))
-            )));
-            continue;
-        };
-        if !plot.kind.is_empty() && !FILTER_PLOTS.contains(&plot.kind.as_str()) {
-            diagnostics.push(at_plot(format!(
-                "filter {:?} picks on plot {:?}, a {}; a value is picked on a {} plot",
-                filter.name,
-                plot.name,
-                plot.kind,
-                FILTER_PLOTS.join(" or ")
-            )));
+    for (f, block) in &mut filters {
+        if f.plot.is_empty() {
             continue;
         }
-        if filter.column.is_empty() {
-            if plot.kind == "bar" {
-                filter.column = plot.x.clone();
-            } else if plot.kind == "table" {
-                diagnostics.push(Diagnostic::at_block(
+        let Some(p) = plots.iter().find(|p| p.name == f.plot) else {
+            diags.push(Diagnostic::at_block_attr(
+                block,
+                "plot",
+                format!(
+                    "filter {:?} picks on plot {:?}, which the file does not define{}",
+                    f.name,
+                    f.plot,
+                    did_you_mean(&f.plot, plots.iter().map(|p| p.name.as_str()))
+                ),
+            ));
+            continue;
+        };
+        if !p.kind.is_empty() && !FILTER_PLOTS.contains(&p.kind.as_str()) {
+            diags.push(Diagnostic::at_block_attr(
+                block,
+                "plot",
+                format!(
+                    "filter {:?} picks on plot {:?}, a {}; a value is picked on a {} plot",
+                    f.name,
+                    p.name,
+                    p.kind,
+                    FILTER_PLOTS.join(" or ")
+                ),
+            ));
+            continue;
+        }
+        if f.column.is_empty() {
+            if p.kind == "bar" {
+                f.column = p.x.clone();
+            } else if p.kind == "table" {
+                diags.push(Diagnostic::at_block(
                     block,
                     format!(
                         "filter {:?} picks on table {:?}: name the column a row gives, column = some_column",
-                        filter.name, plot.name
+                        f.name, p.name
                     ),
                 ));
             }
@@ -507,32 +365,24 @@ pub(crate) fn validate_partial(file: &File) -> (Spec, Vec<Diagnostic>) {
     }
     let filters: Vec<Filter> = filters.into_iter().map(|(f, _)| f).collect();
 
-    // Every `$name` a query reads is a filter the file defines.
-    for query in &queries {
-        for placeholder in super::filter::placeholders(&query.sql) {
-            if !filters.iter().any(|f| f.name == placeholder.name) {
+    for q in &queries {
+        for ph in super::filter::placeholders(&q.sql) {
+            if !filters.iter().any(|f| f.name == ph.name) {
+                let msg = format!(
+                    "query {:?} reads ${}, but no filter block is named {:?}{}",
+                    q.name,
+                    ph.name,
+                    ph.name,
+                    did_you_mean(&ph.name, filters.iter().map(|f| f.name.as_str()))
+                );
                 let block = file
                     .blocks
                     .iter()
-                    .find(|b| b.kind == "query" && b.name == query.name);
-                let message = format!(
-                    "query {:?} reads ${}, but no filter block is named {:?}{}",
-                    query.name,
-                    placeholder.name,
-                    placeholder.name,
-                    did_you_mean(&placeholder.name, filters.iter().map(|f| f.name.as_str()))
-                );
-                diagnostics.push(
-                    match block.and_then(|b| b.attrs.iter().find(|a| a.name == "sql")) {
-                        Some(attr) => Diagnostic::at_attr(attr, message),
-                        None => Diagnostic {
-                            line: query.line,
-                            col: query.col,
-                            span: query.span,
-                            message,
-                        },
-                    },
-                );
+                    .find(|b| b.kind == "query" && b.name == q.name);
+                diags.push(match block {
+                    Some(b) => Diagnostic::at_block_attr(b, "sql", msg),
+                    None => Diagnostic::new(q.line, q.col, q.span, msg),
+                });
             }
         }
     }
@@ -545,8 +395,16 @@ pub(crate) fn validate_partial(file: &File) -> (Spec, Vec<Diagnostic>) {
             filters,
             sites,
         },
-        diagnostics,
+        diags,
     )
+}
+
+fn is_ident(text: &str) -> bool {
+    let mut chars = text.chars();
+    chars
+        .next()
+        .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
 fn site(block: &Block, name_span: (usize, usize)) -> Site {
@@ -557,28 +415,23 @@ fn site(block: &Block, name_span: (usize, usize)) -> Site {
         line: block.line,
         col: block.col,
         end_line: block.end_line,
+        end_col: block.end_col,
         attrs: block
             .attrs
             .iter()
-            .map(|attr| AttrSite {
-                name: attr.name.clone(),
-                line: attr.line,
-                col: attr.col,
-                refs: attr.refs.clone(),
+            .map(|a| AttrSite {
+                name: a.name.clone(),
+                line: a.line,
+                col: a.col,
+                refs: a.refs.clone(),
             })
             .collect(),
     }
 }
 
-fn source(block: &Block, diagnostics: &mut Vec<Diagnostic>) -> Option<Source> {
-    // The name is written into SQL bare, so it must read as one identifier.
-    let mut chars = block.name.chars();
-    let identifier = chars
-        .next()
-        .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
-        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_');
-    if !identifier {
-        diagnostics.push(Diagnostic::at_block(
+fn source(block: &Block, diags: &mut Vec<Diagnostic>) -> Source {
+    if !is_ident(&block.name) {
+        diags.push(Diagnostic::at_block(
             block,
             format!(
                 "source {:?}: a source's name is how SQL reads it, so it is letters, digits and _, not starting with a digit",
@@ -586,30 +439,27 @@ fn source(block: &Block, diagnostics: &mut Vec<Diagnostic>) -> Option<Source> {
             ),
         ));
     }
-    let mut path = None;
-    let mut seen = false;
+    let (mut path, mut seen) = (None, false);
     for attr in &block.attrs {
         match attr.name.as_str() {
-            "path" if seen => {
-                diagnostics.push(Diagnostic::at_attr(attr, "Duplicate attribute: path"))
-            }
+            "path" if seen => diags.push(Diagnostic::at_attr(attr, "Duplicate attribute: path")),
             "path" => {
                 seen = true;
-                match string(attr, diagnostics) {
-                    Some(text) if text.trim().is_empty() => diagnostics.push(Diagnostic::at_attr(
+                match string(attr, diags) {
+                    Some(t) if t.trim().is_empty() => diags.push(Diagnostic::at_attr(
                         attr,
                         "path names a file or a glob; it is empty",
                     )),
-                    Some(text) => {
-                        if let Some(message) = super::source::unreadable(&text) {
-                            diagnostics.push(Diagnostic::at_attr(attr, message));
+                    Some(t) => {
+                        if let Some(msg) = super::source::unreadable(&t) {
+                            diags.push(Diagnostic::at_attr(attr, msg));
                         }
-                        path = Some(text);
+                        path = Some(t);
                     }
                     None => {}
                 }
             }
-            other => diagnostics.push(Diagnostic::at_attr(
+            other => diags.push(Diagnostic::at_attr(
                 attr,
                 format!(
                     "A source block holds only path; unknown attribute: {other}{}",
@@ -619,29 +469,22 @@ fn source(block: &Block, diagnostics: &mut Vec<Diagnostic>) -> Option<Source> {
         }
     }
     if !seen {
-        diagnostics.push(Diagnostic::at_block(
+        diags.push(Diagnostic::at_block(
             block,
             format!("source block {:?} requires path", block.name),
         ));
     }
-    Some(Source {
+    Source {
         name: block.name.clone(),
         path: path.unwrap_or_default(),
         line: block.line,
         name_span: block.name_span,
-    })
+    }
 }
 
-fn filter(block: &Block, diagnostics: &mut Vec<Diagnostic>) -> Filter {
-    // `$name` in SQL ends at the first character that is not a letter, digit
-    // or underscore, so the name must be made of nothing else.
-    let mut chars = block.name.chars();
-    let identifier = chars
-        .next()
-        .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
-        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_');
-    if !identifier {
-        diagnostics.push(Diagnostic::at_block(
+fn filter(block: &Block, diags: &mut Vec<Diagnostic>) -> Filter {
+    if !is_ident(&block.name) {
+        diags.push(Diagnostic::at_block(
             block,
             format!(
                 "filter {:?}: a query reads a filter as $name, so its name is letters, digits and _, not starting with a digit",
@@ -649,12 +492,11 @@ fn filter(block: &Block, diagnostics: &mut Vec<Diagnostic>) -> Filter {
             ),
         ));
     }
-    let mut plot = None;
-    let mut column_name = None;
-    let mut seen: HashSet<&str> = HashSet::new();
+    let (mut plot, mut col_name) = (None, None);
+    let mut seen = HashSet::new();
     for attr in &block.attrs {
         if !seen.insert(attr.name.as_str()) {
-            diagnostics.push(Diagnostic::at_attr(
+            diags.push(Diagnostic::at_attr(
                 attr,
                 format!("Duplicate attribute: {}", attr.name),
             ));
@@ -662,10 +504,10 @@ fn filter(block: &Block, diagnostics: &mut Vec<Diagnostic>) -> Filter {
         }
         match attr.name.as_str() {
             "plot" => match &attr.value {
-                Value::Ref(segments) if segments.len() == 2 && segments[0] == "plot" => {
-                    plot = Some(segments[1].clone())
+                Value::Ref(segs) if segs.len() == 2 && segs[0] == "plot" => {
+                    plot = Some(segs[1].clone())
                 }
-                _ => diagnostics.push(Diagnostic::at_attr(
+                _ => diags.push(Diagnostic::at_attr(
                     attr,
                     format!(
                         "plot names the plot a value is picked on: plot = plot.{}",
@@ -673,8 +515,8 @@ fn filter(block: &Block, diagnostics: &mut Vec<Diagnostic>) -> Filter {
                     ),
                 )),
             },
-            "column" => column_name = column(attr, diagnostics),
-            other => diagnostics.push(Diagnostic::at_attr(
+            "column" => col_name = column(attr, diags),
+            other => diags.push(Diagnostic::at_attr(
                 attr,
                 format!(
                     "A filter block holds plot and column; unknown attribute: {other}{}",
@@ -684,7 +526,7 @@ fn filter(block: &Block, diagnostics: &mut Vec<Diagnostic>) -> Filter {
         }
     }
     if !seen.contains("plot") {
-        diagnostics.push(Diagnostic::at_block(
+        diags.push(Diagnostic::at_block(
             block,
             format!("filter block {:?} requires plot", block.name),
         ));
@@ -692,7 +534,7 @@ fn filter(block: &Block, diagnostics: &mut Vec<Diagnostic>) -> Filter {
     Filter {
         name: block.name.clone(),
         plot: plot.unwrap_or_default(),
-        column: column_name.unwrap_or_default(),
+        column: col_name.unwrap_or_default(),
         line: block.line,
         col: block.col,
         span: block.kind_span,
@@ -700,21 +542,22 @@ fn filter(block: &Block, diagnostics: &mut Vec<Diagnostic>) -> Filter {
     }
 }
 
-fn query(block: &Block, diagnostics: &mut Vec<Diagnostic>) -> Option<Query> {
-    let mut sql = None;
-    let mut seen = false;
+fn query(block: &Block, diags: &mut Vec<Diagnostic>) -> Query {
+    let (mut sql, mut seen) = (None, false);
     for attr in &block.attrs {
         match attr.name.as_str() {
             "sql" => {
+                if seen {
+                    diags.push(Diagnostic::at_attr(attr, "Duplicate sql attribute"));
+                    continue;
+                }
                 seen = true;
                 match &attr.value {
-                    Value::Heredoc(text) | Value::Str(text) => sql = Some(text.clone()),
-                    _ => {
-                        diagnostics.push(Diagnostic::at_attr(attr, "sql is a heredoc or a string"))
-                    }
+                    Value::Heredoc(t) | Value::Str(t) => sql = Some(t.clone()),
+                    _ => diags.push(Diagnostic::at_attr(attr, "sql is a heredoc or a string")),
                 }
             }
-            other => diagnostics.push(Diagnostic::at_attr(
+            other => diags.push(Diagnostic::at_attr(
                 attr,
                 format!(
                     "A query block holds only sql; unknown attribute: {other}{}",
@@ -724,138 +567,98 @@ fn query(block: &Block, diagnostics: &mut Vec<Diagnostic>) -> Option<Query> {
         }
     }
     if !seen {
-        diagnostics.push(Diagnostic::at_block(
+        diags.push(Diagnostic::at_block(
             block,
             format!("query block {:?} requires sql", block.name),
         ));
     }
-    // A flawed block still joins the model — with an empty sql — so that one
-    // mistake does not cascade into every plot that references it. Nothing
-    // runs while diagnostics are pending.
-    Some(Query {
+    Query {
         name: block.name.clone(),
         sql: sql.unwrap_or_default(),
         line: block.line,
         col: block.col,
         span: block.kind_span,
         name_span: block.name_span,
-    })
+    }
 }
 
-fn plot(block: &Block, diagnostics: &mut Vec<Diagnostic>) -> Option<Plot> {
-    let mut kind = None;
-    let mut query = None;
-    let mut x = None;
-    let mut y = None;
-    let mut series = None;
-    let mut title = None;
-    let mut lat = None;
-    let mut lng = None;
-    let mut color = None;
-    let mut size = None;
-    let mut size_scale = None;
-    let mut tooltip = None;
-    let mut value = None;
-    let mut note = None;
-    let mut tone = None;
-    let mut format = None;
-    let mut delta = None;
-    let mut delta_format = None;
-    let mut down_is_good = false;
-    let mut text = None;
-    let mut width = None;
-    let mut seen: HashSet<&str> = HashSet::new();
+fn plot(block: &Block, diags: &mut Vec<Diagnostic>) -> Plot {
+    let mut p = Plot {
+        name: block.name.clone(),
+        line: block.line,
+        col: block.col,
+        span: block.kind_span,
+        name_span: block.name_span,
+        ..Default::default()
+    };
+    let mut seen = HashSet::new();
     for attr in &block.attrs {
         if !seen.insert(attr.name.as_str()) {
-            diagnostics.push(Diagnostic::at_attr(
+            diags.push(Diagnostic::at_attr(
                 attr,
                 format!("Duplicate attribute: {}", attr.name),
             ));
             continue;
         }
         match attr.name.as_str() {
-            "type" => match string(attr, diagnostics) {
-                Some(text) if PLOT_TYPES.contains(&text.as_str()) => kind = Some(text),
-                Some(text) => diagnostics.push(Diagnostic::at_attr(
-                    attr,
-                    match closest(&text, PLOT_TYPES.iter().copied()) {
-                        Some(meant) => format!(
-                            "Unknown plot type: {text:?}; did you mean {meant:?}? One of {}",
-                            PLOT_TYPES.join(", ")
-                        ),
-                        None => format!(
-                            "Unknown plot type: {text:?}; one of {}",
-                            PLOT_TYPES.join(", ")
-                        ),
-                    },
-                )),
-                None => {}
-            },
-            "query" => match &attr.value {
-                Value::Ref(segments)
-                    if segments.len() == 2 && segments[0] == "query" =>
-                {
-                    query = Some(segments[1].clone())
+            "type" => {
+                if let Some(t) = string(attr, diags) {
+                    if PLOT_TYPES.contains(&t.as_str()) {
+                        p.kind = t;
+                    } else {
+                        let msg = match closest(&t, PLOT_TYPES.iter().copied()) {
+                            Some(m) => format!(
+                                "Unknown plot type: {t:?}; did you mean {m:?}? One of {}",
+                                PLOT_TYPES.join(", ")
+                            ),
+                            None => format!("Unknown plot type: {t:?}; one of {}", PLOT_TYPES.join(", ")),
+                        };
+                        diags.push(Diagnostic::at_attr(attr, msg));
+                    }
                 }
-                _ => diagnostics.push(Diagnostic::at_attr(
+            }
+            "query" => match &attr.value {
+                Value::Ref(segs) if segs.len() == 2 && segs[0] == "query" => {
+                    p.query = segs[1].clone()
+                }
+                _ => diags.push(Diagnostic::at_attr(
                     attr,
-                    format!(
-                        "query names a query block: query = query.{}",
-                        meant_name(&attr.value, "query")
-                    ),
+                    format!("query names a query block: query = query.{}", meant_name(&attr.value, "query")),
                 )),
             },
-            "x" => x = column(attr, diagnostics),
-            "y" => y = column(attr, diagnostics),
-            "series" => series = column(attr, diagnostics),
-            "title" => title = string(attr, diagnostics),
-            "lat" => lat = column(attr, diagnostics),
-            "lng" => lng = column(attr, diagnostics),
-            "color" => color = column(attr, diagnostics),
-            "size" => size = column(attr, diagnostics),
-            "size_scale" => match string(attr, diagnostics) {
-                Some(text) if SIZE_SCALES.contains(&text.as_str()) => size_scale = Some(text),
-                Some(text) => diagnostics.push(Diagnostic::at_attr(
-                    attr,
-                    format!(
-                        "Unknown size_scale: {text:?}; one of {}",
-                        SIZE_SCALES.join(", ")
-                    ),
-                )),
-                None => {}
-            },
-            "tooltip" => tooltip = columns(attr, diagnostics),
-            "value" => value = column(attr, diagnostics),
-            // A string is the note itself; a bare identifier names a column.
-            "note" => match &attr.value {
-                Value::Str(words) => note = Some(Note::Text(words.clone())),
-                _ => note = column(attr, diagnostics).map(Note::Column),
-            },
-            "tone" => match string(attr, diagnostics) {
-                Some(word) if TONES.contains(&word.as_str()) => tone = Some(word),
-                Some(word) => diagnostics.push(Diagnostic::at_attr(
-                    attr,
-                    format!("Unknown tone: {word:?}; one of {}", TONES.join(", ")),
-                )),
-                None => {}
-            },
-            "format" => format = format_name(attr, diagnostics),
-            "delta" => delta = column(attr, diagnostics),
-            "delta_format" => delta_format = format_name(attr, diagnostics),
+            "x" => { if let Some(c) = column(attr, diags) { p.x = c; } }
+            "y" => p.y = column(attr, diags),
+            "series" => p.series = column(attr, diags),
+            "title" => p.title = string(attr, diags),
+            "lat" => p.lat = column(attr, diags),
+            "lng" => p.lng = column(attr, diags),
+            "color" => p.color = column(attr, diags),
+            "size" => p.size = column(attr, diags),
+            "size_scale" => p.size_scale = enum_attr(attr, SIZE_SCALES, false, diags),
+            "tooltip" => p.tooltip = columns(attr, diags),
+            "value" => p.value = column(attr, diags),
+            "note" => {
+                p.note = match &attr.value {
+                    Value::Str(w) => Some(Note::Text(w.clone())),
+                    _ => column(attr, diags).map(Note::Column),
+                }
+            }
+            "tone" => p.tone = enum_attr(attr, TONES, false, diags),
+            "format" => p.format = format_name(attr, diags),
+            "delta" => p.delta = column(attr, diags),
+            "delta_format" => p.delta_format = format_name(attr, diags),
             "down_is_good" => match attr.value {
-                Value::Bool(flag) => down_is_good = flag,
-                _ => diagnostics.push(Diagnostic::at_attr(
-                    attr,
-                    "down_is_good is true or false",
-                )),
+                Value::Bool(flag) => p.down_is_good = flag,
+                _ => diags.push(Diagnostic::at_attr(attr, "down_is_good is true or false")),
             },
-            // A paragraph reads better as a heredoc; its lines are kept.
-            "text" => match &attr.value {
-                Value::Heredoc(words) => text = Some(words.trim().to_string()),
-                _ => text = string(attr, diagnostics),
-            },
-            "width" => width = grid_width(attr, diagnostics),
-            other => diagnostics.push(Diagnostic::at_attr(
+            "text" => {
+                p.text = match &attr.value {
+                    Value::Heredoc(w) => Some(w.trim().to_string()),
+                    _ => string(attr, diags),
+                }
+            }
+            "width" => p.width = grid_width(attr, diags),
+            other => diags.push(Diagnostic::at_attr(
                 attr,
                 format!(
                     "A plot block holds type, query, x, y, series, title, width, format, for a map lat, lng, color, size, size_scale, tooltip, for a card value, note, tone, delta, delta_format, down_is_good, and for a text panel text; unknown attribute: {other}{}",
@@ -864,13 +667,8 @@ fn plot(block: &Block, diagnostics: &mut Vec<Diagnostic>) -> Option<Plot> {
             )),
         }
     }
-    let kind_name = kind.clone().unwrap_or_default();
-    let is_map = kind_name == "map";
-    let is_card = kind_name == "card";
-    let is_text = kind_name == "text";
-    // Attributes the type has no use for are mistakes, not no-ops: a map's
-    // `x` or a line's `lat` says the author expects something that will not
-    // happen.
+    let kind = p.kind.as_str();
+    let (is_map, is_card, is_text) = (kind == "map", kind == "card", kind == "text");
     for attr in &block.attrs {
         let name = attr.name.as_str();
         let misplaced = if is_text {
@@ -879,13 +677,13 @@ fn plot(block: &Block, diagnostics: &mut Vec<Diagnostic>) -> Option<Plot> {
                     "A text panel holds a title and text, and draws no query; it takes no {name}"
                 )
             })
-        } else if name == "text" && !kind_name.is_empty() {
+        } else if name == "text" && !kind.is_empty() {
             Some(format!(
-                "text is for text panels; this plot is a {kind_name} (its label is title)"
+                "text is for text panels; this plot is a {kind} (its label is title)"
             ))
-        } else if name == "format" && matches!(kind_name.as_str(), "map" | "table") {
+        } else if name == "format" && matches!(kind, "map" | "table") {
             Some(format!(
-                "format shapes the numbers a chart or a card draws; a {kind_name} takes no format"
+                "format shapes the numbers a chart or a card draws; a {kind} takes no format"
             ))
         } else if is_map {
             matches!(name, "x" | "y" | "series")
@@ -894,53 +692,48 @@ fn plot(block: &Block, diagnostics: &mut Vec<Diagnostic>) -> Option<Plot> {
             Some(format!(
                 "A card shows one value; it takes no {name} (name its column with value)"
             ))
-        } else if !kind_name.is_empty() && MAP_ATTRS.contains(&name) {
-            Some(format!(
-                "{name} is for map plots; this plot is a {kind_name}"
-            ))
-        } else if !kind_name.is_empty() && !is_card && CARD_ATTRS.contains(&name) {
-            Some(format!(
-                "{name} is for card plots; this plot is a {kind_name}"
-            ))
-        } else if kind_name == "pie" && name == "series" {
+        } else if !kind.is_empty() && MAP_ATTRS.contains(&name) {
+            Some(format!("{name} is for map plots; this plot is a {kind}"))
+        } else if !kind.is_empty() && !is_card && CARD_ATTRS.contains(&name) {
+            Some(format!("{name} is for card plots; this plot is a {kind}"))
+        } else if kind == "pie" && name == "series" {
             Some("A pie draws one series; it takes no series".to_string())
         } else {
             None
         };
-        if let Some(message) = misplaced {
-            diagnostics.push(Diagnostic::at_attr(attr, message));
+        if let Some(msg) = misplaced {
+            diags.push(Diagnostic::at_attr(attr, msg));
         }
-        if name == "size_scale" && size.is_none() && is_map {
-            diagnostics.push(Diagnostic::at_attr(
+        if name == "size_scale" && p.size.is_none() && is_map {
+            diags.push(Diagnostic::at_attr(
                 attr,
                 "size_scale says how size scales the points; set size to a numeric column too",
             ));
         }
-        if matches!(name, "delta_format" | "down_is_good") && delta.is_none() && is_card {
-            diagnostics.push(Diagnostic::at_attr(
+        if matches!(name, "delta_format" | "down_is_good") && p.delta.is_none() && is_card {
+            diags.push(Diagnostic::at_attr(
                 attr,
                 format!("{name} shapes a card's change; set delta to the column holding it"),
             ));
         }
     }
-    // A table shows every column its query returns: it has no axis to name.
     let required: &[&str] = if is_text {
         &["type"]
-    } else if is_map || is_card || kind_name == "table" {
+    } else if is_map || is_card || kind == "table" {
         &["type", "query"]
     } else {
         &["type", "query", "x"]
     };
     for &name in required {
         if !seen.contains(name) {
-            diagnostics.push(Diagnostic::at_block(
+            diags.push(Diagnostic::at_block(
                 block,
                 format!("plot block {:?} requires {name}", block.name),
             ));
         }
     }
     if is_text && !seen.contains("title") && !seen.contains("text") {
-        diagnostics.push(Diagnostic::at_block(
+        diags.push(Diagnostic::at_block(
             block,
             format!(
                 "text panel {:?} shows nothing: give it a title, text, or both",
@@ -948,73 +741,61 @@ fn plot(block: &Block, diagnostics: &mut Vec<Diagnostic>) -> Option<Plot> {
             ),
         ));
     }
-    // A present-but-invalid type already earned its own diagnostic; "requires"
-    // is only for attributes never written. y is required once the type is
-    // known to need one.
-    let kind = kind.unwrap_or_default();
-    if !kind.is_empty()
-        && !matches!(kind.as_str(), "table" | "map" | "card" | "text")
-        && y.is_none()
-    {
-        diagnostics.push(Diagnostic::at_block(
+    if !kind.is_empty() && !matches!(kind, "table" | "map" | "card" | "text") && p.y.is_none() {
+        diags.push(Diagnostic::at_block(
             block,
             format!("plot block {:?} requires y", block.name),
         ));
     }
-    Some(Plot {
-        name: block.name.clone(),
-        kind,
-        query: query.unwrap_or_default(),
-        x: x.unwrap_or_default(),
-        y,
-        series,
-        title,
-        lat,
-        lng,
-        color,
-        size,
-        size_scale,
-        tooltip,
-        value,
-        note,
-        tone,
-        format,
-        delta,
-        delta_format,
-        down_is_good,
-        text,
-        width,
-        line: block.line,
-        col: block.col,
-        span: block.kind_span,
-        name_span: block.name_span,
-    })
+    p
 }
 
-/// A plot's `width`: a whole number of grid columns, 1 to 12.
-fn grid_width(attr: &Attr, diagnostics: &mut Vec<Diagnostic>) -> Option<u8> {
+fn enum_attr(
+    attr: &Attr,
+    known: &[&str],
+    suggest: bool,
+    diags: &mut Vec<Diagnostic>,
+) -> Option<String> {
+    let val = string(attr, diags)?;
+    if known.contains(&val.as_str()) {
+        return Some(val);
+    }
+    let hint = if suggest {
+        did_you_mean(&val, known.iter().copied())
+    } else {
+        String::new()
+    };
+    diags.push(Diagnostic::at_attr(
+        attr,
+        format!(
+            "Unknown {}: {val:?}; one of {}{hint}",
+            attr.name,
+            known.join(", ")
+        ),
+    ));
+    None
+}
+
+fn grid_width(attr: &Attr, diags: &mut Vec<Diagnostic>) -> Option<u8> {
     let parsed = match &attr.value {
-        Value::Number(text) => text.parse::<u8>().ok(),
+        Value::Number(t) => t.parse::<u8>().ok(),
         _ => None,
     };
-    match parsed {
-        Some(n) if (1..=GRID_COLUMNS).contains(&n) => Some(n),
-        _ => {
-            diagnostics.push(Diagnostic::at_attr(
-                attr,
-                format!(
-                    "width is how many of the dashboard's {GRID_COLUMNS} columns the plot spans: a whole number from 1 to {GRID_COLUMNS}"
-                ),
-            ));
-            None
-        }
+    if let Some(n) = parsed.filter(|n| (1..=GRID_COLUMNS).contains(n)) {
+        return Some(n);
     }
+    diags.push(Diagnostic::at_attr(
+        attr,
+        format!(
+            "width is how many of the dashboard's {GRID_COLUMNS} columns the plot spans: a whole number from 1 to {GRID_COLUMNS}"
+        ),
+    ));
+    None
 }
 
-/// A list of column names: `[place, requests, "Unique IPs"]`, not empty.
-fn columns(attr: &Attr, diagnostics: &mut Vec<Diagnostic>) -> Option<Vec<String>> {
+fn columns(attr: &Attr, diags: &mut Vec<Diagnostic>) -> Option<Vec<String>> {
     let Value::List(items) = &attr.value else {
-        diagnostics.push(Diagnostic::at_attr(
+        diags.push(Diagnostic::at_attr(
             attr,
             format!("{} is a list of columns: [a, b, \"C d\"]", attr.name),
         ));
@@ -1023,10 +804,10 @@ fn columns(attr: &Attr, diagnostics: &mut Vec<Diagnostic>) -> Option<Vec<String>
     let mut names = Vec::with_capacity(items.len());
     for item in items {
         match item {
-            Value::Ref(segments) if segments.len() == 1 => names.push(segments[0].clone()),
-            Value::Str(text) => names.push(text.clone()),
+            Value::Ref(s) if s.len() == 1 => names.push(s[0].clone()),
+            Value::Str(t) => names.push(t.clone()),
             _ => {
-                diagnostics.push(Diagnostic::at_attr(
+                diags.push(Diagnostic::at_attr(
                     attr,
                     format!("{} lists columns: identifiers or strings", attr.name),
                 ));
@@ -1035,7 +816,7 @@ fn columns(attr: &Attr, diagnostics: &mut Vec<Diagnostic>) -> Option<Vec<String>
         }
     }
     if names.is_empty() {
-        diagnostics.push(Diagnostic::at_attr(
+        diags.push(Diagnostic::at_attr(
             attr,
             format!(
                 "{} lists at least one column; leave it out for the default",
@@ -1047,59 +828,41 @@ fn columns(attr: &Attr, diagnostics: &mut Vec<Diagnostic>) -> Option<Vec<String>
     Some(names)
 }
 
-/// The block name a reference written the wrong way most likely meant —
-/// `"latency"`, `"query.latency"` or a bare `latency` for `query.latency` —
-/// so the message shows the line to write; `some_name` when there is no
-/// telling, or the name could not stand in a reference.
 fn meant_name(value: &Value, kind: &str) -> String {
     let name = match value {
-        Value::Str(text) => text.strip_prefix(&format!("{kind}.")).unwrap_or(text),
-        Value::Ref(segments) if segments.len() == 1 => &segments[0],
+        Value::Str(t) => t.strip_prefix(&format!("{kind}.")).unwrap_or(t),
+        Value::Ref(s) if s.len() == 1 => &s[0],
         _ => "",
     };
-    let mut chars = name.chars();
-    let identifier = chars
-        .next()
-        .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
-        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_');
-    if identifier {
+    if is_ident(name) {
         name.to_string()
     } else {
         "some_name".to_string()
     }
 }
 
-/// The one of `known` that `text` is a slip of: one or two edits away.
 fn closest<'a>(text: &str, known: impl IntoIterator<Item = &'a str>) -> Option<&'a str> {
     let text = text.to_ascii_lowercase();
     known
         .into_iter()
-        .map(|name| {
-            (
-                crate::cli::edit_distance(&text, &name.to_ascii_lowercase()),
-                name,
-            )
-        })
-        .filter(|(distance, _)| *distance <= 2 && *distance * 2 < text.chars().count())
-        .min_by_key(|(distance, _)| *distance)
-        .map(|(_, name)| name)
+        .map(|n| (crate::cli::edit_distance(&text, &n.to_ascii_lowercase()), n))
+        .filter(|(d, _)| *d <= 2 && *d * 2 < text.chars().count())
+        .min_by_key(|(d, _)| *d)
+        .map(|(_, n)| n)
 }
 
-/// `; did you mean "title"?` when `text` is a slip of one of `known`, to end
-/// a message naming what was not found; nothing otherwise.
 fn did_you_mean<'a>(text: &str, known: impl IntoIterator<Item = &'a str>) -> String {
     closest(text, known)
-        .map(|meant| format!("; did you mean {meant:?}?"))
+        .map(|m| format!("; did you mean {m:?}?"))
         .unwrap_or_default()
 }
 
-/// A number format's name, one of [`FORMATS`].
-fn format_name(attr: &Attr, diagnostics: &mut Vec<Diagnostic>) -> Option<String> {
-    let name = string(attr, diagnostics)?;
+fn format_name(attr: &Attr, diags: &mut Vec<Diagnostic>) -> Option<String> {
+    let name = string(attr, diags)?;
     if NumberFormat::parse(&name).is_some() {
         return Some(name);
     }
-    diagnostics.push(Diagnostic::at_attr(
+    diags.push(Diagnostic::at_attr(
         attr,
         format!(
             "Unknown {}: {name:?}; one of {}{}",
@@ -1111,13 +874,11 @@ fn format_name(attr: &Attr, diagnostics: &mut Vec<Diagnostic>) -> Option<String>
     None
 }
 
-/// A column name, written as a bare identifier or — for the names SQL quoting
-/// exists for — a string.
-fn column(attr: &Attr, diagnostics: &mut Vec<Diagnostic>) -> Option<String> {
+fn column(attr: &Attr, diags: &mut Vec<Diagnostic>) -> Option<String> {
     match &attr.value {
-        Value::Ref(segments) if segments.len() == 1 => Some(segments[0].clone()),
+        Value::Ref(s) if s.len() == 1 => Some(s[0].clone()),
         Value::Ref(_) => {
-            diagnostics.push(Diagnostic::at_attr(
+            diags.push(Diagnostic::at_attr(
                 attr,
                 format!(
                     "{} names a column of the plot's query, not a reference",
@@ -1126,9 +887,9 @@ fn column(attr: &Attr, diagnostics: &mut Vec<Diagnostic>) -> Option<String> {
             ));
             None
         }
-        Value::Str(text) => Some(text.clone()),
+        Value::Str(t) => Some(t.clone()),
         _ => {
-            diagnostics.push(Diagnostic::at_attr(
+            diags.push(Diagnostic::at_attr(
                 attr,
                 format!("{} names a column: an identifier or a string", attr.name),
             ));
@@ -1137,11 +898,11 @@ fn column(attr: &Attr, diagnostics: &mut Vec<Diagnostic>) -> Option<String> {
     }
 }
 
-fn string(attr: &Attr, diagnostics: &mut Vec<Diagnostic>) -> Option<String> {
+fn string(attr: &Attr, diags: &mut Vec<Diagnostic>) -> Option<String> {
     match &attr.value {
-        Value::Str(text) => Some(text.clone()),
+        Value::Str(t) => Some(t.clone()),
         _ => {
-            diagnostics.push(Diagnostic::at_attr(
+            diags.push(Diagnostic::at_attr(
                 attr,
                 format!("{} is a string in quotes", attr.name),
             ));
@@ -1150,223 +911,166 @@ fn string(attr: &Attr, diagnostics: &mut Vec<Diagnostic>) -> Option<String> {
     }
 }
 
-/// A query's result columns as DuckDB describes them: `(name, type)` per
-/// column, or why the describe failed.
 pub(crate) type ColumnLookup<'a> = dyn Fn(&str) -> Result<Vec<(String, String)>, String> + 'a;
 
-/// Column names DuckDB reports for a query, checked against what the plots
-/// ask for. This is the half of checking that needs a live connection.
+/// Check plot/filter column references and numeric types against live DuckDB query schemas.
 pub(crate) fn check_columns(spec: &Spec, columns: &ColumnLookup) -> Vec<Diagnostic> {
-    let mut diagnostics = Vec::new();
-    // A filter picks its column's value from the row the click lands on, so
-    // the picked plot's query must return it.
-    for filter in &spec.filters {
-        let Some(plot) = spec.plots.iter().find(|p| p.name == filter.plot) else {
+    let mut diags = Vec::new();
+    let col_list = |cols: &[(String, String)]| {
+        cols.iter()
+            .map(|(n, _)| n.as_str())
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+
+    for f in &spec.filters {
+        let Some(p) = spec.plots.iter().find(|p| p.name == f.plot) else {
             continue;
         };
-        let Ok(available) = columns(&plot.query) else {
-            continue; // the plot's own check reports the query
+        let Ok(avail) = columns(&p.query) else {
+            continue;
         };
-        if !available
-            .iter()
-            .any(|(name, _)| name.eq_ignore_ascii_case(&filter.column))
-        {
-            diagnostics.push(Diagnostic {
-                line: filter.line,
-                col: filter.col,
-                span: filter.span,
-                message: format!(
+        if !avail.iter().any(|(n, _)| n.eq_ignore_ascii_case(&f.column)) {
+            diags.push(Diagnostic::new(
+                f.line,
+                f.col,
+                f.span,
+                format!(
                     "filter {:?} picks column {:?}, which query {:?} (plot {:?}) does not return; it returns: {}{}",
-                    filter.name,
-                    filter.column,
-                    plot.query,
-                    plot.name,
-                    available
-                        .iter()
-                        .map(|(name, _)| name.as_str())
-                        .collect::<Vec<_>>()
-                        .join(", "),
-                    did_you_mean(&filter.column, available.iter().map(|(name, _)| name.as_str()))
+                    f.name,
+                    f.column,
+                    p.query,
+                    p.name,
+                    col_list(&avail),
+                    did_you_mean(&f.column, avail.iter().map(|(n, _)| n.as_str()))
                 ),
-            });
+            ));
         }
     }
-    for plot in &spec.plots {
-        let Some(query) = spec.queries.iter().find(|q| q.name == plot.query) else {
-            continue; // already reported by validate()
+
+    for p in &spec.plots {
+        let Some(q) = spec.queries.iter().find(|q| q.name == p.query) else {
+            continue;
         };
-        let available = match columns(&query.name) {
-            Ok(columns) => columns,
-            Err(message) => {
-                diagnostics.push(Diagnostic {
-                    line: query.line,
-                    col: query.col,
-                    span: query.span,
-                    message: format!("query {:?}: {message}", query.name),
-                });
+        let avail = match columns(&q.name) {
+            Ok(cols) => cols,
+            Err(msg) => {
+                diags.push(Diagnostic::new(
+                    q.line,
+                    q.col,
+                    q.span,
+                    format!("query {:?}: {msg}", q.name),
+                ));
                 continue;
             }
         };
-        let has = |name: &str| {
-            available
+        let find_ty = |name: &str| {
+            avail
                 .iter()
-                .any(|(column, _)| column.eq_ignore_ascii_case(name))
+                .find(|(c, _)| c.eq_ignore_ascii_case(name))
+                .map(|(_, ty)| ty.as_str())
         };
-        let returns = || {
-            available
-                .iter()
-                .map(|(name, _)| name.as_str())
-                .collect::<Vec<_>>()
-                .join(", ")
-        };
-        // A map may leave its coordinates to the column names; if the names
-        // do not say, the plot has nothing to place.
-        let (mut lat, mut lng) = (plot.lat.clone(), plot.lng.clone());
-        if plot.kind == "map" && (lat.is_none() || lng.is_none()) {
-            let (guess_lat, guess_lng) = crate::ui::geo::guess_coordinate_columns(
-                available.iter().map(|(name, _)| name.as_str()),
-            );
-            let guessed = |ix: Option<usize>| ix.map(|ix| available[ix].0.clone());
-            lat = lat.or_else(|| guessed(guess_lat));
-            lng = lng.or_else(|| guessed(guess_lng));
+        let (mut lat, mut lng) = (p.lat.clone(), p.lng.clone());
+        if p.kind == "map" && (lat.is_none() || lng.is_none()) {
+            let (glat, glng) =
+                crate::ui::geo::guess_coordinate_columns(avail.iter().map(|(n, _)| n.as_str()));
+            lat = lat.or_else(|| glat.map(|i| avail[i].0.clone()));
+            lng = lng.or_else(|| glng.map(|i| avail[i].0.clone()));
             for (name, found) in [("lat", &lat), ("lng", &lng)] {
                 if found.is_none() {
-                    diagnostics.push(Diagnostic {
-                        line: plot.line,
-                        col: plot.col,
-                        span: plot.span,
-                        message: format!(
+                    diags.push(Diagnostic::new(
+                        p.line,
+                        p.col,
+                        p.span,
+                        format!(
                             "map plot {:?} names no {name}, and no column of query {:?} looks like one; set {name} to one of: {}",
-                            plot.name,
-                            query.name,
-                            returns()
+                            p.name, q.name, col_list(&avail)
                         ),
-                    });
+                    ));
                 }
             }
         }
-        let x = !matches!(plot.kind.as_str(), "map" | "card") && !plot.x.is_empty();
-        let x = x.then_some(plot.x.as_str());
-        for (name, column) in [
+        let x =
+            (!matches!(p.kind.as_str(), "map" | "card") && !p.x.is_empty()).then_some(p.x.as_str());
+        let note_col = match &p.note {
+            Some(Note::Column(c)) => Some(c.as_str()),
+            _ => None,
+        };
+        let refs = [
             ("x", x),
-            ("y", plot.y.as_deref()),
-            ("series", plot.series.as_deref()),
-            ("lat", plot.lat.as_deref()),
-            ("lng", plot.lng.as_deref()),
-            ("color", plot.color.as_deref()),
-            ("size", plot.size.as_deref()),
-            ("value", plot.value.as_deref()),
-            ("delta", plot.delta.as_deref()),
-            (
-                "note",
-                match &plot.note {
-                    Some(Note::Column(column)) => Some(column.as_str()),
-                    _ => None,
-                },
-            ),
+            ("y", p.y.as_deref()),
+            ("series", p.series.as_deref()),
+            ("lat", p.lat.as_deref()),
+            ("lng", p.lng.as_deref()),
+            ("color", p.color.as_deref()),
+            ("size", p.size.as_deref()),
+            ("value", p.value.as_deref()),
+            ("delta", p.delta.as_deref()),
+            ("note", note_col),
         ]
         .into_iter()
         .chain(
-            plot.tooltip
+            p.tooltip
                 .iter()
                 .flatten()
-                .map(|column| ("tooltip", Some(column.as_str()))),
-        )
-        .filter_map(|(name, column)| column.map(|c| (name, c)))
-        {
-            if !has(column) {
-                diagnostics.push(Diagnostic {
-                    line: plot.line,
-                    col: plot.col,
-                    span: plot.span,
-                    message: format!(
-                        "plot {:?} uses {name} = {column:?}, which query {:?} does not return; it returns: {}{}",
-                        plot.name,
-                        query.name,
-                        available
-                            .iter()
-                            .map(|(name, _)| name.as_str())
-                            .collect::<Vec<_>>()
-                            .join(", "),
-                        did_you_mean(column, available.iter().map(|(name, _)| name.as_str()))
+                .map(|c| ("tooltip", Some(c.as_str()))),
+        );
+        for (name, col) in refs.filter_map(|(n, c)| c.map(|c| (n, c))) {
+            if find_ty(col).is_none() {
+                diags.push(Diagnostic::new(
+                    p.line,
+                    p.col,
+                    p.span,
+                    format!(
+                        "plot {:?} uses {name} = {col:?}, which query {:?} does not return; it returns: {}{}",
+                        p.name,
+                        q.name,
+                        col_list(&avail),
+                        did_you_mean(col, avail.iter().map(|(n, _)| n.as_str()))
                     ),
-                });
+                ));
             }
         }
-        // Coordinates that are not numbers place nothing, and a size that is
-        // not one sizes nothing.
-        for (name, column) in [("lat", &lat), ("lng", &lng), ("size", &plot.size)] {
-            let Some(column) = column else { continue };
-            if let Some((_, ty)) = available
-                .iter()
-                .find(|(c, _)| c.eq_ignore_ascii_case(column))
-            {
-                if !is_numeric(ty) {
-                    diagnostics.push(Diagnostic {
-                        line: plot.line,
-                        col: plot.col,
-                        span: plot.span,
-                        message: format!(
-                            "map plot {:?} uses {name} = {column:?} ({ty}), which is not numeric",
-                            plot.name
+        let numeric_checks = [
+            ("map plot", "uses", "lat", lat.as_deref()),
+            ("map plot", "uses", "lng", lng.as_deref()),
+            ("map plot", "uses", "size", p.size.as_deref()),
+            ("card", "uses", "delta", p.delta.as_deref()),
+            (
+                "plot",
+                "draws",
+                "y",
+                (p.kind != "table").then_some(p.y.as_deref()).flatten(),
+            ),
+        ];
+        for (subject, verb, attr, col) in numeric_checks {
+            if let Some(col) = col {
+                if let Some(ty) = find_ty(col).filter(|ty| !is_numeric(ty)) {
+                    diags.push(Diagnostic::new(
+                        p.line,
+                        p.col,
+                        p.span,
+                        format!(
+                            "{subject} {:?} {verb} {attr} = {col:?} ({ty}), which is not numeric",
+                            p.name
                         ),
-                    });
+                    ));
                 }
             }
         }
-        // A change that is not a number points neither up nor down.
-        if let Some(column) = &plot.delta {
-            if let Some((_, ty)) = available
-                .iter()
-                .find(|(c, _)| c.eq_ignore_ascii_case(column))
-            {
-                if !is_numeric(ty) {
-                    diagnostics.push(Diagnostic {
-                        line: plot.line,
-                        col: plot.col,
-                        span: plot.span,
-                        message: format!(
-                            "card {:?} uses delta = {column:?} ({ty}), which is not numeric",
-                            plot.name
-                        ),
-                    });
-                }
-            }
-        }
-        // A plotted y that is not a number draws nothing worth looking at.
-        if plot.kind == "card" && available.is_empty() {
-            diagnostics.push(Diagnostic {
-                line: plot.line,
-                col: plot.col,
-                span: plot.span,
-                message: format!(
+        if p.kind == "card" && avail.is_empty() {
+            diags.push(Diagnostic::new(
+                p.line,
+                p.col,
+                p.span,
+                format!(
                     "card {:?}: query {:?} returns no columns to show",
-                    plot.name, query.name
+                    p.name, q.name
                 ),
-            });
-        }
-        if plot.kind != "table" {
-            if let Some(y) = &plot.y {
-                if let Some((_, ty)) = available
-                    .iter()
-                    .find(|(column, _)| column.eq_ignore_ascii_case(y))
-                {
-                    if !is_numeric(ty) {
-                        diagnostics.push(Diagnostic {
-                            line: plot.line,
-                            col: plot.col,
-                            span: plot.span,
-                            message: format!(
-                                "plot {:?} draws y = {y:?} ({ty}), which is not numeric",
-                                plot.name
-                            ),
-                        });
-                    }
-                }
-            }
+            ));
         }
     }
-    diagnostics
+    diags
 }
 
 fn is_numeric(ty: &str) -> bool {
@@ -1387,10 +1091,9 @@ fn is_numeric(ty: &str) -> bool {
         "DECIMAL",
     ]
     .iter()
-    .any(|prefix| ty.starts_with(prefix))
+    .any(|p| ty == *p || (*p == "DECIMAL" && ty.starts_with("DECIMAL(") && ty.ends_with(')')))
 }
 
-/// Keep the syntax module's types reachable as one tree for callers.
 pub(crate) fn parse(source: &str) -> Result<File, syntax::SyntaxError> {
     syntax::parse(source)
 }

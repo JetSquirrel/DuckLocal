@@ -1,66 +1,38 @@
-//! Putting the `ducklocal` command on the PATH, and telling AI agents about it.
-//!
-//! Installing the app does neither: a `.app` bundle, a zip or a tarball puts
-//! the executable somewhere no shell looks, and an agent that has never heard
-//! of DuckLocal will not go looking. Both are one click from the window, in
-//! the "Command line & AI" dialog.
-//!
-//! Blocking functions; call via `smol::unblock` from UI code. On macOS the
-//! install may wait on the system's administrator prompt.
+//! CLI PATH installation and AI agent skill setup (blocking; call via `smol::unblock`).
 
 use std::path::{Path, PathBuf};
 
 use anyhow::{anyhow, bail, Context as _, Result};
 
-/// The skill agents load to learn the CLI: `skills/ducklocal` in this
-/// repository, compiled in so the app can install the copy that matches it.
+use crate::recents::same_file;
+
 const SKILL: &str = include_str!("../skills/ducklocal/SKILL.md");
 const SKILL_CLI_REFERENCE: &str = include_str!("../skills/ducklocal/references/cli.md");
 
-/// Where the command stands on this machine.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CommandStatus {
-    /// `ducklocal` resolves to this copy of the app.
     Installed(PathBuf),
-    /// The install location holds something else: another copy of DuckLocal
-    /// (an older download, a source build), or a file that is not ours.
-    /// macOS and Linux only; Windows adds a folder to Path instead.
     #[cfg_attr(windows, allow(dead_code))]
     Elsewhere(PathBuf),
     NotInstalled,
 }
 
-/// What `install_command` did, for the confirmation the window shows.
 #[derive(Clone, Debug)]
 pub struct Installed {
     pub path: PathBuf,
-    /// Linux only: `~/.local/bin` is not on the PATH, so a new shell will not
-    /// find the command until it is added.
     pub needs_path: bool,
 }
 
-/// This executable, resolved through symlinks. Not on Windows, where
-/// canonicalizing yields a `\\?\C:\…` path that has no business in `Path`.
+/// Current executable; canonicalized on Unix, raw on Windows (avoids `\\?\` prefix in `Path`).
 fn executable() -> Result<PathBuf> {
     let exe = std::env::current_exe().context("Cannot locate the DuckLocal executable")?;
-    if cfg!(windows) {
-        return Ok(exe);
-    }
-    Ok(exe.canonicalize().unwrap_or(exe))
+    Ok(if cfg!(windows) {
+        exe
+    } else {
+        exe.canonicalize().unwrap_or(exe)
+    })
 }
 
-fn same_file(a: &Path, b: &Path) -> bool {
-    match (a.canonicalize(), b.canonicalize()) {
-        (Ok(a), Ok(b)) => a == b,
-        _ => false,
-    }
-}
-
-// --- macOS and Linux: a symlink in a directory on the PATH -----------------
-
-/// `/usr/local/bin` on macOS: on the default PATH of every shell, and where
-/// `code`, `subl` and the rest put theirs. `~/.local/bin` on Linux: the XDG
-/// place for a user's own commands, no root needed.
 #[cfg(unix)]
 fn link_path() -> Result<PathBuf> {
     if cfg!(target_os = "macos") {
@@ -90,15 +62,12 @@ pub fn command_status() -> CommandStatus {
 pub fn install_command() -> Result<Installed> {
     let exe = executable()?;
     let text = exe.to_string_lossy();
-    // Opened straight from the disk image or a quarantined download, macOS
-    // runs the app from a randomized read-only copy; a link to that breaks
-    // the moment the image is ejected.
+    // Refuse linking to a read-only DMG or macOS AppTranslocation path.
     if text.contains("/AppTranslocation/") || text.starts_with("/Volumes/") {
         bail!(crate::i18n::tr("setup.error.move_to_applications"));
     }
     let link = link_path()?;
-    // Replace a link (an older copy's, most likely), never a real file: that
-    // is somebody else's `ducklocal`, a package manager's perhaps.
+    // Never overwrite a non-symlink file that may belong to another install/package manager.
     if let Ok(meta) = std::fs::symlink_metadata(&link) {
         if !meta.file_type().is_symlink() {
             bail!(crate::i18n::trf(
@@ -116,10 +85,9 @@ pub fn install_command() -> Result<Installed> {
         Err(e) => return Err(e).context(format!("Cannot create {}", link.display())),
     }
     let dir = link.parent().map(Path::to_path_buf).unwrap_or_default();
-    let needs_path = !cfg!(target_os = "macos") && !on_path(&dir);
     Ok(Installed {
         path: link,
-        needs_path,
+        needs_path: !cfg!(target_os = "macos") && !on_path(&dir),
     })
 }
 
@@ -128,18 +96,15 @@ fn link_directly(exe: &Path, link: &Path) -> std::io::Result<()> {
     if let Some(dir) = link.parent() {
         std::fs::create_dir_all(dir)?;
     }
-    match std::fs::remove_file(link) {
-        Ok(()) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => return Err(e),
+    if let Err(e) = std::fs::remove_file(link) {
+        if e.kind() != std::io::ErrorKind::NotFound {
+            return Err(e);
+        }
     }
     std::os::unix::fs::symlink(exe, link)
 }
 
-/// `/usr/local/bin` belongs to root on a Mac without Homebrew there: ask for
-/// the administrator password through the system's own prompt, the way other
-/// editors install their commands. The paths travel as arguments, never
-/// spliced into the script, so no quoting can break it.
+/// Request admin privileges via `osascript`; paths travel as argv (never spliced into shell text).
 #[cfg(target_os = "macos")]
 fn link_as_administrator(exe: &Path, link: &Path) -> Result<()> {
     let dir = link.parent().unwrap_or(Path::new("/usr/local/bin"));
@@ -164,7 +129,7 @@ fn link_as_administrator(exe: &Path, link: &Path) -> Result<()> {
         return Ok(());
     }
     let stderr = String::from_utf8_lossy(&output.stderr);
-    // -128 is the user pressing Cancel on the password prompt.
+    // -128 is user Cancel on the macOS authentication prompt.
     if stderr.contains("-128") {
         bail!(crate::i18n::tr("setup.error.cancelled"));
     }
@@ -174,11 +139,8 @@ fn link_as_administrator(exe: &Path, link: &Path) -> Result<()> {
 #[cfg(unix)]
 fn on_path(dir: &Path) -> bool {
     std::env::var_os("PATH")
-        .map(|path| std::env::split_paths(&path).any(|entry| same_file(&entry, dir)))
-        .unwrap_or(false)
+        .is_some_and(|path| std::env::split_paths(&path).any(|entry| same_file(&entry, dir)))
 }
-
-// --- Windows: the app's folder on the user's Path --------------------------
 
 #[cfg(windows)]
 pub fn command_status() -> CommandStatus {
@@ -186,7 +148,11 @@ pub fn command_status() -> CommandStatus {
         return CommandStatus::NotInstalled;
     };
     let dir = exe.parent().map(Path::to_path_buf).unwrap_or_default();
-    match user_path() {
+    // Read user-scope Path from registry so changes after process start are visible.
+    match powershell(
+        "[Environment]::GetEnvironmentVariable('Path', 'User')",
+        None,
+    ) {
         Ok(path)
             if path
                 .split(';')
@@ -198,16 +164,6 @@ pub fn command_status() -> CommandStatus {
     }
 }
 
-/// The user-scope `Path`, read from the registry rather than this process's
-/// environment, which does not see a change made after it started.
-#[cfg(windows)]
-fn user_path() -> Result<String> {
-    powershell(
-        "[Environment]::GetEnvironmentVariable('Path', 'User')",
-        None,
-    )
-}
-
 #[cfg(windows)]
 pub fn install_command() -> Result<Installed> {
     let exe = executable()?;
@@ -216,9 +172,7 @@ pub fn install_command() -> Result<Installed> {
         .ok_or_else(|| anyhow!("The executable has no folder"))?
         .to_string_lossy()
         .into_owned();
-    // Appended to the user's Path, not the machine's: no administrator
-    // needed, and new terminals see it. The folder travels in the
-    // environment, never spliced into the script, so no quoting can break it.
+    // Pass dir via environment rather than splicing into PowerShell source.
     powershell(
         "$dir = $env:DUCKLOCAL_DIR; \
          $p = [Environment]::GetEnvironmentVariable('Path', 'User'); \
@@ -252,27 +206,19 @@ fn powershell(script: &str, dir: Option<&str>) -> Result<String> {
     Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
 }
 
-/// Whether to point the user at the dialog on this launch: once ever, and
-/// only while the command is not installed. Marks the offer as made.
 pub fn offer_once() -> bool {
     const SETTING: &str = "setup_offered";
     if crate::history::get_setting(SETTING)
         .ok()
         .flatten()
         .is_some()
+        || matches!(command_status(), CommandStatus::Installed(_))
     {
-        return false;
-    }
-    if matches!(command_status(), CommandStatus::Installed(_)) {
         return false;
     }
     crate::history::set_setting(SETTING, "1").is_ok()
 }
 
-// --- AI agents -------------------------------------------------------------
-
-/// `~/.claude/skills/ducklocal`: a user-level skill, so Claude Code finds it
-/// in every project, not only the one it was copied into.
 fn claude_skill_dir() -> Result<PathBuf> {
     let home = std::env::var_os("HOME")
         .or_else(|| std::env::var_os("USERPROFILE"))
@@ -280,7 +226,6 @@ fn claude_skill_dir() -> Result<PathBuf> {
     Ok(PathBuf::from(home).join(".claude/skills/ducklocal"))
 }
 
-/// Whether the skill is installed, and whether it is this version's.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SkillStatus {
     Current(PathBuf),
@@ -293,14 +238,18 @@ pub fn claude_skill_status() -> SkillStatus {
         return SkillStatus::NotInstalled;
     };
     match std::fs::read_to_string(dir.join("SKILL.md")) {
-        Ok(text) if text == SKILL => SkillStatus::Current(dir),
+        Ok(text)
+            if text == SKILL
+                && std::fs::read_to_string(dir.join("references/cli.md"))
+                    .is_ok_and(|text| text == SKILL_CLI_REFERENCE) =>
+        {
+            SkillStatus::Current(dir)
+        }
         Ok(_) => SkillStatus::Outdated(dir),
         Err(_) => SkillStatus::NotInstalled,
     }
 }
 
-/// Write the skill this build carries. Only its two files are written, so
-/// anything else a user keeps in that folder survives an update.
 pub fn install_claude_skill() -> Result<PathBuf> {
     install_skill_into(&claude_skill_dir()?)
 }
@@ -313,9 +262,6 @@ fn install_skill_into(dir: &Path) -> Result<PathBuf> {
     Ok(dir.to_path_buf())
 }
 
-/// A brief to paste into any other agent: what the command is, where it is,
-/// and the habits that keep its answers honest. The full path goes in too,
-/// so it works even before the command is on the PATH.
 pub fn agent_prompt() -> String {
     let command = match command_status() {
         CommandStatus::Installed(_) => "ducklocal".to_string(),

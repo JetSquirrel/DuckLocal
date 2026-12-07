@@ -1,6 +1,4 @@
-//! Projection of the catalog, the registered local files, and the S3 browse
-//! tree into the `TreeItem`s the sidebar renders, plus the metadata map each
-//! row's actions read back.
+//! Projection of catalog, local files, recents, and S3 into `TreeItem`s and metadata.
 
 use std::collections::HashMap;
 
@@ -11,8 +9,23 @@ use super::model::{ColumnRef, DatabaseRef, FileRef, SchemaNodeKind, SchemaNodeMe
 use super::s3::{s3_children_items, S3Browse};
 use crate::i18n::tr;
 use crate::recents::RecentDocument;
-use crate::schema::{DatabaseInfo, NodeKind, TableInfo};
+use crate::schema::{ColumnInfo, DatabaseInfo, NodeKind, TableInfo};
 use crate::state::{format_rows, AttachedFileView};
+
+fn group_item(
+    id: impl Into<SharedString>,
+    label: impl Into<SharedString>,
+    kind: SchemaNodeKind,
+    children: Vec<TreeItem>,
+    meta: &mut HashMap<SharedString, SchemaNodeMeta>,
+) -> TreeItem {
+    let id = id.into();
+    meta.insert(
+        id.clone(),
+        SchemaNodeMeta::new(kind, Some(children.len().to_string().into())),
+    );
+    TreeItem::new(id, label).expanded(true).children(children)
+}
 
 pub(super) fn build_tree_items(
     catalog: &[DatabaseInfo],
@@ -24,29 +37,27 @@ pub(super) fn build_tree_items(
     let mut items = Vec::new();
 
     if !attached_files.is_empty() {
-        let group_id: SharedString = "group:local-files".into();
-        meta.insert(
-            group_id.clone(),
-            SchemaNodeMeta::new(
-                SchemaNodeKind::LocalFilesGroup,
-                Some(attached_files.len().to_string().into()),
-            ),
-        );
         let duplicated = crate::ui::workspace::duplicate_titles(
-            attached_files.iter().map(|file| file.view_name.as_str()),
+            attached_files.iter().map(|f| f.view_name.as_str()),
         );
-        let file_items: Vec<TreeItem> = attached_files
+        let file_items = attached_files
             .iter()
-            .map(|file| {
-                let duplicate = duplicated.contains(&file.view_name.as_str());
-                file_tree_item(file, duplicate, catalog, &mut meta)
+            .map(|f| {
+                file_tree_item(
+                    f,
+                    duplicated.contains(&f.view_name.as_str()),
+                    catalog,
+                    &mut meta,
+                )
             })
             .collect();
-        items.push(
-            TreeItem::new(group_id, tr("sidebar.group.local_files"))
-                .expanded(true)
-                .children(file_items),
-        );
+        items.push(group_item(
+            "group:local-files",
+            tr("sidebar.group.local_files"),
+            SchemaNodeKind::LocalFilesGroup,
+            file_items,
+            &mut meta,
+        ));
     }
 
     if let Some(group) = recents_group(
@@ -76,28 +87,29 @@ pub(super) fn build_tree_items(
     }
 
     for (ix, db) in catalog.iter().enumerate() {
-        // The catalog lists the open database first. Empty, it is the
-        // first-run state, which the sidebar shows as such rather than as an
-        // empty `memory` row; an attached database shows even when empty.
         let is_main = ix == 0;
         if is_main && db.tables.is_empty() {
             continue;
         }
         let db_id: SharedString = format!("db:{}", db.name).into();
-        let mut db_meta = SchemaNodeMeta::new(
-            SchemaNodeKind::Database,
-            Some(db.tables.len().to_string().into()),
+        meta.insert(
+            db_id.clone(),
+            SchemaNodeMeta {
+                database: Some(DatabaseRef {
+                    name: db.name.clone(),
+                    is_main,
+                }),
+                hint: database_hint(db),
+                tooltip: db
+                    .path
+                    .as_deref()
+                    .map(|p| crate::db::compact_home(p).into()),
+                ..SchemaNodeMeta::new(
+                    SchemaNodeKind::Database,
+                    Some(db.tables.len().to_string().into()),
+                )
+            },
         );
-        db_meta.database = Some(DatabaseRef {
-            name: db.name.clone(),
-            is_main,
-        });
-        db_meta.hint = database_hint(db);
-        db_meta.tooltip = db
-            .path
-            .as_deref()
-            .map(|path| crate::db::compact_home(path).into());
-        meta.insert(db_id.clone(), db_meta);
 
         let mut schemas: Vec<(String, Vec<&TableInfo>)> = Vec::new();
         for table in &db.tables {
@@ -106,28 +118,22 @@ pub(super) fn build_tree_items(
                 None => schemas.push((table.schema.clone(), vec![table])),
             }
         }
-
-        let schema_items: Vec<TreeItem> = schemas
+        let schema_items: Vec<_> = schemas
             .into_iter()
             .map(|(schema, tables)| {
-                let schema_id: SharedString = format!("schema:{}.{schema}", db.name).into();
-                meta.insert(
-                    schema_id.clone(),
-                    SchemaNodeMeta::new(
-                        SchemaNodeKind::Schema,
-                        Some(tables.len().to_string().into()),
-                    ),
-                );
-                let table_items: Vec<TreeItem> = tables
+                let table_items = tables
                     .iter()
-                    .map(|table| table_tree_item(table, &mut meta))
+                    .map(|t| table_tree_item(t, &mut meta))
                     .collect();
-                TreeItem::new(schema_id, schema)
-                    .expanded(true)
-                    .children(table_items)
+                group_item(
+                    format!("schema:{}.{schema}", db.name),
+                    schema,
+                    SchemaNodeKind::Schema,
+                    table_items,
+                    &mut meta,
+                )
             })
             .collect();
-
         items.push(
             TreeItem::new(db_id, db.name.clone())
                 .expanded(true)
@@ -138,8 +144,6 @@ pub(super) fn build_tree_items(
     (items, meta)
 }
 
-/// The recent dashboards group: a row per remembered document,
-/// in a stable order, like files the user can click back open.
 fn recents_group(
     id: &str,
     label: &str,
@@ -147,30 +151,16 @@ fn recents_group(
     meta: &mut HashMap<SharedString, SchemaNodeMeta>,
 ) -> Option<TreeItem> {
     let mut documents: Vec<&RecentDocument> = recents.iter().collect();
-    // By name, then path — not by recency. Opening a document bumps it to the
-    // front of the stored list, and a list ordered that way reshuffles under
-    // the pointer the moment one of its rows is clicked. Recency still decides
-    // which documents the list keeps.
     sort_documents(&mut documents);
     if documents.is_empty() {
         return None;
     }
-    let group_id: SharedString = id.into();
-    meta.insert(
-        group_id.clone(),
-        SchemaNodeMeta::new(
-            SchemaNodeKind::DashboardsGroup,
-            Some(documents.len().to_string().into()),
-        ),
-    );
     let duplicated =
-        crate::ui::workspace::duplicate_titles(documents.iter().map(|doc| doc.title.as_str()));
-    let rows: Vec<TreeItem> = documents
+        crate::ui::workspace::duplicate_titles(documents.iter().map(|d| d.title.as_str()));
+    let rows = documents
         .iter()
         .map(|doc| {
             let row_id: SharedString = format!("{id}:{}", doc.path).into();
-            // Two `dashboard.dash` files both title `dashboard`; the folder
-            // each came from is what tells them apart, as on the tabs.
             let hint = duplicated
                 .contains(&doc.title.as_str())
                 .then(|| crate::ui::workspace::parent_name(std::path::Path::new(&doc.path)))
@@ -188,13 +178,44 @@ fn recents_group(
             TreeItem::new(row_id, doc.title.clone())
         })
         .collect();
-    Some(TreeItem::new(group_id, label).expanded(true).children(rows))
+    Some(group_item(
+        id,
+        label,
+        SchemaNodeKind::DashboardsGroup,
+        rows,
+        meta,
+    ))
 }
 
-/// One registered data file: labelled by its view name — what a query names —
-/// with the file's own name beside it only when that says something the view
-/// name does not, and its folder when another file has the same view name.
-/// Children are the view's columns looked up from the catalog.
+fn column_tree_items(
+    columns: &[ColumnInfo],
+    table_ref: Option<&TableRef>,
+    id_prefix: &str,
+    meta: &mut HashMap<SharedString, SchemaNodeMeta>,
+) -> Vec<TreeItem> {
+    columns
+        .iter()
+        .map(|col| {
+            let id: SharedString = format!("{id_prefix}{}", col.name).into();
+            meta.insert(
+                id.clone(),
+                SchemaNodeMeta {
+                    column: table_ref.map(|table| ColumnRef {
+                        table: table.clone(),
+                        name: col.name.clone(),
+                        data_type: col.data_type.clone(),
+                    }),
+                    ..SchemaNodeMeta::new(
+                        SchemaNodeKind::Column,
+                        Some(col.data_type.clone().into()),
+                    )
+                },
+            );
+            TreeItem::new(id, col.name.clone())
+        })
+        .collect()
+}
+
 fn file_tree_item(
     file: &AttachedFileView,
     duplicate: bool,
@@ -202,66 +223,42 @@ fn file_tree_item(
     meta: &mut HashMap<SharedString, SchemaNodeMeta>,
 ) -> TreeItem {
     let file_id: SharedString = format!("file:{}", file.id).into();
-    // An unknown count shows nothing: a dash in the count column reads as a
-    // value, and says less than leaving the space empty.
-    let detail: Option<SharedString> = file.row_count.map(|n| format_rows(n).into());
     let table = catalog
         .iter()
         .flat_map(|db| db.tables.iter())
-        .find(|table| table.name == file.view_name);
-    let table_ref = table.map(|table| TableRef {
-        database: table.database.clone(),
-        schema: table.schema.clone(),
-        name: table.name.clone(),
+        .find(|t| t.name == file.view_name);
+    let table_ref = table.map(|t| TableRef {
+        database: t.database.clone(),
+        schema: t.schema.clone(),
+        name: t.name.clone(),
         is_view: true,
     });
     meta.insert(
         file_id.clone(),
         SchemaNodeMeta {
-            kind: SchemaNodeKind::File,
-            detail,
             file: Some(FileRef {
                 id: file.id,
                 view_name: file.view_name.clone(),
             }),
-            database: None,
             table: table_ref.clone(),
-            column: None,
-            s3_uri: None,
-            doc: None,
             hint: file_hint(&file.path, &file.view_name, duplicate),
             tooltip: Some(crate::db::compact_home(&file.path).into()),
+            ..SchemaNodeMeta::new(
+                SchemaNodeKind::File,
+                file.row_count.map(|n| format_rows(n).into()),
+            )
         },
     );
-
-    let columns: Vec<TreeItem> = table
-        .map(|table| {
-            table
-                .columns
-                .iter()
-                .map(|column| {
-                    let column_id: SharedString =
-                        format!("file-col:{}:{}", file.id, column.name).into();
-                    meta.insert(
-                        column_id.clone(),
-                        SchemaNodeMeta {
-                            column: table_ref.clone().map(|table| ColumnRef {
-                                table,
-                                name: column.name.clone(),
-                                data_type: column.data_type.clone(),
-                            }),
-                            ..SchemaNodeMeta::new(
-                                SchemaNodeKind::Column,
-                                Some(column.data_type.clone().into()),
-                            )
-                        },
-                    );
-                    TreeItem::new(column_id, column.name.clone())
-                })
-                .collect()
+    let columns = table
+        .map(|t| {
+            column_tree_items(
+                &t.columns,
+                table_ref.as_ref(),
+                &format!("file-col:{}:", file.id),
+                meta,
+            )
         })
         .unwrap_or_default();
-
     TreeItem::new(file_id, file.view_name.clone()).children(columns)
 }
 
@@ -278,88 +275,67 @@ fn table_tree_item(
         name: table.name.clone(),
         is_view,
     };
-    let detail: Option<SharedString> = if is_view {
-        None
+    let kind = if is_view {
+        SchemaNodeKind::View
     } else {
-        table.estimated_rows.map(|n| format_rows(n).into())
+        SchemaNodeKind::Table
     };
+    let detail = (!is_view)
+        .then(|| table.estimated_rows.map(|n| format_rows(n).into()))
+        .flatten();
     meta.insert(
         table_id.clone(),
         SchemaNodeMeta {
             table: Some(table_ref.clone()),
-            ..SchemaNodeMeta::new(
-                if is_view {
-                    SchemaNodeKind::View
-                } else {
-                    SchemaNodeKind::Table
-                },
-                detail,
-            )
+            ..SchemaNodeMeta::new(kind, detail)
         },
     );
-
-    let columns: Vec<TreeItem> = table
-        .columns
-        .iter()
-        .map(|column| {
-            let column_id: SharedString = format!(
-                "col:{}.{}.{}.{}",
-                table.database, table.schema, table.name, column.name
-            )
-            .into();
-            meta.insert(
-                column_id.clone(),
-                SchemaNodeMeta {
-                    column: Some(ColumnRef {
-                        table: table_ref.clone(),
-                        name: column.name.clone(),
-                        data_type: column.data_type.clone(),
-                    }),
-                    ..SchemaNodeMeta::new(
-                        SchemaNodeKind::Column,
-                        Some(column.data_type.clone().into()),
-                    )
-                },
-            );
-            TreeItem::new(column_id, column.name.clone())
-        })
-        .collect();
-
+    let prefix = format!("col:{}.{}.{}.", table.database, table.schema, table.name);
+    let columns = column_tree_items(&table.columns, Some(&table_ref), &prefix, meta);
     TreeItem::new(table_id, table.name.clone()).children(columns)
 }
 
-/// `items` cut down to the rows whose label contains `query`, ignoring case,
-/// and the rows above them. A row that matches keeps all its rows below (a
-/// table its columns, to tick from); one kept only for a match further down
-/// opens to show it. An empty query keeps everything as it was.
-pub(super) fn filter_tree(items: Vec<TreeItem>, query: &str) -> Vec<TreeItem> {
+fn contains_ignore_case(haystack: &str, needle_lower: &str, needle_ascii: bool) -> bool {
+    if needle_ascii && haystack.is_ascii() {
+        let n = needle_lower.as_bytes();
+        haystack
+            .as_bytes()
+            .windows(n.len())
+            .any(|w| w.eq_ignore_ascii_case(n))
+    } else {
+        haystack.to_lowercase().contains(needle_lower)
+    }
+}
+
+/// Filter `items` to rows matching `query` (case-insensitive) and their ancestors.
+pub(super) fn filter_tree(items: impl AsRef<[TreeItem]>, query: &str) -> Vec<TreeItem> {
+    let items = items.as_ref();
     let query = query.trim().to_lowercase();
     if query.is_empty() {
-        return items;
+        return items.to_vec();
     }
-    fn keep(item: TreeItem, query: &str) -> Option<TreeItem> {
-        if item.label.to_lowercase().contains(query) {
-            return Some(item);
+    let ascii = query.is_ascii();
+    fn keep(item: &TreeItem, query: &str, ascii: bool) -> Option<TreeItem> {
+        if contains_ignore_case(&item.label, query, ascii) {
+            return Some(item.clone());
         }
         let children: Vec<TreeItem> = item
             .children
-            .into_iter()
-            .filter_map(|child| keep(child, query))
+            .iter()
+            .filter_map(|child| keep(child, query, ascii))
             .collect();
         (!children.is_empty()).then(|| {
-            TreeItem::new(item.id, item.label)
+            TreeItem::new(item.id.clone(), item.label.clone())
                 .expanded(true)
                 .children(children)
         })
     }
     items
-        .into_iter()
-        .filter_map(|item| keep(item, &query))
+        .iter()
+        .filter_map(|item| keep(item, &query, ascii))
         .collect()
 }
 
-/// The sidebar's order for recent documents: by title, case-insensitively,
-/// then by path, so same-titled documents keep their places too.
 fn sort_documents(documents: &mut [&RecentDocument]) {
     documents.sort_by(|a, b| {
         a.title
@@ -369,11 +345,6 @@ fn sort_documents(documents: &mut [&RecentDocument]) {
     });
 }
 
-/// The muted text after a file row's view name: the file name when its stem is
-/// not the view name (`sales_2` from `sales.csv`, a sheet's table from its
-/// workbook), and the folder when another file shares the view name.
-/// What sets a database row apart: read-only, and an engine other than
-/// DuckDB behind it (`sqlite`).
 fn database_hint(db: &DatabaseInfo) -> Option<SharedString> {
     let mut parts = Vec::new();
     if !db.kind.is_empty() && !db.kind.eq_ignore_ascii_case("duckdb") {
@@ -388,7 +359,7 @@ fn database_hint(db: &DatabaseInfo) -> Option<SharedString> {
 fn file_hint(path: &str, view_name: &str, duplicate: bool) -> Option<SharedString> {
     let path = std::path::Path::new(path);
     let mut parts = Vec::new();
-    let stem = path.file_stem().map(|stem| stem.to_string_lossy());
+    let stem = path.file_stem().map(|s| s.to_string_lossy());
     if stem.as_deref() != Some(view_name) {
         if let Some(name) = path.file_name() {
             parts.push(name.to_string_lossy().to_string());

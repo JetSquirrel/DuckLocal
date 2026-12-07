@@ -1,19 +1,4 @@
-//! Updating DuckLocal from dl.ducklocal.app.
-//!
-//! The check is one request for `latest/latest.json` on dl.ducklocal.app, the
-//! R2 mirror the release workflow fills (GitHub is slow or unreachable for
-//! many users in mainland China). It is only made when asked: a click on the
-//! version in the status bar, the menu's "Check for Updates…", or — once
-//! someone turns it on, like the online base map — at launch, the
-//! `update_check` setting being `on`.
-//!
-//! A newer release is downloaded right away, checked against the manifest's
-//! SHA-256 (and on macOS against the running app's signing team), and
-//! unpacked beside the cache. It replaces the installed app when DuckLocal
-//! quits: at once on "Restart to update", else on the next quit. Where the
-//! app cannot replace itself — a development build, a folder it may not
-//! write, a platform with no package — the status bar links to the package
-//! on dl.ducklocal.app instead.
+//! Self-update check, download, verification, and staged replacement from dl.ducklocal.app.
 
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -30,20 +15,15 @@ pub const CURRENT: &str = env!("CARGO_PKG_VERSION");
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub enum Status {
-    /// Not checked since launch.
     #[default]
     Idle,
     Checking,
     UpToDate,
-    /// A newer release this copy cannot install itself: the status bar
-    /// links to its package. `url` is `None` on a platform with no package.
     Available {
         tag: String,
         url: Option<String>,
     },
-    /// A newer release being downloaded and unpacked.
     Downloading(String),
-    /// A newer release unpacked and waiting for DuckLocal to quit.
     Ready(String),
     Failed(String),
 }
@@ -51,24 +31,18 @@ pub enum Status {
 #[derive(Default)]
 struct Update {
     status: Status,
-    /// `None` until read from the history store.
     at_launch: Option<bool>,
-    /// Installs the downloaded release when DuckLocal quits.
     _on_quit: Option<Subscription>,
 }
 
 impl Global for Update {}
 
-/// An unpacked release: the new app (macOS) or executable, and the installed
-/// one it replaces.
 #[derive(Clone)]
 struct Staged {
     new: PathBuf,
     target: PathBuf,
 }
 
-/// What `latest/latest.json` lists: the release, and each package's digest
-/// and size.
 #[derive(serde::Deserialize)]
 struct Manifest {
     version: String,
@@ -83,11 +57,10 @@ struct Package {
 
 pub fn status(cx: &App) -> Status {
     cx.try_global::<Update>()
-        .map(|update| update.status.clone())
+        .map(|u| u.status.clone())
         .unwrap_or_default()
 }
 
-/// Whether the check runs at launch: only once someone has turned it on.
 pub fn at_launch(cx: &mut App) -> bool {
     *cx.default_global::<Update>()
         .at_launch
@@ -95,15 +68,13 @@ pub fn at_launch(cx: &mut App) -> bool {
             crate::history::get_setting("update_check")
                 .ok()
                 .flatten()
-                .is_some_and(|value| value == "on")
+                .is_some_and(|v| v == "on")
         })
 }
 
 static AT_LAUNCH_DESIRED: AtomicBool = AtomicBool::new(false);
 static AT_LAUNCH_WRITE_LOCK: Mutex<()> = Mutex::new(());
 
-/// Turn the launch check on or off and remember the choice. Turning it on
-/// checks now, rather than at the next launch.
 pub fn toggle_at_launch(cx: &mut App) {
     let on = !at_launch(cx);
     cx.default_global::<Update>().at_launch = Some(on);
@@ -112,7 +83,7 @@ pub fn toggle_at_launch(cx: &mut App) {
         .spawn(async move {
             let _guard = AT_LAUNCH_WRITE_LOCK
                 .lock()
-                .unwrap_or_else(|error| error.into_inner());
+                .unwrap_or_else(|e| e.into_inner());
             let value = if AT_LAUNCH_DESIRED.load(Ordering::SeqCst) {
                 "on"
             } else {
@@ -128,17 +99,12 @@ pub fn toggle_at_launch(cx: &mut App) {
     }
 }
 
-/// The launch half: check if the setting says to.
 pub fn on_launch(cx: &mut App) {
     if at_launch(cx) {
         check(cx);
     }
 }
 
-/// Ask dl.ducklocal.app for the latest release, off the UI thread, and
-/// download a newer one; every window redraws as it goes. A check or
-/// download in flight is not started twice, and a downloaded release is not
-/// fetched again.
 pub fn check(cx: &mut App) {
     if matches!(
         status(cx),
@@ -159,7 +125,12 @@ pub fn check(cx: &mut App) {
         let tag = manifest.version.clone();
         if !is_valid_version_tag(&tag) {
             tracing::warn!("update manifest returned invalid version tag: {tag:?}");
-            cx.update(|cx| set(Status::Failed(format!("invalid release version: {tag}")), cx));
+            cx.update(|cx| {
+                set(
+                    Status::Failed(format!("invalid release version: {tag}")),
+                    cx,
+                )
+            });
             return;
         }
         if !is_newer(&tag, CURRENT) {
@@ -197,10 +168,8 @@ pub fn check(cx: &mut App) {
     .detach();
 }
 
-/// Quit, put the downloaded release in place, and open it.
 pub fn restart(cx: &mut App) {
     if staged_release().is_some() {
-        // The quit hook installs it; only this way does it reopen.
         RELAUNCH.store(true, Ordering::Relaxed);
         cx.quit();
     }
@@ -208,10 +177,9 @@ pub fn restart(cx: &mut App) {
 
 static RELAUNCH: AtomicBool = AtomicBool::new(false);
 
-/// The downloaded release, once unpacked; the quit hook takes it.
 fn staged_release() -> std::sync::MutexGuard<'static, Option<Staged>> {
     static STAGED: Mutex<Option<Staged>> = Mutex::new(None);
-    STAGED.lock().unwrap_or_else(|error| error.into_inner())
+    STAGED.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 fn set(status: Status, cx: &mut App) {
@@ -219,7 +187,6 @@ fn set(status: Status, cx: &mut App) {
     cx.refresh_windows();
 }
 
-/// The package this build updates from, as the release names it.
 const PACKAGE: Option<&str> = if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
     Some("ducklocal-macos-arm64.dmg")
 } else if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
@@ -230,9 +197,6 @@ const PACKAGE: Option<&str> = if cfg!(all(target_os = "macos", target_arch = "aa
     None
 };
 
-/// A release's package on dl.ducklocal.app. The versioned copy, which never
-/// changes, rather than `latest/`, which a newer release can replace mid
-/// download.
 fn package_url(tag: &str, name: &str) -> String {
     format!("{DOWNLOAD_HOST}/{tag}/{name}")
 }
@@ -240,8 +204,6 @@ fn package_url(tag: &str, name: &str) -> String {
 fn agent() -> &'static ureq::Agent {
     static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
     AGENT.get_or_init(|| {
-        // No overall timeout: a package is tens of megabytes on whatever
-        // line the user has. Connecting and the first byte still give up.
         ureq::Agent::config_builder()
             .timeout_connect(Some(Duration::from_secs(15)))
             .timeout_recv_response(Some(Duration::from_secs(30)))
@@ -266,10 +228,6 @@ fn fetch_manifest() -> anyhow::Result<Manifest> {
     Ok(serde_json::from_str(&body)?)
 }
 
-/// What a release replaces: the `.app` bundle the executable sits in on
-/// macOS, the executable elsewhere — `None` when this copy cannot replace
-/// itself. A development build never does: `cargo run` would overwrite
-/// `target/` with a release.
 fn install_target() -> Option<PathBuf> {
     if cfg!(debug_assertions) {
         return None;
@@ -277,84 +235,58 @@ fn install_target() -> Option<PathBuf> {
     let exe = std::env::current_exe().ok()?.canonicalize().ok()?;
     let target = if cfg!(target_os = "macos") {
         exe.ancestors()
-            .find(|path| path.extension().is_some_and(|ext| ext == "app"))?
+            .find(|p| p.extension().is_some_and(|e| e == "app"))?
             .to_path_buf()
     } else {
         exe
     };
-    // A downloaded app run in place from a read-only, translocated copy, or
-    // one installed where only an administrator may write.
-    let dir = target.parent()?;
-    let probe = dir.join(".ducklocal-update-probe");
+    let probe = target.parent()?.join(".ducklocal-update-probe");
     std::fs::File::create(&probe).ok()?;
     let _ = std::fs::remove_file(&probe);
     Some(target)
 }
 
-/// Strict semver tag check (`^v?[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$`)
-/// rejecting path separators, parent traversal, and empty segments.
+/// Strict semver tag whitelist (`^v?[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$`).
 pub(crate) fn is_valid_version_tag(tag: &str) -> bool {
-    if tag.is_empty()
-        || tag.contains("..")
-        || tag.contains('/')
-        || tag.contains('\\')
-        || tag.contains('\0')
-    {
-        return false;
-    }
     let rest = tag.strip_prefix('v').unwrap_or(tag);
-    let (core, pre) = match rest.split_once('-') {
-        Some((core, pre)) => (core, Some(pre)),
-        None => (rest, None),
-    };
+    let (core, pre) = rest
+        .split_once('-')
+        .map_or((rest, None), |(c, p)| (c, Some(p)));
     let mut parts = core.split('.');
     let valid_core = (0..3).all(|_| {
         parts
             .next()
-            .is_some_and(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
+            .is_some_and(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
     }) && parts.next().is_none();
-    if !valid_core {
-        return false;
-    }
-    if let Some(pre) = pre {
-        if pre.is_empty() {
-            return false;
-        }
-        if !pre.split('.').all(|ident| {
-            !ident.is_empty()
-                && ident
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
-        }) {
-            return false;
-        }
-    }
-    true
+    valid_core
+        && pre.is_none_or(|pre| {
+            pre.split('.').all(|id| {
+                !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            })
+        })
 }
 
-/// Where downloaded releases are unpacked.
 fn updates_dir() -> anyhow::Result<PathBuf> {
     updates_dir_with(std::env::var_os("DUCKLOCAL_CACHE_DIR").as_deref())
 }
 
 fn updates_dir_with(cache_override: Option<&std::ffi::OsStr>) -> anyhow::Result<PathBuf> {
-    if let Some(dir) = cache_override.filter(|dir| !dir.is_empty()) {
-        return Ok(PathBuf::from(dir).join("updates"));
-    }
-    let dirs = directories::ProjectDirs::from("", "", "DuckLocal")
-        .ok_or_else(|| anyhow::anyhow!("no cache directory"))?;
-    Ok(dirs.cache_dir().join("updates"))
+    let base = match cache_override.filter(|dir| !dir.is_empty()) {
+        Some(dir) => PathBuf::from(dir),
+        None => directories::ProjectDirs::from("", "", "DuckLocal")
+            .ok_or_else(|| anyhow::anyhow!("no cache directory"))?
+            .cache_dir()
+            .to_path_buf(),
+    };
+    Ok(base.join("updates"))
 }
 
-/// Download package `name` of release `tag`, check it, and unpack the app
-/// or executable that replaces `target`.
 fn stage(tag: &str, name: &str, package: &Package, target: PathBuf) -> anyhow::Result<Staged> {
     anyhow::ensure!(
         is_valid_version_tag(tag),
         "invalid release version tag: {tag:?}"
     );
     let dir = updates_dir()?.join(tag);
-    // A half-finished earlier attempt is started over.
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir)?;
     let file = dir.join(name);
@@ -364,7 +296,6 @@ fn stage(tag: &str, name: &str, package: &Package, target: PathBuf) -> anyhow::R
     Ok(Staged { new, target })
 }
 
-/// Fetch `url` into `path`, failing unless it is `package`'s size and hash.
 fn download(url: &str, package: &Package, path: &Path) -> anyhow::Result<()> {
     let mut response = agent().get(url).call()?;
     let mut reader = response
@@ -399,8 +330,6 @@ fn download(url: &str, package: &Package, path: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// The app (macOS) or executable inside downloaded package `file`, copied
-/// out into `dir`.
 fn unpack(file: &Path, dir: &Path) -> anyhow::Result<PathBuf> {
     if cfg!(target_os = "macos") {
         let mount = dir.join("mount");
@@ -425,7 +354,6 @@ fn unpack(file: &Path, dir: &Path) -> anyhow::Result<PathBuf> {
         copied?;
         Ok(app)
     } else {
-        // `tar` reads the zip too on Windows 10 and later.
         let out = dir.join("unpacked");
         std::fs::create_dir_all(&out)?;
         run(std::process::Command::new("tar")
@@ -444,9 +372,6 @@ fn unpack(file: &Path, dir: &Path) -> anyhow::Result<PathBuf> {
     }
 }
 
-/// On macOS, that the new app's signature holds and is the same team's as
-/// the running app's: a checksum from the same mirror proves no more than
-/// the mirror. Windows and Linux builds are not signed.
 fn verify(new: &Path, target: &Path) -> anyhow::Result<()> {
     if !cfg!(target_os = "macos") {
         return Ok(());
@@ -459,7 +384,6 @@ fn verify(new: &Path, target: &Path) -> anyhow::Result<()> {
             .args(["-dv", "--verbose=2"])
             .arg(app)
             .output()?;
-        // codesign describes a signature on stderr.
         team_identifier(&String::from_utf8_lossy(&output.stderr))
             .ok_or_else(|| anyhow::anyhow!("{} has no signing team", app.display()))
     };
@@ -471,8 +395,6 @@ fn verify(new: &Path, target: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// The `TeamIdentifier` in `codesign -dv` output; `None` for an ad-hoc or
-/// missing signature.
 fn team_identifier(description: &str) -> Option<String> {
     description
         .lines()
@@ -493,8 +415,6 @@ fn run(command: &mut std::process::Command) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Put the staged release in place, and open it if `restart` asked to. Runs
-/// as DuckLocal quits.
 fn install() {
     let Some(staged) = staged_release().take() else {
         return;
@@ -506,9 +426,6 @@ fn install() {
 
 #[cfg(target_os = "macos")]
 fn install_staged(staged: &Staged, relaunch: bool) -> anyhow::Result<()> {
-    // The bundle cannot be swapped while it runs: a shell that outlives
-    // DuckLocal waits for it to exit, moves the old app aside, the new one
-    // in — the old one back if that fails — and opens the result.
     const SCRIPT: &str = r#"
 pid=$1; new=$2; app=$3; relaunch=$4
 while kill -0 "$pid" 2>/dev/null; do sleep 0.2; done
@@ -519,9 +436,7 @@ fi
 if [ "$relaunch" = 1 ]; then open "$app"; fi
 "#;
     std::process::Command::new("/bin/sh")
-        .arg("-c")
-        .arg(SCRIPT)
-        .arg("ducklocal-update")
+        .args(["-c", SCRIPT, "ducklocal-update"])
         .arg(std::process::id().to_string())
         .arg(&staged.new)
         .arg(&staged.target)
@@ -535,8 +450,6 @@ if [ "$relaunch" = 1 ]; then open "$app"; fi
 
 #[cfg(not(target_os = "macos"))]
 fn install_staged(staged: &Staged, relaunch: bool) -> anyhow::Result<()> {
-    // A running executable can be renamed, on Windows too: the new one is
-    // copied beside it, and the old moved out of its way.
     let target = &staged.target;
     let incoming = target.with_extension("update");
     std::fs::copy(&staged.new, &incoming)?;
@@ -546,10 +459,7 @@ fn install_staged(staged: &Staged, relaunch: bool) -> anyhow::Result<()> {
         std::fs::set_permissions(&incoming, std::fs::Permissions::from_mode(0o755))?;
     }
     if cfg!(windows) {
-        // Windows will not replace a running executable, only rename it;
-        // the next launch deletes it.
-        let old = old_executable(target);
-        replace_executable_with_rollback(&incoming, target, &old)?;
+        replace_executable_with_rollback(&incoming, target, &old_executable(target))?;
     } else {
         std::fs::rename(&incoming, target)?;
     }
@@ -559,9 +469,6 @@ fn install_staged(staged: &Staged, relaunch: bool) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Move `target` aside to `old`, then move `incoming` into `target`. If moving
-/// `incoming` fails, restore `old` back to `target` so the installation is not
-/// left missing its executable.
 #[cfg(any(not(target_os = "macos"), test))]
 fn replace_executable_with_rollback(
     incoming: &Path,
@@ -583,13 +490,10 @@ fn replace_executable_with_rollback(
     Ok(())
 }
 
-/// Where Windows keeps the replaced executable until the next launch.
 fn old_executable(target: &Path) -> PathBuf {
     target.with_extension("old")
 }
 
-/// Remove what the last update left: its download, and on Windows the
-/// executable it replaced. Run at launch, before a check can start another.
 pub fn clean_up() {
     if let Ok(dir) = updates_dir() {
         let _ = std::fs::remove_dir_all(dir);
@@ -601,16 +505,13 @@ pub fn clean_up() {
     }
 }
 
-/// Whether release `tag` is later than version `current`: numerically,
-/// part by part, a `v` prefix and any `-suffix` ignored.
 pub fn is_newer(tag: &str, current: &str) -> bool {
     fn parts(version: &str) -> Vec<u64> {
-        let version = version.trim().trim_start_matches(['v', 'V']);
-        let version = version.split(['-', '+']).next().unwrap_or(version);
-        version
-            .split('.')
-            .map(|part| {
-                let digits: String = part.chars().take_while(char::is_ascii_digit).collect();
+        let v = version.trim().trim_start_matches(['v', 'V']);
+        let v = v.split(['-', '+']).next().unwrap_or(v);
+        v.split('.')
+            .map(|p| {
+                let digits: String = p.chars().take_while(char::is_ascii_digit).collect();
                 digits.parse().unwrap_or(0)
             })
             .collect()
@@ -671,16 +572,17 @@ mod tests {
             "V0.3.0",
             "v0.3.0\0",
         ] {
-            assert!(!is_valid_version_tag(invalid), "expected invalid: {invalid}");
+            assert!(
+                !is_valid_version_tag(invalid),
+                "expected invalid: {invalid}"
+            );
         }
     }
 
     #[test]
     fn stage_refuses_traversal_tag_before_touching_filesystem() {
-        let dir = std::env::temp_dir().join(format!(
-            "ducklocal_update_traversal_{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("ducklocal_update_traversal_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let pkg = Package {
@@ -700,10 +602,8 @@ mod tests {
 
     #[test]
     fn windows_executable_swap_rolls_back_when_incoming_rename_fails() {
-        let dir = std::env::temp_dir().join(format!(
-            "ducklocal_update_rollback_{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("ducklocal_update_rollback_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let target = dir.join("ducklocal.exe");

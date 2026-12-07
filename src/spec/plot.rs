@@ -159,10 +159,7 @@ fn nice_ticks_over(min: f64, max: f64, count: usize) -> Vec<f64> {
     const MAX_INDEX: f64 = (1i64 << 62) as f64;
     let max_ticks = count.saturating_mul(4).clamp(64, 10_000) as f64;
     let span_steps = last_f - first_f;
-    if !(0.0..=max_ticks).contains(&span_steps)
-        || first_f < -MAX_INDEX
-        || last_f > MAX_INDEX
-    {
+    if !(0.0..=max_ticks).contains(&span_steps) || first_f < -MAX_INDEX || last_f > MAX_INDEX {
         return fallback();
     }
     let first = first_f as i64;
@@ -197,24 +194,23 @@ fn axis_label(band: &SharedString, shared_year: bool) -> SharedString {
 
 /// Whether every band is an ISO date (or a timestamp starting with one) of
 /// the same year.
-fn one_year(points: &[Arc<PlotPoint>]) -> bool {
-    let is_date = |b: &str| {
+pub(crate) fn one_year(points: &[Arc<PlotPoint>]) -> bool {
+    fn date_year(b: &str) -> Option<&[u8]> {
         let b = b.as_bytes();
-        b.len() >= 10
+        (b.len() >= 10
             && b[..4].iter().all(u8::is_ascii_digit)
             && b[4] == b'-'
             && b[7] == b'-'
             && b[5..7].iter().all(u8::is_ascii_digit)
-            && b[8..10].iter().all(u8::is_ascii_digit)
-    };
-    let mut years = points.iter().map(|p| {
-        let band: &str = &p.band;
-        is_date(band).then(|| band[..4].to_string())
-    });
-    match years.next() {
-        Some(Some(first)) => years.all(|y| y.as_deref() == Some(&first)),
-        _ => false,
+            && b[8..10].iter().all(u8::is_ascii_digit))
+        .then_some(&b[..4])
     }
+    let Some(first) = points.first().and_then(|p| date_year(&p.band)) else {
+        return false;
+    };
+    points[1..]
+        .iter()
+        .all(|p| date_year(&p.band) == Some(first))
 }
 
 /// How many x labels of up to `widest` characters fit across `width`
@@ -387,8 +383,10 @@ impl GroupedBars {
         if band.max(value) + LABEL_PAD <= step {
             return Layout::Columns;
         }
+        let max_gutter = (width * MAX_GUTTER_SHARE).max(0.);
+        let min_gutter = MIN_GUTTER.min(max_gutter);
         Layout::Rows {
-            gutter: (band + LABEL_PAD).clamp(MIN_GUTTER, width * MAX_GUTTER_SHARE),
+            gutter: (band + LABEL_PAD).clamp(min_gutter, max_gutter),
             room: value + LABEL_PAD,
         }
     }
@@ -788,19 +786,20 @@ impl XScale {
     fn nearest_index(&self, x: f32) -> usize {
         match self {
             XScale::Bands(scale) => scale.nearest_index(x),
-            XScale::Numbers { .. } => (0..self.len())
-                .min_by(|&a, &b| {
-                    let off = |i| self.tick_at(i).map_or(f32::MAX, |t| (t - x).abs());
-                    off(a).total_cmp(&off(b))
-                })
-                .unwrap_or(0),
-        }
-    }
-
-    fn len(&self) -> usize {
-        match self {
-            XScale::Bands(_) => 0,
-            XScale::Numbers { xs, .. } => xs.len(),
+            XScale::Numbers { scale, xs } => {
+                if xs.is_empty() {
+                    return 0;
+                }
+                let hi = xs.partition_point(|v| scale.tick(v).is_some_and(|t| t < x));
+                let lo = hi.saturating_sub(1);
+                let hi = hi.min(xs.len() - 1);
+                let dist = |i| scale.tick(&xs[i]).map_or(f32::MAX, |t| (t - x).abs());
+                if dist(lo) <= dist(hi) {
+                    lo
+                } else {
+                    hi
+                }
+            }
         }
     }
 }
@@ -913,7 +912,9 @@ impl SeriesPlot {
     fn scales(&self, bounds: Bounds<Pixels>, axis: &ValueAxis) -> (XScale, ScaleLinear<f64>) {
         let height = bounds.size.height.as_f32() - axis_gap();
         let width = bounds.size.width.as_f32();
-        let range = [axis.gutter.min(width) + X_INSET, width - X_INSET];
+        let left = (axis.gutter.min(width) + X_INSET).min(width);
+        let right = (width - X_INSET).max(left);
+        let range = [left, right];
         let x = match &self.xs {
             Some(xs) => XScale::Numbers {
                 scale: ScaleLinear::new(xs.iter().copied().chain(self.x_ticks(width)), range),
@@ -984,7 +985,10 @@ impl Plot for SeriesPlot {
         let widest = self
             .points
             .iter()
-            .map(|d| axis_label(&d.band, shared_year).chars().count())
+            .map(|d| {
+                let text: &str = if shared_year { &d.band[5..] } else { &d.band };
+                text.chars().count()
+            })
             .max()
             .unwrap_or(0);
         let shown = labeled(self.points.len(), x_label_count_in(width - gutter, widest));
@@ -1135,20 +1139,51 @@ impl Plot for SeriesPlot {
         }
         let (x, y) = self.scales(bounds, &axis);
         let index = match &x {
-            // Dots, not columns: the one nearest the pointer, across and up.
-            XScale::Numbers { .. } => (0..self.points.len()).min_by(|&a, &b| {
-                let off = |i: usize| {
+            // `xs` is sorted ascending: binary search the cursor x and expand
+            // outward, pruning once dx^2 alone exceeds the best 2D distance.
+            XScale::Numbers { scale, xs } => {
+                if self.points.is_empty() {
+                    return None;
+                }
+                let px = position.x.as_f32();
+                let py = position.y.as_f32();
+                let center = xs.partition_point(|v| scale.tick(v).is_some_and(|t| t < px));
+                let mut best_ix = 0usize;
+                let mut best_d2 = f32::MAX;
+                let dist_at = |i: usize| -> (Option<f32>, f32) {
                     let d = &self.points[i];
                     let s = d.present.iter().position(|p| *p).unwrap_or(0);
-                    match (x.tick_at(i), y.tick(&d.values[s])) {
+                    match (scale.tick(&xs[i]), y.tick(&d.values[s])) {
                         (Some(tx), Some(ty)) => {
-                            (tx - position.x.as_f32()).powi(2) + (ty - position.y.as_f32()).powi(2)
+                            let dx = tx - px;
+                            let dy = ty - py;
+                            (Some(dx * dx), dx * dx + dy * dy)
                         }
-                        _ => f32::MAX,
+                        _ => (None, f32::MAX),
                     }
                 };
-                off(a).total_cmp(&off(b))
-            })?,
+                for i in center..self.points.len() {
+                    let (dx2, d2) = dist_at(i);
+                    if d2 < best_d2 {
+                        best_d2 = d2;
+                        best_ix = i;
+                    }
+                    if dx2.is_some_and(|dx2| dx2 >= best_d2) {
+                        break;
+                    }
+                }
+                for i in (0..center).rev() {
+                    let (dx2, d2) = dist_at(i);
+                    if d2 <= best_d2 {
+                        best_d2 = d2;
+                        best_ix = i;
+                    }
+                    if dx2.is_some_and(|dx2| dx2 > best_d2) {
+                        break;
+                    }
+                }
+                best_ix
+            }
             XScale::Bands(_) => x.nearest_index(position.x.as_f32()),
         };
         let d = self.points.get(index)?;
@@ -1280,6 +1315,13 @@ mod tests {
         };
         assert!((40.0..=192.).contains(&gutter), "{gutter}");
         assert!(room > 0.);
+        for width in [0., 80., 100.] {
+            let narrow = Bounds::new(bounds.origin, size(px(width), bounds.size.height));
+            let Layout::Rows { gutter, .. } = areas.layout(narrow) else {
+                panic!("long labels should lie on their side");
+            };
+            assert!((0.0..=width * super::MAX_GUTTER_SHARE).contains(&gutter));
+        }
         // A click on a row, or on its label, picks that row's band.
         let at = |y: f32| areas.band_at(point(px(10.), px(y)), bounds);
         assert_eq!(at(1.).as_deref(), Some("src/app_export_0 (removed)"));
@@ -1408,7 +1450,10 @@ mod tests {
         // NaN and Inf return a safe single zero tick.
         assert_eq!(nice_ticks_over(f64::NAN, 1.0, 4), vec![0.0]);
         assert_eq!(nice_ticks_over(0.0, f64::INFINITY, 4), vec![0.0]);
-        assert_eq!(nice_ticks_over(f64::NEG_INFINITY, f64::INFINITY, 4), vec![0.0]);
+        assert_eq!(
+            nice_ticks_over(f64::NEG_INFINITY, f64::INFINITY, 4),
+            vec![0.0]
+        );
     }
 
     #[test]

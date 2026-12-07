@@ -1,6 +1,4 @@
-//! Query history persistence, stored in its own DuckDB file under the app
-//! data directory so it survives which database the user connects to.
-//! Blocking functions; call via `smol::unblock` from UI code.
+//! Query history & app-wide settings persistence (separate DuckDB file in app data dir).
 
 use std::path::PathBuf;
 use std::sync::{Arc, LazyLock, Mutex};
@@ -13,6 +11,41 @@ const SCHEMA_VERSION: i64 = 5;
 static HISTORY_CONNECTION: LazyLock<Arc<Mutex<Option<Connection>>>> =
     LazyLock::new(|| Arc::new(Mutex::new(None)));
 
+const MIGRATIONS: &[(i64, &str)] = &[
+    (
+        1,
+        "CREATE TABLE IF NOT EXISTS query_history(
+            id BIGINT PRIMARY KEY, sql VARCHAR NOT NULL, started_at VARCHAR NOT NULL,
+            duration_ms BIGINT NOT NULL, row_count BIGINT, ok BOOLEAN NOT NULL, error VARCHAR
+        );
+        CREATE SEQUENCE IF NOT EXISTS query_history_id START 1;",
+    ),
+    (
+        2,
+        "CREATE TABLE IF NOT EXISTS attached_files(
+            id BIGINT PRIMARY KEY, path VARCHAR NOT NULL, view_name VARCHAR NOT NULL,
+            kind VARCHAR NOT NULL, attached_at VARCHAR NOT NULL
+        );
+        CREATE SEQUENCE IF NOT EXISTS attached_files_id START 1;",
+    ),
+    (
+        3,
+        "CREATE TABLE IF NOT EXISTS settings(key VARCHAR PRIMARY KEY, value VARCHAR);",
+    ),
+    (
+        4,
+        "ALTER TABLE attached_files ADD COLUMN IF NOT EXISTS sheet VARCHAR;",
+    ),
+    (
+        5,
+        "CREATE TABLE IF NOT EXISTS attached_databases(
+            id BIGINT PRIMARY KEY, path VARCHAR NOT NULL, alias VARCHAR NOT NULL UNIQUE,
+            read_only BOOLEAN NOT NULL, attached_at VARCHAR NOT NULL
+        );
+        CREATE SEQUENCE IF NOT EXISTS attached_databases_id START 1;",
+    ),
+];
+
 #[derive(Clone, Debug)]
 pub struct HistoryEntry {
     pub id: i64,
@@ -24,9 +57,7 @@ pub struct HistoryEntry {
     pub error: Option<String>,
 }
 
-/// A data file registered in the "本地文件" sidebar group. The file itself is
-/// re-attached as a view into every new connection. A workbook registers one
-/// row per sheet (`sheet` set); other files one row with `sheet` unset.
+/// Data file registered in sidebar; workbooks register one row per sheet.
 #[derive(Clone, Debug)]
 pub struct AttachedFile {
     pub id: i64,
@@ -35,8 +66,7 @@ pub struct AttachedFile {
     pub sheet: Option<String>,
 }
 
-/// A database attached beside the open one, under `alias`. Like a
-/// registered file, it is attached again into every new connection.
+/// Database attached beside the open one, re-attached on every new connection.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AttachedDatabase {
     pub path: String,
@@ -44,7 +74,7 @@ pub struct AttachedDatabase {
     pub read_only: bool,
 }
 
-fn resolve_data_dir(override_dir: Option<std::ffi::OsString>) -> Result<PathBuf> {
+pub(crate) fn resolve_data_dir(override_dir: Option<std::ffi::OsString>) -> Result<PathBuf> {
     if let Some(dir) = override_dir.filter(|v| !v.is_empty()) {
         return Ok(PathBuf::from(dir));
     }
@@ -53,17 +83,17 @@ fn resolve_data_dir(override_dir: Option<std::ffi::OsString>) -> Result<PathBuf>
     Ok(dirs.data_dir().to_path_buf())
 }
 
-fn history_path() -> Result<PathBuf> {
-    let data_dir = resolve_data_dir(std::env::var_os("DUCKLOCAL_DATA_DIR"))?;
-    std::fs::create_dir_all(&data_dir)?;
-    Ok(data_dir.join("history.duckdb"))
+pub(crate) fn data_dir() -> Result<PathBuf> {
+    resolve_data_dir(std::env::var_os("DUCKLOCAL_DATA_DIR"))
 }
 
-/// Open (and migrate) the history database. Called at startup, before the
-/// first frame, and again from the window's open task; the second call finds
-/// the store already open and does nothing. Opening it twice would put two
-/// DuckDB instances on one file, each with its own thread pool, and the
-/// dropped one would checkpoint on the way out.
+fn history_path() -> Result<PathBuf> {
+    let dir = data_dir()?;
+    std::fs::create_dir_all(&dir)?;
+    Ok(dir.join("history.duckdb"))
+}
+
+/// Open and migrate the history database (idempotent so repeated startup calls reuse one instance).
 pub fn init() -> Result<()> {
     let mut guard = HISTORY_CONNECTION
         .lock()
@@ -72,8 +102,6 @@ pub fn init() -> Result<()> {
         return Ok(());
     }
     let path = history_path()?;
-    // A few small tables: one thread and a small memory limit, not the
-    // defaults sized for analytical work on the main connection.
     let config = crate::db::config()?.threads(1)?.max_memory("64MB")?;
     let conn = Connection::open_with_flags(path, config)?;
     prepare_schema(&conn)?;
@@ -112,83 +140,24 @@ fn in_transaction<T>(conn: &Connection, f: impl FnOnce(&Connection) -> Result<T>
 
 pub(crate) fn prepare_schema(conn: &Connection) -> Result<()> {
     conn.execute_batch("CREATE TABLE IF NOT EXISTS schema_version(version BIGINT NOT NULL);")?;
-    let version: i64 = conn
+    let version = conn
         .query_row("SELECT max(version) FROM schema_version", [], |r| {
             r.get::<_, Option<i64>>(0)
         })?
         .unwrap_or(0);
-
-    if version < 1 {
-        in_transaction(conn, |conn| {
-            conn.execute_batch(
-                "CREATE TABLE IF NOT EXISTS query_history(
-                    id BIGINT PRIMARY KEY,
-                    sql VARCHAR NOT NULL,
-                    started_at VARCHAR NOT NULL,
-                    duration_ms BIGINT NOT NULL,
-                    row_count BIGINT,
-                    ok BOOLEAN NOT NULL,
-                    error VARCHAR
-                );
-                CREATE SEQUENCE IF NOT EXISTS query_history_id START 1;",
-            )?;
-            conn.execute("INSERT INTO schema_version(version) VALUES (?1)", [1])?;
-            Ok(())
-        })?;
+    if version > SCHEMA_VERSION {
+        return Err(anyhow!(
+            "History schema {version} is newer than supported version {SCHEMA_VERSION}"
+        ));
     }
-    if version < 2 {
-        in_transaction(conn, |conn| {
-            conn.execute_batch(
-                "CREATE TABLE IF NOT EXISTS attached_files(
-                    id BIGINT PRIMARY KEY,
-                    path VARCHAR NOT NULL,
-                    view_name VARCHAR NOT NULL,
-                    kind VARCHAR NOT NULL,
-                    attached_at VARCHAR NOT NULL
-                );
-                CREATE SEQUENCE IF NOT EXISTS attached_files_id START 1;",
-            )?;
-            conn.execute("INSERT INTO schema_version(version) VALUES (?1)", [2])?;
-            Ok(())
-        })?;
-    }
-    if version < 3 {
-        in_transaction(conn, |conn| {
-            conn.execute_batch(
-                "CREATE TABLE IF NOT EXISTS settings(
-                    key VARCHAR PRIMARY KEY,
-                    value VARCHAR
-                );",
-            )?;
-            conn.execute("INSERT INTO schema_version(version) VALUES (?1)", [3])?;
-            Ok(())
-        })?;
-    }
-    if version < 4 {
-        in_transaction(conn, |conn| {
-            conn.execute_batch("ALTER TABLE attached_files ADD COLUMN sheet VARCHAR;")?;
-            conn.execute("INSERT INTO schema_version(version) VALUES (?1)", [4])?;
-            Ok(())
-        })?;
-    }
-    if version < 5 {
-        in_transaction(conn, |conn| {
-            conn.execute_batch(
-                "CREATE TABLE IF NOT EXISTS attached_databases(
-                    id BIGINT PRIMARY KEY,
-                    path VARCHAR NOT NULL,
-                    alias VARCHAR NOT NULL UNIQUE,
-                    read_only BOOLEAN NOT NULL,
-                    attached_at VARCHAR NOT NULL
-                );
-                CREATE SEQUENCE IF NOT EXISTS attached_databases_id START 1;",
-            )?;
-            conn.execute(
-                "INSERT INTO schema_version(version) VALUES (?1)",
-                [SCHEMA_VERSION],
-            )?;
-            Ok(())
-        })?;
+    for &(target, sql) in MIGRATIONS {
+        if version < target {
+            in_transaction(conn, |conn| {
+                conn.execute_batch(sql)?;
+                conn.execute("INSERT INTO schema_version(version) VALUES (?1)", [target])?;
+                Ok(())
+            })?;
+        }
     }
     Ok(())
 }
@@ -223,7 +192,6 @@ pub fn record_to(conn: &Connection, entry: &HistoryEntry) -> Result<()> {
     Ok(())
 }
 
-/// Most recent first.
 pub fn recent(limit: usize) -> Result<Vec<HistoryEntry>> {
     with_connection(|conn| recent_of(conn, limit))
 }
@@ -233,32 +201,25 @@ pub fn recent_of(conn: &Connection, limit: usize) -> Result<Vec<HistoryEntry>> {
         "SELECT id, sql, started_at, duration_ms, row_count, ok, error
          FROM query_history ORDER BY id DESC LIMIT ?1",
     )?;
-    let entries = stmt
-        .query_map([limit as i64], |row| {
+    Ok(stmt
+        .query_map([i64::try_from(limit).unwrap_or(i64::MAX)], |r| {
             Ok(HistoryEntry {
-                id: row.get(0)?,
-                sql: row.get(1)?,
-                started_at: row.get(2)?,
-                duration_ms: row.get(3)?,
-                row_count: row.get(4)?,
-                ok: row.get(5)?,
-                error: row.get(6)?,
+                id: r.get(0)?,
+                sql: r.get(1)?,
+                started_at: r.get(2)?,
+                duration_ms: r.get(3)?,
+                row_count: r.get(4)?,
+                ok: r.get(5)?,
+                error: r.get(6)?,
             })
         })?
-        .collect::<std::result::Result<Vec<_>, _>>()?;
-    Ok(entries)
+        .collect::<std::result::Result<Vec<_>, _>>()?)
 }
 
 pub fn now_timestamp() -> String {
     chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string()
 }
 
-/// Register a data file (replacing any previous registration of the same
-/// path). Called by `state::attach_data_files` the first time a file is
-/// attached; later opens reuse the registration, so the sidebar keeps its
-/// order instead of moving the file to the end.
-/// Single-relation convenience form of [`register_attached_sheets`], kept for
-/// tests that register a plain file.
 #[cfg(test)]
 pub fn register_attached_file(path: &str, view_name: &str, kind: &str) -> Result<()> {
     register_attached_sheets(path, kind, &[(None, view_name.to_string())])
@@ -274,9 +235,6 @@ pub fn register_attached_file_to(
     register_attached_sheets_to(conn, path, kind, &[(None, view_name.to_string())])
 }
 
-/// Register the relations one file attached as, one row each — a workbook has
-/// one `(Some(sheet), name)` per imported sheet, other files a single
-/// `(None, name)`. Replaces any previous registration of the same path.
 pub fn register_attached_sheets(
     path: &str,
     kind: &str,
@@ -293,18 +251,18 @@ pub fn register_attached_sheets_to(
 ) -> Result<()> {
     in_transaction(conn, |conn| {
         conn.execute("DELETE FROM attached_files WHERE path = ?1", [path])?;
+        let now = now_timestamp();
         for (sheet, view_name) in entries {
             conn.execute(
                 "INSERT INTO attached_files(id, path, view_name, kind, attached_at, sheet)
                  VALUES (nextval('attached_files_id'), ?1, ?2, ?3, ?4, ?5)",
-                duckdb::params![path, view_name, kind, now_timestamp(), sheet],
+                duckdb::params![path, view_name, kind, now, sheet],
             )?;
         }
         Ok(())
     })
 }
 
-/// Registration order (oldest first), matching the sidebar display order.
 pub fn attached_files() -> Result<Vec<AttachedFile>> {
     with_connection(attached_files_of)
 }
@@ -312,17 +270,16 @@ pub fn attached_files() -> Result<Vec<AttachedFile>> {
 pub fn attached_files_of(conn: &Connection) -> Result<Vec<AttachedFile>> {
     let mut stmt =
         conn.prepare("SELECT id, path, view_name, sheet FROM attached_files ORDER BY id")?;
-    let files = stmt
-        .query_map([], |row| {
+    Ok(stmt
+        .query_map([], |r| {
             Ok(AttachedFile {
-                id: row.get(0)?,
-                path: row.get(1)?,
-                view_name: row.get(2)?,
-                sheet: row.get(3)?,
+                id: r.get(0)?,
+                path: r.get(1)?,
+                view_name: r.get(2)?,
+                sheet: r.get(3)?,
             })
         })?
-        .collect::<std::result::Result<Vec<_>, _>>()?;
-    Ok(files)
+        .collect::<std::result::Result<Vec<_>, _>>()?)
 }
 
 pub fn remove_attached_file(id: i64) -> Result<()> {
@@ -334,12 +291,7 @@ pub fn remove_attached_file_of(conn: &Connection, id: i64) -> Result<()> {
     Ok(())
 }
 
-/// Register a database to attach into every connection, replacing any
-/// earlier registration of the same path. Another file's registration stays:
-/// aliases are chosen clear of registered ones
-/// ([`crate::db::database_alias_of`]), so an alias that is still taken is
-/// refused by the table's UNIQUE rather than deleted — deleting by alias
-/// forgot a file that was only skipped because its drive was not mounted.
+/// Register a database to re-attach on every connection (replaces by path; UNIQUE alias protects unmounted paths).
 pub fn register_attached_database(database: &AttachedDatabase) -> Result<()> {
     with_connection(|conn| register_attached_database_to(conn, database))
 }
@@ -364,7 +316,6 @@ pub fn register_attached_database_to(conn: &Connection, database: &AttachedDatab
     })
 }
 
-/// Registration order, oldest first: the order they are attached in.
 pub fn attached_databases() -> Result<Vec<AttachedDatabase>> {
     with_connection(attached_databases_of)
 }
@@ -372,16 +323,15 @@ pub fn attached_databases() -> Result<Vec<AttachedDatabase>> {
 pub fn attached_databases_of(conn: &Connection) -> Result<Vec<AttachedDatabase>> {
     let mut stmt =
         conn.prepare("SELECT path, alias, read_only FROM attached_databases ORDER BY id")?;
-    let databases = stmt
-        .query_map([], |row| {
+    Ok(stmt
+        .query_map([], |r| {
             Ok(AttachedDatabase {
-                path: row.get(0)?,
-                alias: row.get(1)?,
-                read_only: row.get(2)?,
+                path: r.get(0)?,
+                alias: r.get(1)?,
+                read_only: r.get(2)?,
             })
         })?
-        .collect::<std::result::Result<Vec<_>, _>>()?;
-    Ok(databases)
+        .collect::<std::result::Result<Vec<_>, _>>()?)
 }
 
 pub fn remove_attached_database(alias: &str) -> Result<()> {
@@ -393,32 +343,49 @@ pub fn remove_attached_database_of(conn: &Connection, alias: &str) -> Result<()>
     Ok(())
 }
 
-/// Read a persisted setting (`None` when the key was never set).
 pub fn get_setting(key: &str) -> Result<Option<String>> {
     with_connection(|conn| get_setting_of(conn, key))
 }
 
 pub fn get_setting_of(conn: &Connection, key: &str) -> Result<Option<String>> {
-    let value = conn
+    Ok(conn
         .query_row("SELECT value FROM settings WHERE key = ?1", [key], |r| {
             r.get::<_, String>(0)
         })
-        .optional()?;
-    Ok(value)
+        .optional()?)
 }
 
-/// Persist a setting (replacing any previous value of the same key).
 pub fn set_setting(key: &str, value: &str) -> Result<()> {
     with_connection(|conn| set_setting_of(conn, key, value))
 }
 
 pub fn set_setting_of(conn: &Connection, key: &str, value: &str) -> Result<()> {
-    // One statement, so one commit: this runs on every tab open and close.
     conn.execute(
         "INSERT OR REPLACE INTO settings(key, value) VALUES (?1, ?2)",
         duckdb::params![key, value],
     )?;
     Ok(())
+}
+
+pub(crate) fn get_json_setting<T: serde::de::DeserializeOwned + Default>(
+    key: &str,
+    label: &str,
+) -> T {
+    match get_setting(key) {
+        Ok(Some(json)) => serde_json::from_str(&json).unwrap_or_default(),
+        Ok(None) => T::default(),
+        Err(error) => {
+            tracing::warn!("Could not read {label}: {error}");
+            T::default()
+        }
+    }
+}
+
+pub(crate) fn set_json_setting<T: serde::Serialize + ?Sized>(key: &str, value: &T, label: &str) {
+    let json = serde_json::to_string(value).unwrap_or_else(|_| "[]".to_string());
+    if let Err(error) = set_setting(key, &json) {
+        tracing::warn!("Could not remember {label}: {error}");
+    }
 }
 
 #[cfg(test)]

@@ -1,20 +1,4 @@
-//! UI string internationalization (zh / en), hand-rolled with no extra
-//! dependencies.
-//!
-//! Every user-visible string lives in the `STRINGS` table below as
-//! `(key, zh, en)`. Keys describe stable intent (`dialog.export.title`),
-//! never a source-language sentence; each locale gets a full-sentence
-//! template with sequential `{}` placeholders for dynamic values.
-//!
-//! Usage in views: `i18n::tr("sidebar.tab.schema")` for plain strings,
-//! `i18n::trf("status_bar.last_query", &[&elapsed, &rows, &cols])` for
-//! templates (extra `{}` placeholders are left untouched).
-//!
-//! Language switching (for the title_bar language-toggle UI):
-//! call `i18n::set_language(Language::En)` — it updates the global and
-//! persists the choice to the history store (blocking write, fine from a
-//! click handler) — then call `cx.refresh_windows()` so every view
-//! re-renders in the new language without per-view subscriptions.
+//! UI string internationalization (zh / en).
 
 use std::collections::HashMap;
 use std::sync::{LazyLock, RwLock};
@@ -33,7 +17,6 @@ impl Language {
         }
     }
 
-    /// Unknown codes fall back to Chinese, the app's original language.
     pub fn from_code(code: &str) -> Language {
         match code {
             "en" => Language::En,
@@ -44,9 +27,6 @@ impl Language {
 
 static CURRENT: RwLock<Language> = RwLock::new(Language::Zh);
 
-/// What joins the parts of a list in running text: `, ` in English, the
-/// full-width `，` in Chinese. The interface writes lists as text, never
-/// with a middle dot.
 pub fn sep() -> &'static str {
     match current() {
         Language::Zh => "，",
@@ -54,8 +34,6 @@ pub fn sep() -> &'static str {
     }
 }
 
-/// `a` and `b` as one line. In English a part that is its own sentence
-/// ("Click to filter …") follows a full stop, not a comma.
 pub fn join(a: &str, b: &str) -> String {
     join_in(current(), a, b)
 }
@@ -70,7 +48,6 @@ fn join_in(language: Language, a: &str, b: &str) -> String {
     format!("{a}{between}{b}")
 }
 
-/// `parts` as one line, joined as [`join`] joins two; `None` when empty.
 pub fn join_all<S: AsRef<str>>(parts: &[S]) -> Option<String> {
     let mut parts = parts.iter().map(AsRef::as_ref);
     let first = parts.next()?.to_string();
@@ -85,9 +62,6 @@ pub fn set_current(lang: Language) {
     *CURRENT.write().unwrap_or_else(|e| e.into_inner()) = lang;
 }
 
-/// Language to use at startup: the persisted `language` setting when the
-/// history store is reachable, otherwise the detected system locale. Never
-/// persists anything — that only happens on an explicit user switch.
 pub fn initial_language() -> Language {
     if let Ok(Some(code)) = crate::history::get_setting("language") {
         return Language::from_code(&code);
@@ -95,12 +69,10 @@ pub fn initial_language() -> Language {
     detect_system_language()
 }
 
-/// Best-effort system locale detection: LC_ALL / LANG containing "zh"
-/// (`zh_CN.UTF-8`, `zh-Hans`, …) means Chinese, anything else English.
 pub fn detect_system_language() -> Language {
     let locale = std::env::var("LC_ALL")
         .ok()
-        .filter(|value| !value.is_empty())
+        .filter(|v| !v.is_empty())
         .or_else(|| std::env::var("LANG").ok())
         .unwrap_or_default()
         .to_lowercase();
@@ -111,9 +83,6 @@ pub fn detect_system_language() -> Language {
     }
 }
 
-/// Switch the UI language and persist the choice. Blocking (writes to the
-/// history store); callers on the UI thread should follow with
-/// `cx.refresh_windows()` to repaint all views in the new language.
 pub fn set_language(lang: Language) {
     set_current(lang);
     if let Err(e) = crate::history::set_setting("language", lang.code()) {
@@ -121,33 +90,27 @@ pub fn set_language(lang: Language) {
     }
 }
 
-static ZH: LazyLock<HashMap<&'static str, &'static str>> =
-    LazyLock::new(|| STRINGS.iter().map(|(key, zh, _)| (*key, *zh)).collect());
-static EN: LazyLock<HashMap<&'static str, &'static str>> =
-    LazyLock::new(|| STRINGS.iter().map(|(key, _, en)| (*key, *en)).collect());
+static STRINGS_MAP: LazyLock<HashMap<&'static str, (&'static str, &'static str)>> =
+    LazyLock::new(|| STRINGS.iter().map(|&(k, zh, en)| (k, (zh, en))).collect());
 
-/// Translate `key` in the current language, falling back to the zh value,
-/// then to the key itself. Never panics on a missing key.
 pub fn tr(key: &'static str) -> &'static str {
     translate(current(), key)
 }
 
 fn translate(lang: Language, key: &'static str) -> &'static str {
-    let map = match lang {
-        Language::Zh => &*ZH,
-        Language::En => &*EN,
-    };
-    map.get(key).or_else(|| ZH.get(key)).copied().unwrap_or(key)
+    STRINGS_MAP
+        .get(key)
+        .map(|&(zh, en)| match lang {
+            Language::Zh => zh,
+            Language::En => en,
+        })
+        .unwrap_or(key)
 }
 
-/// Translate `key` and substitute sequential `{}` placeholders with `args`
-/// in order. Leftover `{}` placeholders stay as-is; extra args are ignored.
 pub fn trf(key: &'static str, args: &[&str]) -> String {
     format_template(tr(key), args)
 }
 
-/// [`trf`] in a given language rather than the UI's: the CLI speaks English
-/// whatever the window does.
 pub fn trf_in(lang: Language, key: &'static str, args: &[&str]) -> String {
     format_template(translate(lang, key), args)
 }
@@ -169,7 +132,7 @@ fn format_template(template: &str, args: &[&str]) -> String {
     out
 }
 
-/// `(key, zh, en)` for every user-visible string, grouped by source file.
+/// `(key, zh, en)` for every user-visible string.
 static STRINGS: &[(&str, &str, &str)] = &[
     // ── Common ──────────────────────────────────────────────────────────
     ("common.cancel", "取消", "Cancel"),
@@ -226,16 +189,8 @@ static STRINGS: &[(&str, &str, &str)] = &[
     ("sidebar.database.read_only", "只读", "read-only"),
     ("sidebar.database.use", "设为默认数据库", "Use as default database"),
     ("sidebar.database.detach", "分离数据库", "Detach database"),
-    (
-        "sidebar.recent.remove",
-        "从列表移除（文件不受影响）",
-        "Remove from this list (the files stay)",
-    ),
-    (
-        "sidebar.recents.gone",
-        "{} 已不存在，已从最近列表移除",
-        "{} no longer exists; removed from recents",
-    ),
+    ("sidebar.recent.remove", "从列表移除（文件不受影响）", "Remove from this list (the files stay)"),
+    ("sidebar.recents.gone", "{} 已不存在，已从最近列表移除", "{} no longer exists; removed from recents"),
     ("dialog.remove_file.title", "移除“{}”？", "Remove “{}”?"),
     ("dialog.remove_files.title", "移除 {} 个文件？", "Remove {} files?"),
     (
@@ -254,11 +209,7 @@ static STRINGS: &[(&str, &str, &str)] = &[
     ("results.tab.table", "结果", "Results"),
     ("results.tab.chart", "图表", "Chart"),
     ("results.tab.overview", "概览", "Overview"),
-    (
-        "results.overview.summary",
-        "{}：{} 行，{} 列，耗时 {}",
-        "{}: {} rows, {} columns, took {}",
-    ),
+    ("results.overview.summary", "{}：{} 行，{} 列，耗时 {}", "{}: {} rows, {} columns, took {}"),
     ("results.overview.query", "当前查询结果", "Current result"),
     ("results.overview.running", "正在统计每一列…", "Summarizing every column…"),
     (
@@ -283,19 +234,11 @@ static STRINGS: &[(&str, &str, &str)] = &[
     ("results.affected", "完成：{} 行受影响，耗时 {}", "Done: {} rows affected, took {}"),
     ("results.failed.title", "查询失败", "Query failed"),
     ("results.explain.elapsed", "EXPLAIN，耗时 {}", "EXPLAIN, took {}"),
-    (
-        "results.profile.summary",
-        "性能分析：总耗时 {}，算子合计 {}",
-        "Profile: took {}, operators {}",
-    ),
+    ("results.profile.summary", "性能分析：总耗时 {}，算子合计 {}", "Profile: took {}, operators {}"),
     ("results.profile.hottest", "最耗时：{}（{}）", "Hottest: {} ({})"),
     ("results.profile.rows", "{} 行", "{} rows"),
     ("results.profile.estimated", "预估 {}", "est. {}"),
-    (
-        "results.profile.misestimate",
-        "预估与实际相差超过 10 倍",
-        "Estimate off by more than 10×",
-    ),
+    ("results.profile.misestimate", "预估与实际相差超过 10 倍", "Estimate off by more than 10×"),
     ("results.empty.title", "运行查询以查看结果", "Run a query to see results"),
     ("results.script.count", "{} 条语句", "{} statements"),
     ("results.script.rows", "{} 行", "{} rows"),
@@ -306,14 +249,28 @@ static STRINGS: &[(&str, &str, &str)] = &[
     // The empty-state hint wraps a Kbd widget: prefix, keystroke, suffix.
     ("results.empty.hint_prefix", "在编辑器中输入 SQL，按", "Type SQL in the editor and press"),
     ("results.empty.hint_suffix", "运行", "to run"),
-    ("results.filter.placeholder", "过滤结果…", "Filter results…"),
-    ("results.filter.counts", "{} / {} 行", "{} / {} rows"),
+    ("results.filter.placeholder", "筛选表格行…", "Filter table rows…"),
+    ("results.filter.apply", "应用筛选 (Enter)", "Apply filter (Enter)"),
+    ("results.filter.counts", "匹配 {} / {} 行", "{} of {} rows match"),
+    ("results.filter.table_only", "筛选仅用于结果表格", "Filter applies only to the table"),
+    ("results.filter.no_matches", "没有匹配的行。请修改或清空筛选条件。", "No matching rows. Edit or clear the filter."),
+    ("results.empty.no_rows", "查询返回了 0 行。", "The query returned no rows."),
+    ("results.cell.details", "单元格详情", "Cell details"),
+    ("results.cell.close", "关闭单元格详情", "Close cell details"),
+    ("results.cell.location", "第 {} 行 · {}", "Row {} · {}"),
+    ("results.find", "在结果中查找", "Find in results"),
+    ("results.find.close", "关闭查找", "Close find"),
+    ("results.find.previous", "上一个匹配", "Previous match"),
+    ("results.find.next", "下一个匹配", "Next match"),
+    ("results.find.scanning", "正在查找…", "Searching…"),
+    ("results.find.none", "无匹配", "No matches"),
+    ("results.find.total", "{} 个匹配", "{} matches"),
     ("results.cell.copy", "复制", "Copy"),
     ("dialog.export.title", "导出 {}", "Export {}"),
     (
         "dialog.export.description",
-        "将当前查询结果以 {} 格式写入目标路径。",
-        "Write the current query result to the target path in {} format.",
+        "重新运行查询，将全部结果导出为 {}。表格筛选仅影响屏幕显示。",
+        "Run the query again and export all rows as {}. The table filter only affects the display.",
     ),
     ("dialog.export.confirm", "导出", "Export"),
     ("notify.export.empty_path", "导出路径不能为空。", "Export path cannot be empty."),
@@ -332,11 +289,7 @@ static STRINGS: &[(&str, &str, &str)] = &[
     ("title_bar.configure_s3", "配置 S3 数据源（httpfs）", "Configure S3 source (httpfs)"),
     ("title_bar.toggle_theme", "切换明暗主题", "Toggle light/dark theme"),
     ("title_bar.toggle_language", "切换语言", "Switch language"),
-    (
-        "title_bar.ui_size",
-        "界面大小",
-        "Interface size",
-    ),
+    ("title_bar.ui_size", "界面大小", "Interface size"),
     ("ui_size.small", "小", "Small"),
     ("ui_size.default", "默认", "Default"),
     ("ui_size.large", "大", "Large"),
@@ -370,11 +323,7 @@ static STRINGS: &[(&str, &str, &str)] = &[
         "把另一个 DuckDB 或 SQLite 数据库文件和当前数据库一起打开，用 名称.表 跨库查询。下次启动会自动重新附加。",
         "Open another DuckDB or SQLite database beside the current one and query across them as name.table. It is attached again on every launch.",
     ),
-    (
-        "dialog.attach_database.picker_prompt",
-        "选择数据库文件",
-        "Choose a database file",
-    ),
+    ("dialog.attach_database.picker_prompt", "选择数据库文件", "Choose a database file"),
     ("dialog.attach_database.read_only", "只读", "Read-only"),
     ("dialog.attach_database.attach", "附加", "Attach"),
     (
@@ -418,12 +367,9 @@ static STRINGS: &[(&str, &str, &str)] = &[
     ("notify.connect.failed", "无法打开数据库：{}", "Could not open database: {}"),
 
     // ── src/sources.rs ──────────────────────────────────────────────────
+    ("error.multiple_databases", "只能指定一个数据库：{} 和 {}", "Name one database: {} and {} were both given"),
     ("error.glob_no_match", "没有匹配的文件：{}", "No files match: {}"),
-    (
-        "error.no_data_files",
-        "目录中没有可导入的数据文件：{}",
-        "No data files in that folder: {}",
-    ),
+    ("error.no_data_files", "目录中没有可导入的数据文件：{}", "No data files in that folder: {}"),
 
     // ── src/ui/workspace.rs ─────────────────────────────────────────────
     (
@@ -507,11 +453,7 @@ static STRINGS: &[(&str, &str, &str)] = &[
         "Added to Claude Code; new sessions can use it: {}",
     ),
     ("notify.setup.skill_failed", "无法添加技能：{}", "Could not add the skill: {}"),
-    (
-        "notify.setup.prompt_copied",
-        "已复制，粘贴给你的 AI 助手即可。",
-        "Copied. Paste it into your agent.",
-    ),
+    ("notify.setup.prompt_copied", "已复制，粘贴给你的 AI 助手即可。", "Copied. Paste it into your agent."),
     ("menu.file", "文件", "File"),
     ("menu.edit", "编辑", "Edit"),
     ("menu.query", "查询", "Query"),
@@ -578,11 +520,7 @@ static STRINGS: &[(&str, &str, &str)] = &[
         "Filter the results, sort by a header, right-click to copy. Switch to Chart to plot them, or Overview for every column's nulls, distinct values and spread.",
     ),
     ("tour.done.title", "就这些！", "That's it!"),
-    (
-        "tour.done.body",
-        "想再看一遍，可以在{}找到这个引导。",
-        "To see this again, find the guide in {}.",
-    ),
+    ("tour.done.body", "想再看一遍，可以在{}找到这个引导。", "To see this again, find the guide in {}."),
     ("tour.again.menu", "菜单栏的 DuckLocal 菜单里", "the DuckLocal menu"),
     (
         "tour.again.status_bar",
@@ -615,16 +553,8 @@ static STRINGS: &[(&str, &str, &str)] = &[
     ("menu.zoom_in", "放大界面", "Larger interface"),
     ("menu.zoom_out", "缩小界面", "Smaller interface"),
     ("menu.zoom_reset", "默认大小", "Default size"),
-    (
-        "menu.check_updates",
-        "检查更新…",
-        "Check for Updates…",
-    ),
-    (
-        "menu.check_updates_at_launch",
-        "启动时检查更新",
-        "Check for Updates at Launch",
-    ),
+    ("menu.check_updates", "检查更新…", "Check for Updates…"),
+    ("menu.check_updates_at_launch", "启动时检查更新", "Check for Updates at Launch"),
     ("status_bar.update.check", "检查更新", "Check for updates"),
     ("status_bar.update.checking", "正在检查更新…", "Checking for updates…"),
     ("status_bar.update.latest", "已是最新", "Up to date"),
@@ -637,11 +567,7 @@ static STRINGS: &[(&str, &str, &str)] = &[
         "Downloaded; installs when DuckLocal restarts or next quits"
     ),
     ("status_bar.update.failed", "检查更新失败", "Update check failed"),
-    (
-        "menu.base_map",
-        "在线底图（OpenStreetMap）",
-        "Online base map (OpenStreetMap)",
-    ),
+    ("menu.base_map", "在线底图（OpenStreetMap）", "Online base map (OpenStreetMap)"),
     ("workspace.stop.tooltip", "中断正在运行的查询", "Interrupt the running query"),
     ("workspace.format.tooltip", "格式化当前 SQL", "Format current SQL"),
     ("workspace.explain.tooltip", "查看查询计划", "View query plan"),
@@ -698,42 +624,14 @@ static STRINGS: &[(&str, &str, &str)] = &[
         "由 DuckDB 对全部 {} 行取均值：{} 点，每点约 {} 行",
         "Averaged by DuckDB over all {} rows: {} points of about {} rows each",
     ),
-    (
-        "chart.notice.grouped",
-        "由 DuckDB 按完整结果分组计算",
-        "Grouped by DuckDB over the whole result",
-    ),
-    (
-        "chart.notice.bands_first",
-        "显示前 {} / {} 个 X 取值",
-        "Showing the first {} of {} x values",
-    ),
-    (
-        "chart.notice.bands_largest",
-        "显示最大的 {} / {} 个 X 取值",
-        "Showing the largest {} of {} x values",
-    ),
-    (
-        "chart.notice.split_capped",
-        "显示最大的 {} / {} 个系列",
-        "Showing the largest {} of {} series",
-    ),
-    (
-        "chart.notice.bars_capped",
-        "仅显示前 {} / {} 行",
-        "Showing the first {} of {} rows",
-    ),
-    (
-        "chart.empty.no_numeric",
-        "当前结果没有数值列，无法绘制图表。",
-        "This result has no numeric columns to chart.",
-    ),
+    ("chart.notice.grouped", "由 DuckDB 按完整结果分组计算", "Grouped by DuckDB over the whole result"),
+    ("chart.notice.bands_first", "显示前 {} / {} 个 X 取值", "Showing the first {} of {} x values"),
+    ("chart.notice.bands_largest", "显示最大的 {} / {} 个 X 取值", "Showing the largest {} of {} x values"),
+    ("chart.notice.split_capped", "显示最大的 {} / {} 个系列", "Showing the largest {} of {} series"),
+    ("chart.notice.bars_capped", "仅显示前 {} / {} 行", "Showing the first {} of {} rows"),
+    ("chart.empty.no_numeric", "当前结果没有数值列，无法绘制图表。", "This result has no numeric columns to chart."),
     ("chart.empty.detected_columns", "检测到的列：{}", "Detected columns: {}"),
-    (
-        "chart.empty.detected_more",
-        "{} … 等 {} 列",
-        "{} … and {} more columns",
-    ),
+    ("chart.empty.detected_more", "{} … 等 {} 列", "{} … and {} more columns"),
     (
         "chart.empty.hint",
         "提示：文本列可用 cast(列名 AS DOUBLE) 或聚合函数（如 avg/sum/count）转换为数值。",
@@ -806,11 +704,7 @@ static STRINGS: &[(&str, &str, &str)] = &[
         "{} 个远离其他点的点在视图之外",
         "{} points far from the rest lie outside the view",
     ),
-    (
-        "chart.map.notice.capped",
-        "仅绘制前 {} / {} 个点",
-        "Plotting the first {} of {} points",
-    ),
+    ("chart.map.notice.capped", "仅绘制前 {} / {} 个点", "Plotting the first {} of {} points"),
 
     // ── src/script.rs ───────────────────────────────────────────────────
     ("script.dot.help.tables", "列出所有表和视图，可用 ILIKE 模式过滤（如 stat%）", "List tables and views, optionally filtered by an ILIKE pattern (e.g. stat%)"),
@@ -842,11 +736,7 @@ static STRINGS: &[(&str, &str, &str)] = &[
         "这个文件不是 DuckDB 数据库文件。CSV、Parquet、JSON、Excel 文件请用“打开数据”作为数据文件附加。",
         "This file is not a DuckDB database. Open CSV, Parquet, JSON or Excel files as data files instead.",
     ),
-    (
-        "storage.tooltip",
-        "存储格式：DuckDB {} 可读",
-        "Storage format: readable by DuckDB {}",
-    ),
+    ("storage.tooltip", "存储格式：DuckDB {} 可读", "Storage format: readable by DuckDB {}"),
     ("storage.tooltip.created_by", "由 DuckDB {} 创建", "Created by DuckDB {}"),
     // ── src/ui/status_bar.rs ────────────────────────────────────────────
     ("status_bar.connected", "已连接", "Connected"),
@@ -857,11 +747,7 @@ static STRINGS: &[(&str, &str, &str)] = &[
     ),
     ("status_bar.disconnected", "未连接", "Disconnected"),
     ("status_bar.opening", "正在打开数据源…", "Opening data source…"),
-    (
-        "status_bar.last_query",
-        "耗时 {}，{} 行，{} 列",
-        "Took {}, {} rows, {} columns",
-    ),
+    ("status_bar.last_query", "耗时 {}，{} 行，{} 列", "Took {}, {} rows, {} columns"),
 
     // ── src/app.rs ──────────────────────────────────────────────────────
     (
@@ -879,41 +765,17 @@ static STRINGS: &[(&str, &str, &str)] = &[
         "Not attached {}: the database already has a table or view named \"{}\", which DuckLocal will not replace.",
     ),
     ("error.unsupported_file_type", "不支持的文件类型: {}", "Unsupported file type: {}"),
-    (
-        "error.excel_empty",
-        "Excel 文件中没有可导入的工作表: {}",
-        "Workbook has no importable sheets: {}",
-    ),
-    (
-        "error.view_name_derivation",
-        "无法从路径推导视图名: {}",
-        "Cannot derive a view name from the path: {}",
-    ),
+    ("error.excel_empty", "Excel 文件中没有可导入的工作表: {}", "Workbook has no importable sheets: {}"),
+    ("error.view_name_derivation", "无法从路径推导视图名: {}", "Cannot derive a view name from the path: {}"),
 
     // ── src/s3.rs ───────────────────────────────────────────────────────
-    (
-        "error.s3.request_failed",
-        "S3 请求失败（HTTP {}）：{}",
-        "S3 request failed (HTTP {}): {}",
-    ),
+    ("error.s3.request_failed", "S3 请求失败（HTTP {}）：{}", "S3 request failed (HTTP {}): {}"),
 
-    (
-        "dashboard.not_updated",
-        "Dashboard 未更新",
-        "Dashboard not updated",
-    ),
+    ("dashboard.not_updated", "Dashboard 未更新", "Dashboard not updated"),
     ("workspace.open_dashboard", "打开 Dashboard", "Open dashboard"),
     ("dashboard.picker.prompt", "选择 .dash 文件", "Choose a .dash file"),
-    (
-        "dashboard.picker.not_a_spec",
-        "{} 不是 .dash 文件",
-        "{} is not a .dash file",
-    ),
-    (
-        "workspace.add_tab.tooltip",
-        "新建查询，或打开一个 Dashboard",
-        "New query, or open a dashboard",
-    ),
+    ("dashboard.picker.not_a_spec", "{} 不是 .dash 文件", "{} is not a .dash file"),
+    ("workspace.add_tab.tooltip", "新建查询，或打开一个 Dashboard", "New query, or open a dashboard"),
 
     // ── src/spec/view.rs ──────────────────────────────────────────────────
     (
@@ -921,46 +783,18 @@ static STRINGS: &[(&str, &str, &str)] = &[
         "重新读取 spec 文件，并重跑它的所有查询",
         "Re-read the spec file and re-run its queries",
     ),
-    (
-        "dashboard.source.back",
-        "返回视图",
-        "Back to dashboard",
-    ),
-    (
-        "dashboard.source.tooltip",
-        "阅读这个 dashboard 的 .dash 源码",
-        "Read this dashboard's .dash source",
-    ),
-    (
-        "dashboard.source.unreadable",
-        "无法读取 {}：{}",
-        "Could not read {}: {}",
-    ),
-    (
-        "dashboard.spec_failed",
-        "仪表盘 spec 无法加载",
-        "The dashboard spec could not be loaded",
-    ),
-    (
-        "dashboard.plot_failed",
-        "这个图没有画出来",
-        "This plot could not be drawn",
-    ),
+    ("dashboard.source.back", "返回视图", "Back to dashboard"),
+    ("dashboard.source.tooltip", "阅读这个 dashboard 的 .dash 源码", "Read this dashboard's .dash source"),
+    ("dashboard.source.unreadable", "无法读取 {}：{}", "Could not read {}: {}"),
+    ("dashboard.spec_failed", "仪表盘 spec 无法加载", "The dashboard spec could not be loaded"),
+    ("dashboard.plot_failed", "这个图没有画出来", "This plot could not be drawn"),
     (
         "dashboard.query_missing",
         "plot 引用的查询 {} 不存在",
         "The query {} a plot references does not exist",
     ),
-    (
-        "dashboard.query_not_rows",
-        "查询 {} 没有返回结果集，无法绘图",
-        "Query {} returned no result set to plot",
-    ),
-    (
-        "dashboard.invalid_plot",
-        "这个 plot 没有声明 y 列，无法绘制。",
-        "This plot declares no y column to draw.",
-    ),
+    ("dashboard.query_not_rows", "查询 {} 没有返回结果集，无法绘图", "Query {} returned no result set to plot"),
+    ("dashboard.invalid_plot", "这个 plot 没有声明 y 列，无法绘制。", "This plot declares no y column to draw."),
     (
         "dashboard.missing_column_named",
         "查询结果中没有列 {}。可用的列：{}",
@@ -971,21 +805,9 @@ static STRINGS: &[(&str, &str, &str)] = &[
         "地图需要经纬度列：请用 lat 和 lng 指定。查询返回的列：{}",
         "A map needs coordinate columns: name them with lat and lng. The query returns: {}",
     ),
-    (
-        "dashboard.card.first_row",
-        "显示的是 {} 行中的第一行",
-        "Showing the first of {} rows",
-    ),
-    (
-        "dashboard.card.no_rows",
-        "查询没有返回行",
-        "The query returned no rows",
-    ),
-    (
-        "dashboard.empty",
-        "这个 spec 没有声明任何 plot 块。",
-        "This spec declares no plot blocks.",
-    ),
+    ("dashboard.card.first_row", "显示的是 {} 行中的第一行", "Showing the first of {} rows"),
+    ("dashboard.card.no_rows", "查询没有返回行", "The query returned no rows"),
+    ("dashboard.empty", "这个 spec 没有声明任何 plot 块。", "This spec declares no plot blocks."),
     (
         "dashboard.notice.zero_filled",
         "{} 个（系列 × x）组合没有数据，按 0 补齐",
@@ -996,37 +818,21 @@ static STRINGS: &[(&str, &str, &str)] = &[
         "无法恢复上次打开的仪表盘 {}（{}）：文件已不存在",
         "Could not restore dashboard {} ({}) from last session: the file is gone",
     ),
-    (
-        "dashboard.save",
-        "保存",
-        "Save",
-    ),
+    ("dashboard.save", "保存", "Save"),
     (
         "dashboard.save.tooltip",
         "把修改写回 .dash 文件并重跑",
         "Write changes back to the .dash file and re-run",
     ),
-    (
-        "dashboard.save_failed",
-        "保存 {} 失败：{}",
-        "Could not save {}: {}",
-    ),
-    (
-        "dashboard.conflict",
-        "文件在磁盘上已被修改",
-        "The file changed on disk",
-    ),
+    ("dashboard.save_failed", "保存 {} 失败：{}", "Could not save {}: {}"),
+    ("dashboard.conflict", "文件在磁盘上已被修改", "The file changed on disk"),
     ("dashboard.filter.label", "筛选", "Filtered by"),
     ("dashboard.filter.clear", "清除此筛选", "Clear this filter"),
     ("dashboard.filter.clear_all", "全部清除", "Clear all"),
     ("dashboard.sql.show_tooltip", "查看这张图的 SQL", "Show this plot's SQL"),
     ("dashboard.sql.hide_tooltip", "回到图表", "Back to the plot"),
     ("dashboard.maximize.tooltip", "放大这张图", "Enlarge this plot"),
-    (
-        "dashboard.restore_plot.tooltip",
-        "放回看板（Esc）",
-        "Back to the dashboard (Esc)",
-    ),
+    ("dashboard.restore_plot.tooltip", "放回看板（Esc）", "Back to the dashboard (Esc)"),
     ("dashboard.sql.copy", "复制", "Copy"),
     ("dashboard.sql.open", "在查询页打开", "Open in a query tab"),
     ("dashboard.table.copy_cell", "复制单元格", "Copy cell"),
@@ -1048,36 +854,20 @@ static STRINGS: &[(&str, &str, &str)] = &[
     ("dashboard.comments.shortcut", "Ctrl/⌘ + Enter 发送", "Ctrl/⌘ + Enter to send"),
     ("dashboard.comments.you", "你", "You"),
     ("dashboard.comments.agent", "Agent", "Agent"),
-    (
-        "dashboard.filter.hint",
-        "点击可筛选其他图表",
-        "Click to filter the other plots",
-    ),
+    ("dashboard.filter.hint", "点击可筛选其他图表", "Click to filter the other plots"),
     (
         "dashboard.conflict.hint",
         "你的修改尚未保存；保存会覆盖磁盘上的改动。",
         "You have unsaved edits; saving overwrites the changes on disk.",
     ),
-    (
-        "dashboard.close_unsaved.title",
-        "未保存的修改",
-        "Unsaved changes",
-    ),
+    ("dashboard.close_unsaved.title", "未保存的修改", "Unsaved changes"),
     (
         "dashboard.close_unsaved.body",
         "“{}”有未保存的修改，关闭前要先保存吗？",
         "\"{}\" has unsaved changes. Save before closing?",
     ),
-    (
-        "dashboard.close_unsaved.save_close",
-        "保存并关闭",
-        "Save & close",
-    ),
-    (
-        "dashboard.close_unsaved.discard",
-        "不保存",
-        "Don't save",
-    ),
+    ("dashboard.close_unsaved.save_close", "保存并关闭", "Save & close"),
+    ("dashboard.close_unsaved.discard", "不保存", "Don't save"),
 ];
 
 #[cfg(test)]

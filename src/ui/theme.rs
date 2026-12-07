@@ -1,18 +1,4 @@
-//! DuckLocal's look on top of the component library's stock themes.
-//!
-//! The stock light theme highlights SQL in saturated Xcode-classic blue and
-//! green against an otherwise grey interface, and leaves the app without an
-//! accent of its own. Rather than copy the stock themes whole, this takes the
-//! registered defaults and merges a few overrides into them, so every key
-//! not named here keeps tracking the library:
-//!
-//! - syntax colours after One Light / One Dark, softer than the stock ones;
-//! - DuckDB's yellow, used sparingly, for selections and the selected row;
-//! - a lighter current-line band in the editor;
-//! - distinct chart hues ([`crate::ui::palette`]) for the stock blue ramp.
-//!
-//! `Theme::change` reapplies whichever of the two configs is current, so
-//! installing them once makes every later light/dark switch use them.
+//! DuckLocal theme overrides merged into the stock light/dark theme configs.
 
 use std::rc::Rc;
 
@@ -20,12 +6,11 @@ use gpui_kit::component::{Theme, ThemeConfig, ThemeMode, ThemeRegistry};
 use gpui_kit::*;
 use serde_json::{json, Value};
 
-/// Replace the stock light and dark configs with DuckLocal's, and apply the
-/// one for `mode`. Call once at startup, before [`crate::ui::scale::apply`].
+/// Install custom light/dark configs and apply `mode`. Call once at startup before `scale::apply`.
 pub fn install(mode: ThemeMode, cx: &mut App) {
     let registry = ThemeRegistry::global(cx);
-    let light = customized(registry.default_light_theme(), light_overrides());
-    let dark = customized(registry.default_dark_theme(), dark_overrides());
+    let light = customized(registry.default_light_theme(), overrides(false));
+    let dark = customized(registry.default_dark_theme(), overrides(true));
     if !cx.has_global::<Theme>() {
         Theme::change(mode, None, cx);
     }
@@ -39,11 +24,9 @@ pub fn install(mode: ThemeMode, cx: &mut App) {
     Theme::change(mode, None, cx);
 }
 
-/// `base` with `overrides` merged in. `None` — keep the stock theme — if the
-/// library's schema ever stops round-tripping the merge.
-fn customized(base: &Rc<ThemeConfig>, overrides: Value) -> Option<Rc<ThemeConfig>> {
+fn customized(base: &Rc<ThemeConfig>, patch: Value) -> Option<Rc<ThemeConfig>> {
     let mut value = serde_json::to_value(base.as_ref()).ok()?;
-    merge(&mut value, overrides);
+    merge(&mut value, patch);
     match serde_json::from_value::<ThemeConfig>(value) {
         Ok(mut config) => {
             config.name = format!("DuckLocal {}", base.name).into();
@@ -56,7 +39,6 @@ fn customized(base: &Rc<ThemeConfig>, overrides: Value) -> Option<Rc<ThemeConfig
     }
 }
 
-/// Deep-merge objects; anything else in `patch` replaces what is in `target`.
 fn merge(target: &mut Value, patch: Value) {
     match (target, patch) {
         (Value::Object(target), Value::Object(patch)) => {
@@ -68,116 +50,54 @@ fn merge(target: &mut Value, patch: Value) {
     }
 }
 
-fn light_overrides() -> Value {
-    let [c1, c2, c3, c4, c5] = crate::ui::palette::theme_hexes(false);
+fn overrides(dark: bool) -> Value {
+    let pick = |light: &'static str, dark_hex: &'static str| if dark { dark_hex } else { light };
+    let [c1, c2, c3, c4, c5] = crate::ui::palette::theme_hexes(dark);
+    let active_bg = pick("#fef3c7", "#78350f66");
+    let active_border = pick("#f59e0b", "#d97706");
+    let fg = pick("#383a42", "#d4d4d4");
+    let comment = pick("#a0a1a7", "#7f848e");
+
+    let mut syntax = serde_json::Map::new();
+    for (color, keys) in [
+        (pick("#c18401", "#e5c07b"), "attribute constructor type"),
+        (pick("#986801", "#d19a66"), "boolean constant number"),
+        (pick("#4078f2", "#61afef"), "function"),
+        (pick("#a626a4", "#c678dd"), "keyword tag title"),
+        (fg, "embedded operator property punctuation variable"),
+        (pick("#50a14f", "#98c379"), "string string.regex"),
+        (
+            pick("#e45649", "#e06c75"),
+            "string.escape string.special string.special.symbol variable.special",
+        ),
+    ] {
+        for key in keys.split(' ') {
+            syntax.insert(key.into(), json!({ "color": color }));
+        }
+    }
+    for key in ["comment", "comment.doc"] {
+        syntax.insert(
+            key.into(),
+            json!({ "color": comment, "font_style": "italic" }),
+        );
+    }
+
     json!({
         "colors": {
-            "chart.1": c1,
-            "chart.2": c2,
-            "chart.3": c3,
-            "chart.4": c4,
-            "chart.5": c5,
-            "selection.background": "#fde68a",
-            "list.active.background": "#fef3c7",
-            "list.active.border": "#f59e0b",
-            "table.active.background": "#fef3c7",
-            "table.active.border": "#f59e0b",
+            "chart.1": c1, "chart.2": c2, "chart.3": c3, "chart.4": c4, "chart.5": c5,
+            "selection.background": pick("#fde68a", "#a16207"),
+            "list.active.background": active_bg,
+            "list.active.border": active_border,
+            "table.active.background": active_bg,
+            "table.active.border": active_border,
         },
         "highlight": {
-            "editor.foreground": "#383a42",
-            "editor.active_line.background": "#fafafa",
-            "editor.line_number": "#a3a3a3",
-            "editor.active_line_number": "#404040",
-            "syntax": syntax(SyntaxPalette {
-                keyword: "#a626a4",
-                string: "#50a14f",
-                number: "#986801",
-                function: "#4078f2",
-                kind: "#c18401",
-                comment: "#a0a1a7",
-                plain: "#383a42",
-                special: "#e45649",
-            }),
+            "editor.foreground": fg,
+            "editor.active_line.background": pick("#fafafa", "#141414"),
+            "editor.line_number": pick("#a3a3a3", "#6b6b6b"),
+            "editor.active_line_number": pick("#404040", "#d4d4d4"),
+            "syntax": Value::Object(syntax),
         },
-    })
-}
-
-fn dark_overrides() -> Value {
-    let [c1, c2, c3, c4, c5] = crate::ui::palette::theme_hexes(true);
-    json!({
-        "colors": {
-            "chart.1": c1,
-            "chart.2": c2,
-            "chart.3": c3,
-            "chart.4": c4,
-            "chart.5": c5,
-            "selection.background": "#a16207",
-            "list.active.background": "#78350f66",
-            "list.active.border": "#d97706",
-            "table.active.background": "#78350f66",
-            "table.active.border": "#d97706",
-        },
-        "highlight": {
-            "editor.foreground": "#d4d4d4",
-            "editor.active_line.background": "#141414",
-            "editor.line_number": "#6b6b6b",
-            "editor.active_line_number": "#d4d4d4",
-            "syntax": syntax(SyntaxPalette {
-                keyword: "#c678dd",
-                string: "#98c379",
-                number: "#d19a66",
-                function: "#61afef",
-                kind: "#e5c07b",
-                comment: "#7f848e",
-                plain: "#d4d4d4",
-                special: "#e06c75",
-            }),
-        },
-    })
-}
-
-/// The handful of roles SQL actually shows, spread over the highlighter's
-/// capture names.
-struct SyntaxPalette {
-    keyword: &'static str,
-    string: &'static str,
-    number: &'static str,
-    function: &'static str,
-    /// Types and constructors.
-    kind: &'static str,
-    comment: &'static str,
-    /// Identifiers, operators and punctuation.
-    plain: &'static str,
-    /// Escapes and special variables.
-    special: &'static str,
-}
-
-fn syntax(p: SyntaxPalette) -> Value {
-    let color = |c: &str| json!({ "color": c });
-    json!({
-        "attribute": color(p.kind),
-        "boolean": color(p.number),
-        "comment": { "color": p.comment, "font_style": "italic" },
-        "comment.doc": { "color": p.comment, "font_style": "italic" },
-        "constant": color(p.number),
-        "constructor": color(p.kind),
-        "embedded": color(p.plain),
-        "function": color(p.function),
-        "keyword": color(p.keyword),
-        "number": color(p.number),
-        "operator": color(p.plain),
-        "property": color(p.plain),
-        "punctuation": color(p.plain),
-        "string": color(p.string),
-        "string.escape": color(p.special),
-        "string.regex": color(p.string),
-        "string.special": color(p.special),
-        "string.special.symbol": color(p.special),
-        "tag": color(p.keyword),
-        "title": color(p.keyword),
-        "type": color(p.kind),
-        "variable": color(p.plain),
-        "variable.special": color(p.special),
     })
 }
 

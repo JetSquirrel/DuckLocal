@@ -1,20 +1,6 @@
-//! What a `.duckdb` file's header says about who can read it.
-//!
-//! A database file starts with a fixed header DuckDB writes before anything
-//! else, and it can be read without DuckDB opening the file — which is the
-//! point: the file this matters for is the one DuckDB refuses to open.
-//!
-//! ```text
-//! 0..8     checksum of the block
-//! 8..12    "DUCK"
-//! 12..20   storage version number (u64 LE): the format, 64 since v0.10
-//! 20..52   flags
-//! 52..84   the library version that created the file, NUL-padded ("v1.4.3")
-//! 84..116  its source id (a commit hash)
-//! ```
-//!
-//! Files written by older DuckDB releases (before v1.2) leave the two
-//! strings empty.
+//! DuckDB file header inspection to explain storage-version and format open failures.
+//! Header layout: `8..12` = "DUCK", `12..20` = u64 LE storage version (>= 64 since v0.10),
+//! `52..84` = NUL-padded creator version string (empty before v1.2).
 
 use std::io::Read;
 
@@ -23,36 +9,27 @@ use crate::i18n::{trf_in, Language};
 const MAGIC: &[u8; 4] = b"DUCK";
 const SQLITE_MAGIC: &[u8; 16] = b"SQLite format 3\0";
 const HEADER_LEN: usize = 116;
-/// The first storage number of the v1.x line of formats; files below it were
-/// written by v0.9 or earlier, which no current release reads.
 const FIRST_STABLE_STORAGE: u64 = 64;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum FileKind {
     Duckdb {
         storage: u64,
-        /// The DuckDB release that created the file, when it says.
         created_by: Option<String>,
     },
     Sqlite,
-    /// Not a database file DuckLocal can name.
     Other,
 }
 
-/// Read the kind of database at `path` from its first bytes. `None` when
-/// the file cannot be read at all, or is empty: a new database is about to
-/// be created there.
+/// Inspect the database header at `path`; `None` if unreadable or empty (new database).
 pub fn file_kind(path: &str) -> Option<FileKind> {
-    let mut file = std::fs::File::open(path).ok()?;
     let mut header = Vec::with_capacity(HEADER_LEN);
-    file.by_ref()
+    std::fs::File::open(path)
+        .ok()?
         .take(HEADER_LEN as u64)
         .read_to_end(&mut header)
         .ok()?;
-    if header.is_empty() {
-        return None;
-    }
-    Some(kind_of(&header))
+    (!header.is_empty()).then(|| kind_of(&header))
 }
 
 fn kind_of(header: &[u8]) -> FileKind {
@@ -76,8 +53,6 @@ fn kind_of(header: &[u8]) -> FileKind {
     }
 }
 
-/// `v1.10.2` → `(1, 10, 2)`; anything else, including dev builds' suffixes
-/// beyond the patch number, compares by what parses.
 fn release(version: &str) -> Option<(u64, u64, u64)> {
     let mut parts = version
         .trim_start_matches('v')
@@ -90,36 +65,32 @@ fn release(version: &str) -> Option<(u64, u64, u64)> {
     ))
 }
 
-/// Why DuckDB refused to open `path`, in terms of what to do about it — or
-/// `None` when the header does not explain the failure and DuckDB's own
-/// message is the best there is.
-///
-/// `ours` is the bundled DuckDB's version (`v2.0.0`); `error` is DuckDB's
-/// message. A file's version only explains a failure DuckDB blamed on the
-/// version: a newer release's file that this one can still read fails for
-/// other reasons too — a lock held by that release, above all.
+/// Explain why DuckDB refused to open `path`, or `None` when DuckDB's message is already clearest.
 pub fn explain_open_failure(path: &str, ours: &str, error: &str, lang: Language) -> Option<String> {
     let text = |key, args: &[&str]| Some(trf_in(lang, key, args));
     match file_kind(path)? {
         FileKind::Sqlite => text("storage.sqlite", &[&sql_string(path)]),
         FileKind::Other => text("storage.not_duckdb", &[]),
-        FileKind::Duckdb { storage, .. }
-            if storage < FIRST_STABLE_STORAGE && refused_for_its_version(error) =>
-        {
-            text("storage.too_old", &[ours])
-        }
         FileKind::Duckdb {
-            created_by: Some(created_by),
-            ..
-        } if release(&created_by) > release(ours) && refused_for_its_version(error) => text(
-            "storage.too_new",
-            &[&created_by, ours, &sql_string(path), ours],
-        ),
+            storage,
+            created_by,
+        } if refused_for_its_version(error) => {
+            if storage < FIRST_STABLE_STORAGE {
+                text("storage.too_old", &[ours])
+            } else if let Some(by) = created_by.filter(|v| {
+                release(v)
+                    .zip(release(ours))
+                    .is_some_and(|(writer, reader)| writer > reader)
+            }) {
+                text("storage.too_new", &[&by, ours, &sql_string(path), ours])
+            } else {
+                None
+            }
+        }
         FileKind::Duckdb { .. } => None,
     }
 }
 
-/// The bundled DuckDB's release, `v2.0.0`, without opening a database.
 pub fn library_version() -> &'static str {
     static VERSION: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     VERSION.get_or_init(|| {
@@ -130,17 +101,12 @@ pub fn library_version() -> &'static str {
     })
 }
 
-/// Whether DuckDB refused a file over its storage version: the two messages
-/// it opens a file with, for the header's version number and for the
-/// serialization a newer release wrote. DuckDB 2.0 says "storage version
-/// number" where 1.x said "version number", so the match stops short of it.
+/// Match both DuckDB 1.x ("version number") and 2.0 ("storage version number") refusals.
 pub(crate) fn refused_for_its_version(error: &str) -> bool {
     error.contains("Trying to read a database file with")
         || error.contains("storage version greater than the latest version")
 }
 
-/// [`explain_open_failure`]'s text in front of DuckDB's own message, which
-/// stays for whoever needs the exact error.
 pub fn explain_error(path: &str, error: impl std::fmt::Display, lang: Language) -> String {
     let message = error.to_string();
     match explain_open_failure(path, library_version(), &message, lang) {
@@ -149,7 +115,6 @@ pub fn explain_error(path: &str, error: impl std::fmt::Display, lang: Language) 
     }
 }
 
-/// `path` as a single-quoted SQL string literal.
 fn sql_string(path: &str) -> String {
     format!("'{}'", path.replace('\'', "''"))
 }

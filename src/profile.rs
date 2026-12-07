@@ -14,8 +14,8 @@
 //!   holding two-decimal money prints ten unless someone decides otherwise.
 //!
 //! Every statistic is one aggregate over the relation, and the whole profile is
-//! three statements: `DESCRIBE`, a row count, and one `UNION ALL` of per-column
-//! aggregates.
+//! `DESCRIBE` plus a single-pass multi-column aggregate `SELECT` (chunked only
+//! for ultra-wide tables).
 
 use anyhow::{anyhow, Result};
 use duckdb::Connection;
@@ -105,113 +105,142 @@ pub fn relation_of(conn: &Connection, target: &str) -> Result<String> {
     Ok(target.split('.').map(quote).collect::<Vec<_>>().join("."))
 }
 
-/// One column's aggregates, as one branch of the union.
-///
-/// Every branch selects the same twelve columns in the same types so the branches
-/// can be read back as one result; a statistic a shape does not support is a
-/// typed `NULL` rather than a missing column.
-fn branch(name: &str, data_type: &str, relation: &str) -> String {
+/// Maximum columns profiled per single-pass `SELECT` to keep ultra-wide tables
+/// within comfortable SQL expression limits while scanning normal tables once.
+const MAX_COLS_PER_PASS: usize = 128;
+
+fn is_integer_type(data_type: &str) -> bool {
+    let base = data_type
+        .split('(')
+        .next()
+        .unwrap_or(data_type)
+        .trim()
+        .to_ascii_uppercase();
+    matches!(
+        base.as_str(),
+        "TINYINT"
+            | "SMALLINT"
+            | "INTEGER"
+            | "BIGINT"
+            | "HUGEINT"
+            | "UTINYINT"
+            | "USMALLINT"
+            | "UINTEGER"
+            | "UBIGINT"
+            | "UHUGEINT"
+    )
+}
+
+/// Append one column's needed aggregate expressions to `exprs` so the relation
+/// is scanned once instead of once per column.
+fn append_column_exprs(name: &str, data_type: &str, exprs: &mut Vec<String>) {
     let shape = shape_of(data_type);
     let column = quote(name);
-    let literal = format!("'{}'", name.replace('\'', "''"));
 
-    let (distinct, min, max) = match shape {
-        Shape::Nested => (
-            "CAST(NULL AS BIGINT)".to_string(),
-            "CAST(NULL AS VARCHAR)".to_string(),
-            "CAST(NULL AS VARCHAR)".to_string(),
-        ),
-        _ => (
-            format!("CAST(count(DISTINCT {column}) AS BIGINT)"),
-            format!("CAST(min({column}) AS VARCHAR)"),
-            format!("CAST(max({column}) AS VARCHAR)"),
-        ),
-    };
+    exprs.push(format!("CAST(count(*) - count({column}) AS BIGINT)"));
 
-    let (decimals, median) = match shape {
-        // The digits after the point that the data actually uses, which is not
-        // what the declared scale says. `split_part` of a value with no point
-        // is the empty string, so an integer column answers 0.
-        Shape::Numeric => (
-            format!("CAST(max(length(split_part(CAST({column} AS VARCHAR), '.', 2))) AS BIGINT)"),
-            // `quantile_disc`, not `quantile_cont`: the middle value the column
-            // actually holds, at the precision it holds it. Interpolating
-            // between two rows invents digits, and a profile that prints
-            // `42234.134999999995` for two-decimal money teaches exactly the
-            // formatting mistake it exists to prevent.
-            format!("CAST(quantile_disc({column}, 0.5) AS VARCHAR)"),
-        ),
-        _ => (
-            "CAST(NULL AS BIGINT)".to_string(),
-            "CAST(NULL AS VARCHAR)".to_string(),
-        ),
-    };
+    if shape != Shape::Nested {
+        exprs.push(format!("CAST(count(DISTINCT {column}) AS BIGINT)"));
+        exprs.push(format!("CAST(min({column}) AS VARCHAR)"));
+        exprs.push(format!("CAST(max({column}) AS VARCHAR)"));
+    }
 
-    let as_date = |expr: &str| {
-        if is_timestamptz(data_type) {
-            // Bundled DuckDB ships without ICU, so `CAST(TIMESTAMPTZ AS DATE)`
-            // fails; project via UTC microseconds instead.
-            format!("CAST(make_timestamp(epoch_us({expr})) AS DATE)")
+    if shape == Shape::Numeric {
+        if is_integer_type(data_type) {
+            // Integers never carry fractional digits; preserve NULL when all rows are NULL.
+            exprs.push(format!(
+                "CASE WHEN count({column}) > 0 THEN 0::BIGINT ELSE NULL END"
+            ));
         } else {
-            format!("CAST({expr} AS DATE)")
+            exprs.push(format!(
+                "CAST(max(length(split_part(CAST({column} AS VARCHAR), '.', 2))) AS BIGINT)"
+            ));
         }
-    };
+        // `quantile_disc` keeps an actual column value without inventing float digits.
+        exprs.push(format!("CAST(quantile_disc({column}, 0.5) AS VARCHAR)"));
+    }
 
-    let (covered, span) = match shape {
-        // Days the column names, against days between its ends. Equal means
-        // continuous; fewer means holes, and the difference is how many.
-        Shape::Temporal => (
-            format!("CAST(count(DISTINCT {}) AS BIGINT)", as_date(&column)),
-            format!(
-                "CAST({} - {} + 1 AS BIGINT)",
-                as_date(&format!("max({column})")),
-                as_date(&format!("min({column})")),
-            ),
-        ),
-        _ => (
-            "CAST(NULL AS BIGINT)".to_string(),
-            "CAST(NULL AS BIGINT)".to_string(),
-        ),
-    };
+    if shape == Shape::Temporal {
+        let as_date = |expr: &str| {
+            if is_timestamptz(data_type) {
+                // Bundled DuckDB ships without ICU; project via UTC microseconds.
+                format!("CAST(make_timestamp(epoch_us({expr})) AS DATE)")
+            } else {
+                format!("CAST({expr} AS DATE)")
+            }
+        };
+        exprs.push(format!(
+            "CAST(count(DISTINCT {}) FILTER (WHERE isfinite({column})) AS BIGINT)",
+            as_date(&column)
+        ));
+        exprs.push(format!(
+            "CASE WHEN isfinite(min({column})) AND isfinite(max({column})) \
+             THEN CAST({} - {} + 1 AS BIGINT) END",
+            as_date(&format!("max({column})")),
+            as_date(&format!("min({column})")),
+        ));
+    }
 
-    // A text column of numbers in which one short word stands for "missing" —
-    // R's `NA`, a spreadsheet's `#N/A`, a `-`. The word makes the reader type
-    // the whole column VARCHAR, so its nulls count 0 and its min and max sort
-    // as strings, and nothing else in the report says why. The word and its
-    // rows are what to name; the numbers are what makes it a marker.
-    let (marker, marker_rows, numbers) = if is_text(data_type) {
+    if is_text(data_type) {
         let other = format!("TRY_CAST({column} AS DOUBLE) IS NULL AND {column} IS NOT NULL");
-        (
-            format!(
-                "CASE WHEN count(DISTINCT {column}) FILTER (WHERE {other}) = 1 \
-                 THEN CAST(any_value({column}) FILTER (WHERE {other}) AS VARCHAR) END"
-            ),
-            format!("CAST(count(*) FILTER (WHERE {other}) AS BIGINT)"),
-            format!("CAST(count(TRY_CAST({column} AS DOUBLE)) AS BIGINT)"),
-        )
-    } else {
-        (
-            "CAST(NULL AS VARCHAR)".to_string(),
-            "CAST(NULL AS BIGINT)".to_string(),
-            "CAST(NULL AS BIGINT)".to_string(),
-        )
-    };
+        exprs.push(format!(
+            "CASE WHEN count(DISTINCT {column}) FILTER (WHERE {other}) = 1 \
+             THEN CAST(any_value({column}) FILTER (WHERE {other}) AS VARCHAR) END"
+        ));
+        exprs.push(format!(
+            "CAST(count({column}) - count(TRY_CAST({column} AS DOUBLE)) AS BIGINT)"
+        ));
+        exprs.push(format!(
+            "CAST(count(TRY_CAST({column} AS DOUBLE)) AS BIGINT)"
+        ));
+    }
+}
 
-    format!(
-        "SELECT {literal} AS name, \
-         CAST(count(*) - count({column}) AS BIGINT) AS nulls, \
-         {distinct} AS distinct_values, \
-         {min} AS min_value, \
-         {max} AS max_value, \
-         {decimals} AS decimals, \
-         {median} AS median, \
-         {covered} AS covered_days, \
-         {span} AS span_days, \
-         {marker} AS marker, \
-         {marker_rows} AS marker_rows, \
-         {numbers} AS numbers \
-         FROM {relation}"
-    )
+fn read_column_stats(
+    row: &duckdb::Row<'_>,
+    data_type: &str,
+    cursor: &mut usize,
+) -> duckdb::Result<Statistics> {
+    let mut next = || {
+        let ix = *cursor;
+        *cursor += 1;
+        ix
+    };
+    let shape = shape_of(data_type);
+    let nulls = row.get(next())?;
+    let (distinct_values, min_value, max_value) = if shape != Shape::Nested {
+        (row.get(next())?, row.get(next())?, row.get(next())?)
+    } else {
+        (None, None, None)
+    };
+    let (decimals, median) = if shape == Shape::Numeric {
+        (row.get(next())?, row.get(next())?)
+    } else {
+        (None, None)
+    };
+    let (covered_days, span_days) = if shape == Shape::Temporal {
+        (row.get(next())?, row.get(next())?)
+    } else {
+        (None, None)
+    };
+    let (marker, marker_rows, numbers) = if is_text(data_type) {
+        (row.get(next())?, row.get(next())?, row.get(next())?)
+    } else {
+        (None, None, None)
+    };
+    Ok(Statistics {
+        nulls,
+        distinct_values,
+        min_value,
+        max_value,
+        decimals,
+        median,
+        covered_days,
+        span_days,
+        marker,
+        marker_rows,
+        numbers,
+    })
 }
 
 fn is_timestamptz(data_type: &str) -> bool {
@@ -294,52 +323,47 @@ pub fn run(conn: &Connection, target: &str, relation: &str) -> Result<Value> {
         return Err(anyhow!("{target} has no columns"));
     }
 
-    let row_count: i64 =
-        conn.query_row(&format!("SELECT count(*) FROM {relation}"), [], |row| {
-            row.get(0)
+    let mut row_count = 0i64;
+    let mut stats = Vec::with_capacity(columns.len());
+    // Smaller aggregates on a wide native table use fewer simultaneous DISTINCT hash tables.
+    // Keep file scans and views in one pass whenever possible.
+    let native_table = columns.len() > 8 && conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM duckdb_tables() WHERE database_name = current_database() AND schema_name = current_schema() AND table_name = ?)",
+        [target], |row| row.get::<_, bool>(0),
+    )?;
+    let chunk_size = if native_table { 8 } else { MAX_COLS_PER_PASS };
+    for (chunk_ix, chunk) in columns.chunks(chunk_size).enumerate() {
+        let mut exprs = Vec::with_capacity(chunk.len() * 6 + 1);
+        if chunk_ix == 0 {
+            exprs.push("CAST(count(*) AS BIGINT)".to_string());
+        }
+        for (name, data_type) in chunk {
+            append_column_exprs(name, data_type, &mut exprs);
+        }
+        let sql = format!("SELECT {} FROM {relation}", exprs.join(", "));
+        conn.query_row(&sql, [], |row| {
+            let mut cursor = 0usize;
+            if chunk_ix == 0 {
+                row_count = row.get(0)?;
+                cursor = 1;
+            }
+            for (_, data_type) in chunk {
+                stats.push(read_column_stats(row, data_type, &mut cursor)?);
+            }
+            Ok(())
         })?;
+    }
 
-    let union = columns
-        .iter()
-        .map(|(name, data_type)| branch(name, data_type, relation))
-        .collect::<Vec<_>>()
-        .join(" UNION ALL ");
-    let mut statistics = conn.prepare(&union)?;
-    let rows: Vec<Statistics> = statistics
-        .query_map([], |row| {
-            Ok(Statistics {
-                name: row.get(0)?,
-                nulls: row.get(1)?,
-                distinct_values: row.get(2)?,
-                min_value: row.get(3)?,
-                max_value: row.get(4)?,
-                decimals: row.get(5)?,
-                median: row.get(6)?,
-                covered_days: row.get(7)?,
-                span_days: row.get(8)?,
-                marker: row.get(9)?,
-                marker_rows: row.get(10)?,
-                numbers: row.get(11)?,
-            })
-        })?
-        .collect::<std::result::Result<_, _>>()?;
-
-    // `UNION ALL` does not promise an order, and a profile read next to a
-    // `DESCRIBE` should be in the table's own column order.
     let described: Vec<Value> = columns
         .iter()
-        .map(|(name, data_type)| {
-            let found = rows.iter().find(|row| &row.name == name);
-            column_value(name, data_type, found, row_count)
-        })
+        .zip(&stats)
+        .map(|((name, data_type), stat)| column_value(name, data_type, Some(stat), row_count))
         .collect();
 
     let marked: Vec<(&str, &str)> = columns
         .iter()
-        .filter_map(|(name, _)| {
-            let found = rows.iter().find(|row| &row.name == name)?;
-            Some((name.as_str(), null_marker(found)?))
-        })
+        .zip(&stats)
+        .filter_map(|((name, _), stat)| Some((name.as_str(), null_marker(stat)?)))
         .collect();
 
     let mut profile = json!({
@@ -356,7 +380,6 @@ pub fn run(conn: &Connection, target: &str, relation: &str) -> Result<Value> {
 }
 
 struct Statistics {
-    name: String,
     nulls: i64,
     distinct_values: Option<i64>,
     min_value: Option<String>,
@@ -436,7 +459,11 @@ fn spread(median: &str, max: Option<&str>) -> Option<f64> {
         return None;
     }
     let ratio = (max / median).abs();
-    Some((ratio * 10.0).round() / 10.0)
+    if !ratio.is_finite() {
+        return None;
+    }
+    let rounded = (ratio * 10.0).round() / 10.0;
+    Some(if rounded.is_finite() { rounded } else { ratio })
 }
 
 #[cfg(test)]

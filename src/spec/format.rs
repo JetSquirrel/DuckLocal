@@ -1,16 +1,7 @@
-//! A plot's `format`: what its numbers are, named the way Evidence names
-//! them — `usd` money, `pct1` a share, `num2` a plain number to two places —
-//! so a spec says what a number means rather than how to draw it.
-//!
-//! One format reads three ways. In full where a number stands alone, a
-//! card's value or a tooltip's row: `$1,234.50`, `42.1%`. Short where room
-//! is tight, a bar's label: past ten thousand in K or M, as unformatted
-//! labels are, but in the format's units: `$1.9M`. And as an axis, whose
-//! ticks share one unit: `$0 $5K $10K`.
+//! Named plot number formats (`usd`, `pct1`, `num2`, etc.) for full, short, and axis tick labels.
 
 use crate::ui::chart::{format_ticks, format_value};
 
-/// The names a `format` attribute takes.
 pub(crate) const FORMATS: &[&str] = &[
     "num0", "num1", "num2", "pct", "pct0", "pct1", "pct2", "usd", "usd0", "eur", "eur0", "gbp",
     "gbp0", "cny", "cny0", "jpy",
@@ -18,132 +9,155 @@ pub(crate) const FORMATS: &[&str] = &[
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum NumberFormat {
-    /// Grouped by thousands, to a fixed number of places.
     Number { decimals: u8 },
-    /// A share: 0.421 reads `42.1%`.
     Percent { decimals: u8 },
-    /// Money: the symbol before the number, a minus before the symbol.
     Currency { symbol: &'static str, decimals: u8 },
 }
 
 impl NumberFormat {
-    /// The format a `format` attribute names; `None` for a name not in
-    /// [`FORMATS`].
     pub(crate) fn parse(name: &str) -> Option<Self> {
         use NumberFormat::*;
-        let currency = |symbol, decimals| Some(Currency { symbol, decimals });
-        match name {
-            "num0" => Some(Number { decimals: 0 }),
-            "num1" => Some(Number { decimals: 1 }),
-            "num2" => Some(Number { decimals: 2 }),
-            "pct0" => Some(Percent { decimals: 0 }),
-            "pct" | "pct1" => Some(Percent { decimals: 1 }),
-            "pct2" => Some(Percent { decimals: 2 }),
-            "usd" => currency("$", 2),
-            "usd0" => currency("$", 0),
-            "eur" => currency("€", 2),
-            "eur0" => currency("€", 0),
-            "gbp" => currency("£", 2),
-            "gbp0" => currency("£", 0),
-            "cny" => currency("¥", 2),
-            "cny0" | "jpy" => currency("¥", 0),
-            _ => None,
-        }
+        Some(match name {
+            "num0" => Number { decimals: 0 },
+            "num1" => Number { decimals: 1 },
+            "num2" => Number { decimals: 2 },
+            "pct0" => Percent { decimals: 0 },
+            "pct" | "pct1" => Percent { decimals: 1 },
+            "pct2" => Percent { decimals: 2 },
+            "usd" => Currency {
+                symbol: "$",
+                decimals: 2,
+            },
+            "usd0" => Currency {
+                symbol: "$",
+                decimals: 0,
+            },
+            "eur" => Currency {
+                symbol: "€",
+                decimals: 2,
+            },
+            "eur0" => Currency {
+                symbol: "€",
+                decimals: 0,
+            },
+            "gbp" => Currency {
+                symbol: "£",
+                decimals: 2,
+            },
+            "gbp0" => Currency {
+                symbol: "£",
+                decimals: 0,
+            },
+            "cny" => Currency {
+                symbol: "¥",
+                decimals: 2,
+            },
+            "cny0" | "jpy" => Currency {
+                symbol: "¥",
+                decimals: 0,
+            },
+            _ => return None,
+        })
     }
 
-    /// A number in full, where it stands alone: `$1,234.50`, `42.1%`.
     pub(crate) fn full(self, value: f64) -> String {
         match self {
-            NumberFormat::Number { decimals } => grouped(value, decimals),
-            NumberFormat::Percent { decimals } => format!("{}%", grouped(value * 100., decimals)),
-            NumberFormat::Currency { symbol, decimals } => money(symbol, &grouped(value, decimals)),
+            Self::Number { decimals } => grouped(value, decimals),
+            Self::Percent { decimals } => format!("{}%", grouped(value * 100., decimals)),
+            Self::Currency { symbol, decimals } => money(symbol, &grouped(value, decimals)),
         }
     }
 
-    /// A number where room is short: in full below ten thousand, in K or M
-    /// above, as unformatted labels are. A share is never that large.
     pub(crate) fn short(self, value: f64) -> String {
         if value.abs() < 10_000. {
             return self.full(value);
         }
         match self {
-            NumberFormat::Percent { .. } => self.full(value),
-            NumberFormat::Number { .. } => format_value(value),
-            NumberFormat::Currency { symbol, .. } => money(symbol, &format_value(value)),
+            Self::Percent { .. } => self.full(value),
+            Self::Number { .. } => format_value(value),
+            Self::Currency { symbol, .. } => money(symbol, &format_value(value)),
         }
     }
 
-    /// An axis's tick labels, in one unit as [`format_ticks`] picks it, in
-    /// this format.
     pub(crate) fn ticks(self, ticks: &[f64]) -> Vec<String> {
         match self {
-            NumberFormat::Number { .. } => format_ticks(ticks),
-            NumberFormat::Percent { .. } => {
-                // Rounded back to the tick: 0.07 × 100 is 7.000000000000001.
-                let percents: Vec<f64> = ticks
+            Self::Number { .. } => format_ticks(ticks),
+            Self::Percent { .. } => {
+                // Round back to tick (0.07 * 100 = 7.000000000000001) without overflowing huge or zeroing tiny ticks.
+                let pcts: Vec<f64> = ticks
                     .iter()
-                    .map(|t| (t * 100. * 1e6).round() / 1e6)
+                    .map(|&t| {
+                        let pct = t * 100.;
+                        let r = (pct * 1e6).round() / 1e6;
+                        if r.is_finite() && (pct == 0. || r != 0.) {
+                            r
+                        } else {
+                            pct
+                        }
+                    })
                     .collect();
-                format_ticks(&percents)
+                format_ticks(&pcts)
                     .into_iter()
-                    .map(|label| format!("{label}%"))
+                    .map(|s| format!("{s}%"))
                     .collect()
             }
-            NumberFormat::Currency { symbol, .. } => format_ticks(ticks)
+            Self::Currency { symbol, .. } => format_ticks(ticks)
                 .iter()
-                .map(|label| money(symbol, label))
+                .map(|s| money(symbol, s))
                 .collect(),
         }
     }
 }
 
-/// A number in full in `format`, or as unformatted labels read it.
 pub(crate) fn full_text(format: Option<NumberFormat>, value: f64) -> String {
-    format.map_or_else(|| format_value(value), |format| format.full(value))
+    format.map_or_else(|| format_value(value), |f| f.full(value))
 }
 
-/// A number where room is short, in `format` or as unformatted labels read it.
 pub(crate) fn short_text(format: Option<NumberFormat>, value: f64) -> String {
-    format.map_or_else(|| format_value(value), |format| format.short(value))
+    format.map_or_else(|| format_value(value), |f| f.short(value))
 }
 
-/// `-$1,234`, not `$-1,234`.
+/// Format currency with minus before symbol (`-$1,234`).
 fn money(symbol: &str, number: &str) -> String {
     match number.strip_prefix('-') {
-        Some(magnitude) => format!("-{symbol}{magnitude}"),
+        Some(mag) => format!("-{symbol}{mag}"),
         None => format!("{symbol}{number}"),
     }
 }
 
-/// `value` to `decimals` places, its whole part grouped by thousands.
+/// Insert thousands commas into an ASCII integer digit string.
+pub(crate) fn insert_commas(whole: &str) -> String {
+    let mut out = String::with_capacity(whole.len() + whole.len() / 3);
+    for (i, ch) in whole.chars().enumerate() {
+        if i > 0 && (whole.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out
+}
+
 fn grouped(value: f64, decimals: u8) -> String {
     if !value.is_finite() {
         return value.to_string();
     }
-    // Half away from zero, as money is rounded: `{:.0}` alone rounds half
-    // to even, and $1,234.50 would read $1,234.
+    // Round half away from zero when scaling stays finite (large finite f64s are already exact integers).
     let scale = 10f64.powi(decimals as i32);
-    let text = format!(
-        "{:.*}",
-        decimals as usize,
-        (value.abs() * scale).round() / scale
-    );
-    let (whole, fraction) = match text.split_once('.') {
-        Some((whole, fraction)) => (whole, Some(fraction)),
-        None => (text.as_str(), None),
+    let scaled = value.abs() * scale;
+    let mag = if scaled.is_finite() {
+        scaled.round() / scale
+    } else {
+        value.abs()
     };
-    let mut out = String::with_capacity(text.len() + whole.len() / 3 + 1);
-    for (i, digit) in whole.chars().enumerate() {
-        if i > 0 && (whole.len() - i) % 3 == 0 {
-            out.push(',');
-        }
-        out.push(digit);
-    }
-    if let Some(fraction) = fraction {
+    let text = format!("{:.*}", decimals as usize, mag);
+    let (whole, frac) = text
+        .split_once('.')
+        .map_or((text.as_str(), None), |(w, f)| (w, Some(f)));
+    let mut out = insert_commas(whole);
+    if let Some(frac) = frac {
         out.push('.');
-        out.push_str(fraction);
+        out.push_str(frac);
     }
-    // A minus on a number that rounds to nothing says what `0.00` does not.
     if value < 0. && out.bytes().any(|b| matches!(b, b'1'..=b'9')) {
         out.insert(0, '-');
     }
@@ -176,6 +190,8 @@ mod tests {
         assert_eq!(format("pct0").full(1.), "100%");
         assert_eq!(format("num2").full(1234567.891), "1,234,567.89");
         assert_eq!(format("num0").full(-0.4), "0");
+        let large = format("num2").full(-1e307).replace(',', "");
+        assert_eq!(large, format!("{:.2}", -1e307));
         assert_eq!(format("jpy").full(12345.6), "¥12,346");
     }
 

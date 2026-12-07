@@ -153,35 +153,48 @@ fn scatter_points(
     series_ix: Option<usize>,
     base: PreparedPlot,
 ) -> PreparedPlot {
+    let default_name = result.columns[y_ix].name.as_str();
     let mut series: Vec<String> = Vec::new();
+    let mut series_map: HashMap<&str, usize> = HashMap::new();
     let mut series_total = 0usize;
-    let mut rows: Vec<(f64, f64, usize)> = Vec::new();
-    for row in &result.rows {
-        let (Some(x), Some(y)) = (
-            row.get(x_ix).and_then(|cell| parse_number(cell)),
-            row.get(y_ix).and_then(|cell| parse_number(cell)),
-        ) else {
-            continue;
-        };
-        let name = series_ix
-            .and_then(|ix| row.get(ix))
-            .cloned()
-            .unwrap_or_else(|| result.columns[y_ix].name.clone());
-        let s = match series.iter().position(|known| *known == name) {
-            Some(s) => s,
-            None => {
-                series_total += 1;
-                if series.len() >= MAX_SERIES {
-                    continue;
+    let mut rows: Vec<(f64, f64, usize)> = Vec::with_capacity(result.rows.len());
+    if let Some(s_ix) = series_ix {
+        for row in &result.rows {
+            let (Some(x), Some(y)) = (
+                row.get(x_ix).and_then(|cell| parse_number(cell)),
+                row.get(y_ix).and_then(|cell| parse_number(cell)),
+            ) else {
+                continue;
+            };
+            let name = row.get(s_ix).map(String::as_str).unwrap_or(default_name);
+            let s = match series_map.get(name) {
+                Some(&s) => s,
+                None => {
+                    series_total += 1;
+                    if series.len() >= MAX_SERIES {
+                        continue;
+                    }
+                    let s = series.len();
+                    series_map.insert(name, s);
+                    series.push(name.to_string());
+                    s
                 }
-                series.push(name);
-                series.len() - 1
-            }
-        };
-        rows.push((x, y, s));
+            };
+            rows.push((x, y, s));
+        }
+    } else {
+        for row in &result.rows {
+            let (Some(x), Some(y)) = (
+                row.get(x_ix).and_then(|cell| parse_number(cell)),
+                row.get(y_ix).and_then(|cell| parse_number(cell)),
+            ) else {
+                continue;
+            };
+            rows.push((x, y, 0));
+        }
     }
     if series.is_empty() {
-        series.push(result.columns[y_ix].name.clone());
+        series.push(default_name.to_string());
     }
     rows.sort_by(|a, b| a.0.total_cmp(&b.0));
 
@@ -458,60 +471,103 @@ pub(crate) fn prepare<R: std::borrow::Borrow<QueryResult>>(
         return scatter_points(result, x_ix, y_ix, series_ix, base(None));
     }
 
+    let time_axis = result.columns[x_ix].kind == ColumnKind::Temporal;
+    let bar_cap_early = plot.kind == "bar" && !time_axis && series_ix.is_none();
+    let stride = if series_ix.is_some() { MAX_SERIES } else { 1 };
+    let default_series_name = result.columns[y_ix].name.as_str();
+
     // First-appearance order for bands and series; duplicates average.
-    let mut bands: Vec<String> = Vec::new();
-    let mut band_ix: HashMap<String, usize> = HashMap::new();
+    // Borrow `&str` keys from `result.rows` and keep sums flat to avoid per-row
+    // String/Vec allocations before truncation or downsampling.
+    let mut bands: Vec<&str> = Vec::new();
+    let mut band_ix: HashMap<&str, usize> = HashMap::new();
     let mut series: Vec<String> = Vec::new();
-    let mut series_ix_of: HashMap<String, usize> = HashMap::new();
+    let mut series_ix_of: HashMap<&str, usize> = HashMap::new();
     let mut series_total = 0usize;
     let mut series_capped = false;
-    let mut sums: Vec<Vec<(f64, u32)>> = Vec::new();
-    for row in &result.rows {
-        let (Some(band), Some(value)) = (row.get(x_ix), row.get(y_ix)) else {
-            continue;
-        };
-        let Some(value) = parse_number(value) else {
-            continue;
-        };
-        let series_name = series_ix
-            .and_then(|ix| row.get(ix))
-            .cloned()
-            .unwrap_or_else(|| result.columns[y_ix].name.clone());
-        let s = match series_ix_of.get(&series_name) {
-            Some(&s) => s,
-            None => {
-                series_total += 1;
-                if series.len() >= MAX_SERIES {
-                    series_capped = true;
-                    continue;
+    let mut sums: Vec<(f64, u32)> = Vec::new();
+
+    if let Some(s_ix) = series_ix {
+        for row in &result.rows {
+            let (Some(band), Some(value)) = (row.get(x_ix), row.get(y_ix)) else {
+                continue;
+            };
+            let Some(value) = parse_number(value) else {
+                continue;
+            };
+            let series_name = row
+                .get(s_ix)
+                .map(String::as_str)
+                .unwrap_or(default_series_name);
+            let s = match series_ix_of.get(series_name) {
+                Some(&s) => s,
+                None => {
+                    series_total += 1;
+                    if series.len() >= MAX_SERIES {
+                        series_capped = true;
+                        continue;
+                    }
+                    let s = series.len();
+                    series_ix_of.insert(series_name, s);
+                    series.push(series_name.to_string());
+                    s
                 }
-                let s = series.len();
-                series_ix_of.insert(series_name.clone(), s);
-                series.push(series_name);
-                for column in sums.iter_mut() {
-                    column.push((0.0, 0));
+            };
+            let band_str = band.as_str();
+            let b = match band_ix.get(band_str) {
+                Some(&b) => b,
+                None => {
+                    let b = bands.len();
+                    band_ix.insert(band_str, b);
+                    bands.push(band_str);
+                    sums.resize((b + 1) * stride, (0.0, 0));
+                    b
                 }
-                s
+            };
+            let cell = &mut sums[b * stride + s];
+            cell.0 += value;
+            cell.1 += 1;
+        }
+    } else {
+        for row in &result.rows {
+            let (Some(band), Some(value)) = (row.get(x_ix), row.get(y_ix)) else {
+                continue;
+            };
+            let Some(value) = parse_number(value) else {
+                continue;
+            };
+            let band_str = band.as_str();
+            let b = match band_ix.get(band_str) {
+                Some(&b) => b,
+                None => {
+                    if bar_cap_early && bands.len() >= MAX_BARS {
+                        // Still track distinct band count for the notice without
+                        // allocating band/sum storage past the cap.
+                        band_ix.insert(band_str, usize::MAX);
+                        continue;
+                    }
+                    let b = bands.len();
+                    band_ix.insert(band_str, b);
+                    bands.push(band_str);
+                    sums.push((0.0, 0));
+                    b
+                }
+            };
+            if b != usize::MAX {
+                let cell = &mut sums[b];
+                cell.0 += value;
+                cell.1 += 1;
             }
-        };
-        let b = *band_ix.entry(band.clone()).or_insert_with(|| {
-            let b = bands.len();
-            bands.push(band.clone());
-            sums.push(vec![(0.0, 0); series.len()]);
-            b
-        });
-        let cell = &mut sums[b][s];
-        cell.0 += value;
-        cell.1 += 1;
+        }
     }
 
-    let default_series = result.columns[y_ix].name.clone();
     let series_names = if series_ix.is_some() {
         series
     } else {
         // No series column: one series named after y, even if no row parsed.
-        vec![default_series]
+        vec![default_series_name.to_string()]
     };
+    let n_series = series_names.len();
 
     let mut notices: Vec<String> = Vec::new();
     if series_capped {
@@ -520,90 +576,117 @@ pub(crate) fn prepare<R: std::borrow::Borrow<QueryResult>>(
             &[&MAX_SERIES.to_string(), &series_total.to_string()],
         ));
     }
-    let mut missing_cells = 0usize;
-    let mut points: Vec<PlotPoint> = bands
-        .iter()
-        .enumerate()
-        .map(|(ix, band)| {
-            let mut values = Vec::with_capacity(series_names.len());
-            let mut present = Vec::with_capacity(series_names.len());
-            for s in 0..series_names.len() {
-                match sums[ix].get(s) {
-                    Some(&(sum, count)) if count > 0 => {
-                        values.push(sum / count as f64);
-                        present.push(true);
-                    }
-                    _ => {
-                        values.push(0.0);
-                        present.push(false);
-                        missing_cells += 1;
-                    }
+    if n_series > 1 {
+        let mut missing_cells = 0usize;
+        for b in 0..bands.len() {
+            let row_sums = &sums[b * stride..b * stride + n_series];
+            for &(_, count) in row_sums {
+                if count == 0 {
+                    missing_cells += 1;
                 }
             }
-            PlotPoint {
-                band: SharedString::from(band.clone()),
+        }
+        if missing_cells > 0 {
+            notices.push(trf(
+                "dashboard.notice.zero_filled",
+                &[&missing_cells.to_string()],
+            ));
+        }
+    }
+
+    let build_points = |limit: usize| -> Vec<PlotPoint> {
+        let len = bands.len().min(limit);
+        let mut out = Vec::with_capacity(len);
+        for (ix, &band) in bands[..len].iter().enumerate() {
+            let mut values = Vec::with_capacity(n_series);
+            let mut present = Vec::with_capacity(n_series);
+            let base_ix = ix * stride;
+            for s in 0..n_series {
+                let (sum, count) = sums[base_ix + s];
+                if count > 0 {
+                    values.push(sum / count as f64);
+                    present.push(true);
+                } else {
+                    values.push(0.0);
+                    present.push(false);
+                }
+            }
+            out.push(PlotPoint {
+                band: SharedString::from(band.to_string()),
                 label: SharedString::new(""),
                 values,
                 present,
                 ix,
-            }
-        })
-        .collect();
-    if missing_cells > 0 && series_names.len() > 1 {
-        notices.push(trf(
-            "dashboard.notice.zero_filled",
-            &[&missing_cells.to_string()],
-        ));
-    }
-
-    let time_axis = result.columns[x_ix].kind == ColumnKind::Temporal;
-    if plot.kind == "bar" && time_axis {
-        if let Some(filled) = fill_missing_days(&points, series_names.len()) {
-            points = filled;
+            });
         }
-    }
+        out
+    };
 
-    let source_points = points.len();
-    if plot.kind == "pie" {
-        // Every band stays: the slices fold below, and a merged or dropped
-        // band would make the shares wrong.
+    let mut points: Vec<PlotPoint> = if plot.kind == "pie" {
+        build_points(bands.len())
     } else if plot.kind == "bar" {
-        if source_points > MAX_BARS {
-            points.truncate(MAX_BARS);
-            notices.push(trf(
-                "chart.notice.bars_capped",
-                &[&MAX_BARS.to_string(), &source_points.to_string()],
-            ));
+        if time_axis {
+            let mut pts = build_points(bands.len());
+            if let Some(filled) = fill_missing_days(&pts, n_series) {
+                pts = filled;
+            }
+            let source_points = pts.len();
+            if source_points > MAX_BARS {
+                pts.truncate(MAX_BARS);
+                notices.push(trf(
+                    "chart.notice.bars_capped",
+                    &[&MAX_BARS.to_string(), &source_points.to_string()],
+                ));
+            }
+            pts
+        } else {
+            let source_points = if bar_cap_early {
+                band_ix.len()
+            } else {
+                bands.len()
+            };
+            if source_points > MAX_BARS {
+                notices.push(trf(
+                    "chart.notice.bars_capped",
+                    &[&MAX_BARS.to_string(), &source_points.to_string()],
+                ));
+            }
+            build_points(MAX_BARS)
         }
-    } else if source_points > MAX_POINTS {
-        // All series share the x axis, so buckets are shared too; a bucket
-        // keeps its first point's band and index.
+    } else if bands.len() > MAX_POINTS {
+        // Downsample directly from flat sums before allocating `PlotPoint`s.
+        let source_points = bands.len();
         let bucket_size = source_points.div_ceil(MAX_POINTS);
-        let mut reduced: Vec<PlotPoint> = Vec::with_capacity(MAX_POINTS);
-        for chunk in points.chunks(bucket_size) {
-            let first = &chunk[0];
-            let mut sums = vec![(0.0f64, 0u32); series_names.len()];
-            for point in chunk {
-                for (s, slot) in sums.iter_mut().enumerate() {
-                    if point.present[s] {
-                        slot.0 += point.values[s];
-                        slot.1 += 1;
+        let mut reduced = Vec::with_capacity(MAX_POINTS);
+        let mut bucket_sums = vec![(0.0f64, 0u32); n_series];
+        let mut start = 0usize;
+        while start < source_points {
+            let end = (start + bucket_size).min(source_points);
+            bucket_sums.fill((0.0, 0));
+            for b in start..end {
+                let base_ix = b * stride;
+                for s in 0..n_series {
+                    let (sum, count) = sums[base_ix + s];
+                    if count > 0 {
+                        bucket_sums[s].0 += sum / count as f64;
+                        bucket_sums[s].1 += 1;
                     }
                 }
             }
-            let mut values = Vec::with_capacity(sums.len());
-            let mut present = Vec::with_capacity(sums.len());
-            for (sum, count) in sums {
+            let mut values = Vec::with_capacity(n_series);
+            let mut present = Vec::with_capacity(n_series);
+            for &(sum, count) in &bucket_sums {
                 values.push(if count > 0 { sum / count as f64 } else { 0.0 });
                 present.push(count > 0);
             }
             reduced.push(PlotPoint {
-                band: first.band.clone(),
+                band: SharedString::from(bands[start].to_string()),
                 label: SharedString::new(""),
                 values,
                 present,
-                ix: first.ix,
+                ix: start,
             });
+            start = end;
         }
         let per_point = source_points.div_ceil(reduced.len().max(1));
         notices.push(trf(
@@ -614,8 +697,10 @@ pub(crate) fn prepare<R: std::borrow::Borrow<QueryResult>>(
                 &per_point.to_string(),
             ],
         ));
-        points = reduced;
-    }
+        reduced
+    } else {
+        build_points(bands.len())
+    };
 
     // Labels render once, here, rather than on every frame. A band no series
     // has — a day the query skipped — says nothing, not zero.
@@ -783,13 +868,7 @@ fn group_thousands(cell: &str) -> String {
         Some(frac) => round_fraction(int, frac),
         None => (int.to_string(), String::new()),
     };
-    let mut grouped = String::with_capacity(int.len() + int.len() / 3);
-    for (ix, ch) in int.chars().enumerate() {
-        if ix > 0 && (int.len() - ix) % 3 == 0 {
-            grouped.push(',');
-        }
-        grouped.push(ch);
-    }
+    let grouped = super::format::insert_commas(&int);
     if frac.is_empty() {
         format!("{sign}{grouped}")
     } else {
@@ -812,12 +891,29 @@ fn round_fraction(int: &str, frac: &str) -> (String, String) {
     } else {
         2
     };
-    let Ok(value) = format!("{int}.{frac}").parse::<f64>() else {
-        return (int.to_string(), frac.to_string());
+    let (kept, discarded) = frac.split_at(places);
+    let mut digits = format!("{int}{kept}").into_bytes();
+    // Round decimal ties to even, preserving every integer digit through the carry.
+    let round_up = match discarded.as_bytes().split_first() {
+        Some((&b'5', tail)) => tail.iter().any(|&d| d != b'0') || digits[digits.len() - 1] % 2 == 1,
+        Some((&first, _)) => first > b'5',
+        None => false,
     };
-    let rounded = format!("{value:.places$}");
-    let (int, frac) = rounded.split_once('.').unwrap_or((&rounded, ""));
-    (int.to_string(), frac.trim_end_matches('0').to_string())
+    if round_up {
+        if let Some(i) = digits.iter().rposition(|&digit| digit < b'9') {
+            digits[i] += 1;
+            digits[i + 1..].fill(b'0');
+        } else {
+            digits.fill(b'0');
+            digits.insert(0, b'1');
+        }
+    }
+    let rounded = String::from_utf8(digits).expect("decimal digits are ASCII");
+    let (whole, fraction) = rounded.split_at(rounded.len() - places);
+    (
+        whole.to_string(),
+        fraction.trim_end_matches('0').to_string(),
+    )
 }
 
 /// Why a `map` with no `lat` or `lng` has nothing to place.
@@ -1460,6 +1556,16 @@ mod tests {
         assert_eq!(group_thousands("1234567.891"), "1,234,567.89");
         // A float's noise is rounded away; a decimal's own digits are kept.
         assert_eq!(group_thousands("11439704.020000005"), "11,439,704.02");
+        assert_eq!(
+            group_thousands("10000000000000001.001"),
+            "10,000,000,000,000,001"
+        );
+        assert_eq!(
+            group_thousands("-99999999999999999.995"),
+            "-100,000,000,000,000,000"
+        );
+        assert_eq!(group_thousands("1.125"), "1.12");
+        assert_eq!(group_thousands("1.12501"), "1.13");
         assert_eq!(group_thousands("12.50"), "12.50");
         assert_eq!(group_thousands("79455942.0"), "79,455,942");
         assert!(is_year_column("year") && is_year_column("Fiscal_Year"));

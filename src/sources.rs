@@ -1,9 +1,4 @@
-//! Resolving the paths DuckLocal is asked to open: command-line arguments,
-//! picker results, and files dropped on the window.
-//!
-//! A path can mean three things — a data file to attach as a view, a directory
-//! whose data files are all attached, or a database file to open. Expansion
-//! walks the filesystem, so callers run it off the UI thread.
+//! Resolve CLI, picker, and dropped paths into database targets and data files.
 
 use std::collections::BTreeSet;
 use std::path::{Component, Path, PathBuf};
@@ -11,25 +6,16 @@ use std::path::{Component, Path, PathBuf};
 use crate::db::{self, expand_tilde};
 use crate::i18n::trf;
 
-/// How many data files one request may attach. A directory chosen by mistake
-/// (a home directory, a repository root) can hold thousands of matching files;
-/// attaching them all would tie up the connection for minutes.
 pub const MAX_FILES: usize = 256;
 
-/// What a set of requested paths resolved to.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Sources {
-    /// Database file to open; `None` means the request named data files only.
     pub database: Option<String>,
-    /// Data files to attach as views, in attachment order.
     pub files: Vec<String>,
-    /// Paths that could not be used, each with a message for the user.
     pub problems: Vec<String>,
-    /// Set when `files` was cut off at [`MAX_FILES`].
     pub truncated: bool,
 }
 
-/// Resolve every requested path, in the order given.
 pub fn resolve(paths: &[String]) -> Sources {
     let mut sources = Sources::default();
     let mut seen = BTreeSet::new();
@@ -57,88 +43,74 @@ pub fn resolve_dialog_path(raw: &str) -> Sources {
 
 fn resolve_one(raw: &str, sources: &mut Sources, seen: &mut BTreeSet<String>) {
     let path = expand_tilde(raw);
-
-    if is_pattern(&path) {
-        let matches = glob(&path);
-        if matches.is_empty() {
-            sources.problems.push(trf("error.glob_no_match", &[&path]));
-        }
-        for file in matches {
-            add_file(file, sources, seen);
-        }
-        return;
-    }
-
-    match std::fs::metadata(&path) {
-        Ok(meta) if meta.is_dir() => {
-            let mut found = Vec::new();
-            collect_data_files(Path::new(&path), &mut found);
-            if found.is_empty() {
-                sources.problems.push(trf("error.no_data_files", &[&path]));
+    let (files, empty_key) = if is_pattern(&path) {
+        (glob(&path), "error.glob_no_match")
+    } else {
+        match std::fs::metadata(&path) {
+            Ok(meta) if meta.is_dir() => {
+                let mut found = Vec::new();
+                collect_data_files(Path::new(&path), &mut found);
+                (found, "error.no_data_files")
             }
-            for file in found {
-                add_file(file, sources, seen);
-            }
-        }
-        // A file that is not a data file is a database to open: one the user
-        // named, and one this app already creates with an extension it does
-        // not recognise as data.
-        Ok(_) => {
-            if db::is_data_file(&path) {
-                add_file(path, sources, seen);
-            } else {
-                sources.database = Some(path);
-            }
-        }
-        Err(_) => sources.problems.push(trf("error.file_not_found", &[&path])),
-    }
-}
-
-/// Order paths the way a person reads a folder: runs of digits by their value,
-/// so `day2.csv` comes before `day10.csv`, and letters without regard to
-/// case. The plain order breaks what that leaves tied, so the order is total.
-fn natural_cmp(a: &Path, b: &Path) -> std::cmp::Ordering {
-    let (a, b) = (a.to_string_lossy(), b.to_string_lossy());
-    let (mut x, mut y) = (a.chars().peekable(), b.chars().peekable());
-    loop {
-        match (x.peek().copied(), y.peek().copied()) {
-            (None, None) => return a.cmp(&b),
-            (None, Some(_)) => return std::cmp::Ordering::Less,
-            (Some(_), None) => return std::cmp::Ordering::Greater,
-            (Some(c), Some(d)) if c.is_ascii_digit() && d.is_ascii_digit() => {
-                let run = |chars: &mut std::iter::Peekable<std::str::Chars>| {
-                    let mut digits = String::new();
-                    while let Some(c) = chars.next_if(char::is_ascii_digit) {
-                        digits.push(c);
+            Ok(_) if db::is_data_file(&path) => return add_file(path, sources, seen),
+            Ok(_) => {
+                if let Some(first) = &sources.database {
+                    if std::fs::canonicalize(first).ok() != std::fs::canonicalize(&path).ok() {
+                        sources
+                            .problems
+                            .push(trf("error.multiple_databases", &[first, &path]));
                     }
-                    digits
-                };
-                let (m, n) = (run(&mut x), run(&mut y));
-                let (m, n) = (m.trim_start_matches('0'), n.trim_start_matches('0'));
-                let order = m.len().cmp(&n.len()).then_with(|| m.cmp(n));
-                if order.is_ne() {
-                    return order;
+                } else {
+                    sources.database = Some(path);
                 }
+                return;
             }
-            (Some(c), Some(d)) => {
-                let order = c.to_lowercase().cmp(d.to_lowercase());
-                if order.is_ne() {
-                    return order;
-                }
-                x.next();
-                y.next();
+            Err(_) => {
+                sources.problems.push(trf("error.file_not_found", &[&path]));
+                return;
             }
         }
+    };
+    if files.is_empty() {
+        sources.problems.push(trf(empty_key, &[&path]));
+    }
+    for file in files {
+        add_file(file, sources, seen);
     }
 }
 
-/// Collect the data files under `dir`, recursively, in a deterministic order.
-/// Hidden entries are skipped, and so are symlinks: a link back up the tree
-/// would not terminate, and the linked-to directory is normally walked where
-/// it actually lives.
-fn collect_data_files(dir: &Path, out: &mut Vec<String>) {
+/// Natural reading order: digit runs by numeric value, letters case-insensitively, plain tiebreak.
+fn natural_cmp(a: &Path, b: &Path) -> std::cmp::Ordering {
+    fn take_digits<'a>(s: &mut &'a str) -> &'a str {
+        let n = s.bytes().take_while(u8::is_ascii_digit).count();
+        let (head, rest) = s.split_at(n);
+        *s = rest;
+        head.trim_start_matches('0')
+    }
+    let (a, b) = (a.to_string_lossy(), b.to_string_lossy());
+    let (mut x, mut y) = (a.as_ref(), b.as_ref());
+    while let (Some(c), Some(d)) = (x.chars().next(), y.chars().next()) {
+        if c.is_ascii_digit() && d.is_ascii_digit() {
+            let (m, n) = (take_digits(&mut x), take_digits(&mut y));
+            let order = m.len().cmp(&n.len()).then_with(|| m.cmp(n));
+            if order.is_ne() {
+                return order;
+            }
+        } else {
+            let order = c.to_lowercase().cmp(d.to_lowercase());
+            if order.is_ne() {
+                return order;
+            }
+            x = &x[c.len_utf8()..];
+            y = &y[d.len_utf8()..];
+        }
+    }
+    x.len().cmp(&y.len()).then_with(|| a.cmp(&b))
+}
+
+fn sorted_entries(dir: &Path) -> Vec<PathBuf> {
     let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
+        return Vec::new();
     };
     let mut paths: Vec<PathBuf> = entries
         .flatten()
@@ -146,8 +118,12 @@ fn collect_data_files(dir: &Path, out: &mut Vec<String>) {
         .filter(|path| !is_hidden(path))
         .collect();
     paths.sort_by(|a, b| natural_cmp(a, b));
+    paths
+}
 
-    for path in paths {
+/// Collect data files recursively, skipping hidden entries and symlinks (avoids cycles).
+fn collect_data_files(dir: &Path, out: &mut Vec<String>) {
+    for path in sorted_entries(dir) {
         let Ok(file_type) = std::fs::symlink_metadata(&path).map(|meta| meta.file_type()) else {
             continue;
         };
@@ -170,10 +146,7 @@ pub fn canonical_file_path(path: &str) -> std::io::Result<String> {
         .map(|path| strip_verbatim(&path.to_string_lossy()).to_string())
 }
 
-/// Windows' `canonicalize` answers with a verbatim path (`\\?\C:\data\x.csv`).
-/// Its `?` would read as a pattern on the next open, and the prefix is noise in
-/// the sidebar, so drop it: `\\?\C:\…` becomes `C:\…` and `\\?\UNC\host\…`
-/// becomes `\\host\…`. Elsewhere the path passes through unchanged.
+/// Drop Windows verbatim prefixes (`\\?\C:\…`, `\\?\UNC\host\…`) whose `?` looks like a glob.
 fn strip_verbatim(path: &str) -> std::borrow::Cow<'_, str> {
     if let Some(unc) = path.strip_prefix(r"\\?\UNC\") {
         return format!(r"\\{unc}").into();
@@ -184,14 +157,10 @@ fn strip_verbatim(path: &str) -> std::borrow::Cow<'_, str> {
     }
 }
 
-/// Add one file to the request, ignoring repeats and everything past the cap.
 fn add_file(path: String, sources: &mut Sources, seen: &mut BTreeSet<String>) {
-    let path = match canonical_file_path(&path) {
-        Ok(path) => path,
-        Err(_) => {
-            sources.problems.push(trf("error.file_not_found", &[&path]));
-            return;
-        }
+    let Ok(path) = canonical_file_path(&path) else {
+        sources.problems.push(trf("error.file_not_found", &[&path]));
+        return;
     };
     if !seen.insert(path.clone()) {
         return;
@@ -203,55 +172,36 @@ fn add_file(path: String, sources: &mut Sources, seen: &mut BTreeSet<String>) {
     sources.files.push(path);
 }
 
-/// Whether `path` is a pattern to expand here. Only `*` and `?` are patterns;
-/// the shell normally expands them before DuckLocal starts, so this matters
-/// for the quoted form (`ducklocal './data/*.csv'`) and for dropped paths.
 pub(crate) fn is_pattern(path: &str) -> bool {
     path.contains('*') || path.contains('?')
 }
 
-/// Expand a pattern in every path component against the filesystem.
 fn glob(pattern: &str) -> Vec<String> {
     let path = Path::new(pattern);
-    // The fixed start of the path: `/`, or on Windows a drive or share and its
-    // root (`C:\`, `\\host\share\`). Patterns only ever come after it.
     let root: PathBuf = path
         .components()
         .take_while(|c| matches!(c, Component::Prefix(_) | Component::RootDir))
         .collect();
-    let mut dirs: Vec<PathBuf> = if root.as_os_str().is_empty() {
-        vec![PathBuf::from(".")]
+    let mut dirs = vec![if root.as_os_str().is_empty() {
+        PathBuf::from(".")
     } else {
-        vec![root]
-    };
+        root
+    }];
 
     for component in path.components() {
         let part = match component {
             Component::Prefix(_) | Component::CurDir | Component::RootDir => continue,
-            // `..` is a location, not a pattern: follow it literally.
             Component::ParentDir => "..".to_string(),
             Component::Normal(name) => name.to_string_lossy().to_string(),
         };
-
         let mut next = Vec::new();
         if is_pattern(&part) {
             for dir in &dirs {
-                let Ok(entries) = std::fs::read_dir(dir) else {
-                    continue;
-                };
-                let mut matches: Vec<PathBuf> = entries
-                    .flatten()
-                    .map(|entry| entry.path())
-                    .filter(|path| {
-                        !is_hidden(path)
-                            && path
-                                .file_name()
-                                .and_then(|name| name.to_str())
-                                .is_some_and(|name| match_pattern(&part, name))
-                    })
-                    .collect();
-                matches.sort_by(|a, b| natural_cmp(a, b));
-                next.extend(matches);
+                next.extend(sorted_entries(dir).into_iter().filter(|p| {
+                    p.file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|n| match_pattern(&part, n))
+                }));
             }
         } else {
             next.extend(dirs.iter().map(|dir| dir.join(&part)));
@@ -260,22 +210,15 @@ fn glob(pattern: &str) -> Vec<String> {
     }
 
     dirs.into_iter()
-        .filter(|path| path.is_file())
+        .filter(|path| path.is_file() && db::is_data_file(&path.to_string_lossy()))
         .map(|path| path.to_string_lossy().to_string())
         .collect()
 }
 
-/// Match one path component against a `*` / `?` pattern: `*` stands for any
-/// run of characters, `?` for exactly one. There is no escape character.
 fn match_pattern(pattern: &str, name: &str) -> bool {
     let pattern: Vec<char> = pattern.chars().collect();
     let name: Vec<char> = name.chars().collect();
-    let (mut p, mut n) = (0, 0);
-    // Last `*` seen, and the name position it was matched at, so a partial
-    // match can be extended instead of restarted.
-    let mut star = None;
-    let mut resume = 0;
-
+    let (mut p, mut n, mut star, mut resume) = (0, 0, None, 0);
     while n < name.len() {
         if p < pattern.len() && (pattern[p] == '?' || pattern[p] == name[n]) {
             p += 1;
@@ -292,7 +235,6 @@ fn match_pattern(pattern: &str, name: &str) -> bool {
             return false;
         }
     }
-
     pattern[p..].iter().all(|c| *c == '*')
 }
 

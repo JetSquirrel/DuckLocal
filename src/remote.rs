@@ -1,30 +1,11 @@
-//! `ducklocal open`: hand the window that is already running something to
-//! show — SQL in a new query tab, a `.dash` spec, data files.
-//!
-//! The window listens on a loopback port and writes the port, with a random
-//! token, to an endpoint file in the app data directory that only this user
-//! can read. The command reads that file, connects, and sends one JSON line;
-//! the window queues the request for the root view to open (app.rs), the way
-//! Finder's opens are queued. Loopback TCP rather than a Unix socket so the
-//! three platforms share one path; the token is what keeps another user on
-//! the machine, or a web page aiming requests at localhost, out.
-//!
-//! What opens runs in the window's session — its connection, its attached
-//! data, its history — which is the point: an agent's work lands where a
-//! person can see it and carry on.
-//!
-//! `ducklocal open --state` is the other direction on the same channel: what the
-//! window shows now — its tabs, each query's SQL and result, each
-//! dashboard's picks — so an agent can pick up where the person left off.
-//! The listener thread cannot read the UI, so it parks the question with a
-//! channel to answer on, and the window's poll (app.rs) answers it from the
-//! UI thread.
+//! `ducklocal open`: send open/state/presence requests to a running window over loopback TCP
+//! authenticated by a per-user random token in `<data_dir>/gui-endpoint.json`.
 
 use std::io::{Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{mpsc, Arc, Mutex, PoisonError};
+use std::sync::{mpsc, Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -69,71 +50,31 @@ the active one's place among them (null when it is not one of them), and
 database and attached are reported as always.
 ";
 
+const fn flag(name: &'static str, takes_value: bool) -> FlagSpec {
+    FlagSpec { name, takes_value }
+}
+
 const OPEN_SPEC: &[FlagSpec] = &[
-    FlagSpec {
-        name: "--sql",
-        takes_value: true,
-    },
-    FlagSpec {
-        name: "--sql-file",
-        takes_value: true,
-    },
-    FlagSpec {
-        name: "--title",
-        takes_value: true,
-    },
-    FlagSpec {
-        name: "--run",
-        takes_value: false,
-    },
-    FlagSpec {
-        name: "--no-launch",
-        takes_value: false,
-    },
-    FlagSpec {
-        name: "--state",
-        takes_value: false,
-    },
-    FlagSpec {
-        name: "--active",
-        takes_value: false,
-    },
+    flag("--sql", true),
+    flag("--sql-file", true),
+    flag("--title", true),
+    flag("--run", false),
+    flag("--no-launch", false),
+    flag("--state", false),
+    flag("--active", false),
 ];
 
-/// The endpoint file, next to the history store.
 const ENDPOINT_FILE: &str = "gui-endpoint.json";
-
-/// The first rows a query tab's state carries: enough to see what the person
-/// is looking at, not a copy of the result.
 pub(crate) const STATE_PREVIEW_ROWS: usize = 20;
-
-/// How long the listener waits for the window to answer a state request.
 const STATE_TIMEOUT: Duration = Duration::from_secs(5);
-
-/// Largest request line the window reads: SQL files are small, and a line
-/// with no end should not grow without bound.
-const MAX_REQUEST_BYTES: u64 = 16 * 1024 * 1024;
-
-/// Largest reply line a CLI client reads from the window.
-const MAX_REPLY_BYTES: u64 = 16 * 1024 * 1024;
-
-/// Total wall-clock deadline to receive one request line from a peer.
+const MAX_LINE_BYTES: u64 = 16 * 1024 * 1024;
 const REQUEST_READ_TIMEOUT: Duration = Duration::from_secs(5);
-
-/// Cap on simultaneous connection handler threads so slow or stalled clients
-/// cannot block other callers or exhaust thread limits.
 const MAX_CONCURRENT_CONNECTIONS: usize = 16;
-
-/// How long a presence update waits on the window: it answers at once, and
-/// an agent's command must never stall on the courtesy.
-/// A listening loopback port accepts in well under a millisecond; Windows
-/// takes seconds to give up on one nothing listens on.
+const DEFAULT_REPLY_TIMEOUT: Duration = Duration::from_secs(10);
+/// Short timeout for best-effort presence updates (Windows takes seconds on closed loopback ports).
 const NOTIFY_TIMEOUT: Duration = Duration::from_millis(150);
-
-/// How long a started window gets to begin listening.
 const LAUNCH_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// Where a running window can be reached.
 #[derive(Debug, Serialize, Deserialize)]
 struct Endpoint {
     port: u16,
@@ -141,8 +82,6 @@ struct Endpoint {
     pid: u32,
 }
 
-/// What the window is asked to open. Paths are absolute: the window's
-/// working directory is not the command's.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Request {
     #[serde(default)]
@@ -158,42 +97,31 @@ pub(crate) struct Request {
 #[derive(Serialize, Deserialize)]
 struct Envelope {
     token: String,
-    /// Something to open; absent when the envelope asks for the state.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     request: Option<Request>,
-    /// Ask what the window shows instead of opening anything.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     state: bool,
-    /// What an agent is doing to a dashboard, for the window to show.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     presence: Option<crate::spec::presence::Update>,
 }
 
-/// What an accepted envelope asks for.
-enum Incoming {
-    Open(Request),
-    State,
-    Presence(crate::spec::presence::Update),
-}
-
-/// Requests the listener accepted, for the root view to drain.
 static PENDING: Mutex<Vec<Request>> = Mutex::new(Vec::new());
-
-/// Take every request accepted since the last call.
-pub(crate) fn take_pending() -> Vec<Request> {
-    std::mem::take(&mut *PENDING.lock().unwrap_or_else(PoisonError::into_inner))
-}
-
-/// Presence updates the listener accepted, for the root view to drain.
 static PRESENCE: Mutex<Vec<crate::spec::presence::Update>> = Mutex::new(Vec::new());
+static NO_WINDOW: AtomicBool = AtomicBool::new(false);
+static STATE_WAITERS: Mutex<Vec<mpsc::Sender<Value>>> = Mutex::new(Vec::new());
 
-/// Take every presence update accepted since the last call.
-pub(crate) fn take_presence() -> Vec<crate::spec::presence::Update> {
-    std::mem::take(&mut *PRESENCE.lock().unwrap_or_else(PoisonError::into_inner))
+fn lock_unpoison<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// Tell the running window what an agent is doing, without starting one or
-/// waiting long on it. Whether a window took it.
+pub(crate) fn take_pending() -> Vec<Request> {
+    std::mem::take(&mut *lock_unpoison(&PENDING))
+}
+
+pub(crate) fn take_presence() -> Vec<crate::spec::presence::Update> {
+    std::mem::take(&mut *lock_unpoison(&PRESENCE))
+}
+
 pub(crate) fn notify(update: &crate::spec::presence::Update) -> bool {
     let Some(dir) = data_dir() else {
         NO_WINDOW.store(true, Ordering::Relaxed);
@@ -203,10 +131,8 @@ pub(crate) fn notify(update: &crate::spec::presence::Update) -> bool {
 }
 
 fn notify_in(dir: &Path, update: &crate::spec::presence::Update, no_window: &AtomicBool) -> bool {
-    // A command sends several (`check` one per query): once no window is
-    // listening, none will for the rest of this process, and each try would
-    // cost a connect timeout against an endpoint a closed window left behind.
-    // Transient timeouts against a live listener do not latch `no_window`.
+    // Latch `no_window` once no listener exists so repeated notifications don't pay connect timeouts;
+    // transient timeouts against a live listener do not latch.
     if no_window.load(Ordering::Relaxed) {
         return false;
     }
@@ -220,55 +146,34 @@ fn notify_in(dir: &Path, update: &crate::spec::presence::Update, no_window: &Ato
     }
 }
 
-/// No window took a presence update from this process.
-static NO_WINDOW: AtomicBool = AtomicBool::new(false);
-
-/// State requests waiting for the window, each with where to send it.
-static STATE_WAITERS: Mutex<Vec<mpsc::Sender<Value>>> = Mutex::new(Vec::new());
-
-/// Whether a `ducklocal open --state` is waiting for the window to answer.
 pub(crate) fn state_wanted() -> bool {
-    !STATE_WAITERS
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .is_empty()
+    !lock_unpoison(&STATE_WAITERS).is_empty()
 }
 
-/// Answer every waiting state request with `state`.
 pub(crate) fn answer_state(state: Value) {
-    let waiters =
-        std::mem::take(&mut *STATE_WAITERS.lock().unwrap_or_else(PoisonError::into_inner));
-    for waiter in waiters {
-        // A caller that gave up has dropped its receiver; nothing to do.
+    for waiter in std::mem::take(&mut *lock_unpoison(&STATE_WAITERS)) {
         let _ = waiter.send(state.clone());
     }
 }
 
-/// Park a state request for the window's poll and wait for its answer.
 fn ask_window_for_state() -> Result<Value, String> {
     let (sender, receiver) = mpsc::channel();
-    STATE_WAITERS
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .push(sender);
+    lock_unpoison(&STATE_WAITERS).push(sender);
     receiver
         .recv_timeout(STATE_TIMEOUT)
         .map_err(|_| "the window did not answer within 5s".to_string())
 }
 
+#[cfg(test)]
 fn resolve_data_dir(override_dir: Option<std::ffi::OsString>) -> Option<PathBuf> {
-    if let Some(dir) = override_dir.filter(|v| !v.is_empty()) {
-        return Some(PathBuf::from(dir));
-    }
-    directories::ProjectDirs::from("", "", "DuckLocal").map(|dirs| dirs.data_dir().to_path_buf())
+    crate::history::resolve_data_dir(override_dir).ok()
 }
 
 fn data_dir() -> Option<PathBuf> {
-    resolve_data_dir(std::env::var_os("DUCKLOCAL_DATA_DIR"))
+    crate::history::data_dir().ok()
 }
 
-/// Start listening for `ducklocal open`, on a thread of its own. A window
-/// that cannot listen still works; the command then says none is running.
+/// Start listening for `ducklocal open` on a background thread.
 pub(crate) fn serve() {
     let Some(dir) = data_dir() else {
         tracing::warn!("no app data directory; `ducklocal open` cannot reach this window");
@@ -281,12 +186,7 @@ pub(crate) fn serve() {
                 .spawn(move || {
                     accept_loop(
                         listener,
-                        |request| {
-                            PENDING
-                                .lock()
-                                .unwrap_or_else(PoisonError::into_inner)
-                                .push(request);
-                        },
+                        |request| lock_unpoison(&PENDING).push(request),
                         ask_window_for_state,
                     )
                 })
@@ -296,20 +196,18 @@ pub(crate) fn serve() {
     }
 }
 
-/// Bind a loopback port and publish it, with a fresh token, in `dir`.
+/// Bind a loopback port and atomically publish it with a random token in `dir` (0600 on Unix).
 fn listen(dir: &Path) -> anyhow::Result<(TcpListener, String)> {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
     let mut bytes = [0u8; 32];
     getrandom::fill(&mut bytes).map_err(|e| anyhow::anyhow!("no randomness for a token: {e}"))?;
-    let token: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
+    let token: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
     let endpoint = Endpoint {
         port: listener.local_addr()?.port(),
         token: token.clone(),
         pid: std::process::id(),
     };
     std::fs::create_dir_all(dir)?;
-    // Written whole and renamed into place, so a command never reads half an
-    // endpoint; created owner-only, so the token is this user's alone.
     let temporary = dir.join(format!("{ENDPOINT_FILE}.{}", std::process::id()));
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create(true).truncate(true);
@@ -346,10 +244,12 @@ fn accept_loop(
             let _ = writeln!(stream, "{reply}").and_then(|_| stream.flush());
             continue;
         }
-        let token = Arc::clone(&token);
-        let accept = Arc::clone(&accept);
-        let state = Arc::clone(&state);
-        let active_guard = Arc::clone(&active);
+        let (token, accept, state, active_guard) = (
+            Arc::clone(&token),
+            Arc::clone(&accept),
+            Arc::clone(&state),
+            Arc::clone(&active),
+        );
         let spawned = std::thread::Builder::new()
             .name("ducklocal-open-conn".into())
             .spawn(move || {
@@ -361,21 +261,23 @@ fn accept_loop(
                 }
                 let _release = Release(active_guard);
                 let reply = match receive(&stream, &token) {
-                    Ok(Incoming::Open(request)) => {
-                        accept.lock().unwrap_or_else(PoisonError::into_inner)(request);
-                        json!({"ok": true})
-                    }
-                    Ok(Incoming::State) => match state() {
-                        Ok(state) => json!({"ok": true, "state": state}),
-                        Err(message) => json!({"error": message, "kind": "timeout"}),
+                    Ok(env) => match (env.state, env.request, env.presence) {
+                        (false, Some(request), None) => {
+                            lock_unpoison(&accept)(request);
+                            json!({"ok": true})
+                        }
+                        (true, None, None) => match state() {
+                            Ok(state) => json!({"ok": true, "state": state}),
+                            Err(message) => json!({"error": message, "kind": "timeout"}),
+                        },
+                        (false, None, Some(update)) => {
+                            lock_unpoison(&PRESENCE).push(update);
+                            json!({"ok": true})
+                        }
+                        _ => json!({
+                            "error": "malformed request: ask for the state, send something to open, or a presence"
+                        }),
                     },
-                    Ok(Incoming::Presence(update)) => {
-                        PRESENCE
-                            .lock()
-                            .unwrap_or_else(PoisonError::into_inner)
-                            .push(update);
-                        json!({"ok": true})
-                    }
                     Err(message) => json!({"error": message}),
                 };
                 let _ = writeln!(stream, "{reply}").and_then(|_| stream.flush());
@@ -393,10 +295,15 @@ enum LineError {
     InvalidUtf8,
 }
 
-/// Read one `\n`-terminated UTF-8 line from `stream` within a total wall-clock
-/// `timeout` and at most `max_bytes` bytes. Using a single total deadline
-/// prevents a peer from holding a slot indefinitely by trickling bytes faster
-/// than the per-syscall read timeout.
+fn is_io_timeout(err: &std::io::Error) -> bool {
+    matches!(
+        err.kind(),
+        std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+    )
+}
+
+/// Read one `\n`-terminated UTF-8 line within a single total wall-clock `timeout` and `max_bytes` cap
+/// so slow-drip peers cannot hold a slot indefinitely.
 fn read_bounded_line(
     mut stream: &TcpStream,
     max_bytes: u64,
@@ -417,27 +324,19 @@ fn read_bounded_line(
         match stream.read(&mut chunk[..limit]) {
             Ok(0) => break,
             Ok(n) => {
-                if let Some(nl) = chunk[..n].iter().position(|&b| b == b'\n') {
-                    if bytes.len() + nl + 1 > max_bytes {
-                        return Err(LineError::TooLarge);
-                    }
-                    bytes.extend_from_slice(&chunk[..=nl]);
-                    break;
-                }
-                if bytes.len() + n > max_bytes {
+                let slice = &chunk[..n];
+                let nl = slice.iter().position(|&b| b == b'\n');
+                let take = nl.map_or(n, |ix| ix + 1);
+                if bytes.len() + take > max_bytes {
                     return Err(LineError::TooLarge);
                 }
-                bytes.extend_from_slice(&chunk[..n]);
+                bytes.extend_from_slice(&slice[..take]);
+                if nl.is_some() {
+                    break;
+                }
             }
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(e)
-                if matches!(
-                    e.kind(),
-                    std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
-                ) =>
-            {
-                return Err(LineError::TimedOut);
-            }
+            Err(e) if is_io_timeout(&e) => return Err(LineError::TimedOut),
             Err(e) => return Err(LineError::Io(e)),
         }
     }
@@ -445,59 +344,49 @@ fn read_bounded_line(
     String::from_utf8(bytes).map_err(|_| LineError::InvalidUtf8)
 }
 
-fn receive(stream: &TcpStream, token: &str) -> Result<Incoming, String> {
+fn receive(stream: &TcpStream, token: &str) -> Result<Envelope, String> {
     let _ = stream.set_write_timeout(Some(REQUEST_READ_TIMEOUT));
-    let line = read_bounded_line(stream, MAX_REQUEST_BYTES, REQUEST_READ_TIMEOUT).map_err(|e| {
-        match e {
-            LineError::TimedOut => "reading the request: timed out".to_string(),
-            LineError::TooLarge => "reading the request: request too large".to_string(),
-            LineError::InvalidUtf8 => "reading the request: invalid UTF-8".to_string(),
-            LineError::Io(err) => format!("reading the request: {err}"),
-        }
+    let line = read_bounded_line(stream, MAX_LINE_BYTES, REQUEST_READ_TIMEOUT).map_err(|e| {
+        let reason = match e {
+            LineError::TimedOut => "timed out".into(),
+            LineError::TooLarge => "request too large".into(),
+            LineError::InvalidUtf8 => "invalid UTF-8".into(),
+            LineError::Io(err) => err.to_string(),
+        };
+        format!("reading the request: {reason}")
     })?;
     let envelope: Envelope =
         serde_json::from_str(&line).map_err(|e| format!("malformed request: {e}"))?;
     if envelope.token != token {
         return Err("wrong token".into());
     }
-    match (envelope.state, envelope.request, envelope.presence) {
-        (true, None, None) => Ok(Incoming::State),
-        (false, Some(request), None) => Ok(Incoming::Open(request)),
-        (false, None, Some(update)) => Ok(Incoming::Presence(update)),
-        _ => Err(
-            "malformed request: ask for the state, send something to open, or a presence".into(),
-        ),
-    }
+    Ok(envelope)
 }
 
-/// Why a request did not reach a window.
 #[derive(Debug)]
 enum Unreachable {
-    /// No endpoint, or nothing listening at it: no window is running.
     NotRunning,
-    /// Something answered and refused, or spoke another protocol.
     Refused(String),
-    /// The window took the request but did not answer in time.
     Timeout(String),
 }
 
-/// Send `request` to the window whose endpoint is in `dir`.
 fn deliver(dir: &Path, request: &Request) -> Result<(), Unreachable> {
-    exchange(dir, Some(request.clone()), false).map(|_| ())
+    exchange_with(
+        dir,
+        Some(request.clone()),
+        false,
+        None,
+        DEFAULT_REPLY_TIMEOUT,
+    )
+    .map(|_| ())
 }
 
-/// Ask the window whose endpoint is in `dir` what it shows.
 fn fetch_state(dir: &Path) -> Result<Value, Unreachable> {
-    let mut reply = exchange(dir, None, true)?;
+    let mut reply = exchange_with(dir, None, true, None, DEFAULT_REPLY_TIMEOUT)?;
     reply
         .get_mut("state")
         .map(Value::take)
         .ok_or_else(|| Unreachable::Refused("the window answered without its state".into()))
-}
-
-/// One envelope out, one reply line back.
-fn exchange(dir: &Path, request: Option<Request>, state: bool) -> Result<Value, Unreachable> {
-    exchange_with(dir, request, state, None, Duration::from_secs(10))
 }
 
 fn exchange_with(
@@ -511,8 +400,7 @@ fn exchange_with(
         std::fs::read_to_string(dir.join(ENDPOINT_FILE)).map_err(|_| Unreachable::NotRunning)?;
     let endpoint: Endpoint = serde_json::from_str(&text).map_err(|_| Unreachable::NotRunning)?;
     let address = SocketAddr::from((Ipv4Addr::LOCALHOST, endpoint.port));
-    // A window that quit leaves its endpoint behind; a refused connection is
-    // how that reads, and it means the same as no file at all.
+    // A stale endpoint file produces a refused connect, which means the same as no window.
     let mut stream =
         TcpStream::connect_timeout(&address, reply_timeout.min(Duration::from_secs(2)))
             .map_err(|_| Unreachable::NotRunning)?;
@@ -528,16 +416,13 @@ fn exchange_with(
     writeln!(stream, "{line}")
         .and_then(|_| stream.flush())
         .map_err(|e| {
-            if matches!(
-                e.kind(),
-                std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
-            ) {
+            if is_io_timeout(&e) {
                 Unreachable::Timeout(e.to_string())
             } else {
                 Unreachable::Refused(e.to_string())
             }
         })?;
-    let reply = read_bounded_line(&stream, MAX_REPLY_BYTES, reply_timeout).map_err(|e| match e {
+    let reply = read_bounded_line(&stream, MAX_LINE_BYTES, reply_timeout).map_err(|e| match e {
         LineError::TimedOut => Unreachable::Timeout("the window did not answer in time".into()),
         LineError::TooLarge => Unreachable::Refused("the window reply was too large".into()),
         LineError::InvalidUtf8 => {
@@ -545,44 +430,38 @@ fn exchange_with(
         }
         LineError::Io(err) => Unreachable::Refused(err.to_string()),
     })?;
-    let reply: serde_json::Value = serde_json::from_str(&reply).map_err(|_| {
+    let reply: Value = serde_json::from_str(&reply).map_err(|_| {
         Unreachable::Refused("the port answered with something other than DuckLocal".into())
     })?;
     match reply.get("error").and_then(|e| e.as_str()) {
-        Some(message) if reply.get("kind") == Some(&json!("timeout")) => {
-            Err(Unreachable::Timeout(message.to_string()))
+        Some(msg) if reply.get("kind") == Some(&json!("timeout")) => {
+            Err(Unreachable::Timeout(msg.to_string()))
         }
-        Some(message) => Err(Unreachable::Refused(message.to_string())),
+        Some(msg) => Err(Unreachable::Refused(msg.to_string())),
         None if reply.get("ok") == Some(&json!(true)) => Ok(reply),
         None => Err(Unreachable::Refused("unexpected reply".into())),
     }
 }
 
-/// Which of the window's tabs `--state` reports.
 enum StateScope {
     All,
-    /// The tabs showing this spec.
     Path(PathBuf),
     Active,
 }
 
-/// `ducklocal open --state`: what the running window shows. Never starts
-/// one — a fresh window has nothing to report.
 fn read_state(dir: &Path, scope: &StateScope) -> Result<String, CliError> {
     match fetch_state(dir) {
-        Ok(state) => narrow_state(state, scope).map(|state| state.to_string()),
+        Ok(state) => narrow_state(state, scope).map(|s| s.to_string()),
         Err(Unreachable::NotRunning) => Err(CliError::failure(
             "not_running",
             "No DuckLocal window is running",
         )
         .with_hint("Start one with `ducklocal open PATH` or `ducklocal PATH`")),
-        Err(Unreachable::Timeout(message)) => Err(CliError::failure("timeout", message)),
-        Err(Unreachable::Refused(message)) => Err(CliError::failure("refused", message)),
+        Err(Unreachable::Timeout(msg)) => Err(CliError::failure("timeout", msg)),
+        Err(Unreachable::Refused(msg)) => Err(CliError::failure("refused", msg)),
     }
 }
 
-/// The state with only the tabs `scope` names. An agent with one dashboard
-/// to follow should not have to wade through every tab a busy window holds.
 fn narrow_state(mut state: Value, scope: &StateScope) -> Result<Value, CliError> {
     let keep: Box<dyn Fn(&Value) -> bool> = match scope {
         StateScope::All => return Ok(state),
@@ -623,20 +502,12 @@ fn narrow_state(mut state: Value, scope: &StateScope) -> Result<Value, CliError>
     Ok(state)
 }
 
-/// A path as the filesystem resolves it, or as given when it does not exist:
-/// `/tmp/x` and `/private/tmp/x` are one file on macOS.
 fn canonical(path: &Path) -> PathBuf {
     std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
-/// `ducklocal open`.
 pub(crate) fn open(args: &[std::ffi::OsString]) -> Result<String, CliError> {
-    let mut request = Request {
-        paths: Vec::new(),
-        sql: None,
-        title: None,
-        run: false,
-    };
+    let mut request = Request::default();
     let mut sql_file: Option<PathBuf> = None;
     let mut launch = true;
     let mut state = false;
@@ -644,21 +515,15 @@ pub(crate) fn open(args: &[std::ffi::OsString]) -> Result<String, CliError> {
     let cwd = std::env::current_dir().map_err(|e| CliError::failure("io", e))?;
     for arg in parse_args("open", args, OPEN_SPEC, &["--sql", "--title"])? {
         match arg {
-            Arg::Flag("--sql", Some(value)) => {
-                request.sql = Some(utf8(value, "SQL")?);
-            }
-            Arg::Flag("--sql-file", Some(value)) => sql_file = Some(value.into()),
-            Arg::Flag("--title", Some(value)) => {
-                request.title = Some(utf8(value, "--title")?);
-            }
+            Arg::Flag("--sql", Some(v)) => request.sql = Some(utf8(v, "SQL")?),
+            Arg::Flag("--sql-file", Some(v)) => sql_file = Some(v.into()),
+            Arg::Flag("--title", Some(v)) => request.title = Some(utf8(v, "--title")?),
             Arg::Flag("--run", None) => request.run = true,
             Arg::Flag("--no-launch", None) => launch = false,
             Arg::Flag("--state", None) => state = true,
             Arg::Flag("--active", None) => active = true,
             Arg::Positional(value) => {
-                // Joined rather than canonicalized: a pattern or a path that
-                // does not exist is the window's to report, and a pattern
-                // has no canonical form.
+                // Join without canonicalizing so patterns and missing paths are resolved by the window.
                 let path = cwd.join(PathBuf::from(value));
                 request.paths.push(path.to_string_lossy().into_owned());
             }
@@ -674,9 +539,6 @@ pub(crate) fn open(args: &[std::ffi::OsString]) -> Result<String, CliError> {
         return Err(CliError::argument("--active narrows --state; add --state"));
     }
     if state {
-        // What may come along: one spec to narrow to, or --active. And
-        // --no-launch, which --state already is: a caller that always passes
-        // it to keep a window from appearing should not have to drop it here.
         let opens_something =
             request.sql.is_some() || sql_file.is_some() || request.title.is_some() || request.run;
         let scope = match (request.paths.as_slice(), active, opens_something) {
@@ -732,8 +594,8 @@ pub(crate) fn open(args: &[std::ffi::OsString]) -> Result<String, CliError> {
         .ok_or_else(|| CliError::failure("not_running", "Cannot resolve the app data directory"))?;
     let launched = match deliver(&dir, &request) {
         Ok(()) => false,
-        Err(Unreachable::Refused(message) | Unreachable::Timeout(message)) => {
-            return Err(CliError::failure("refused", message));
+        Err(Unreachable::Refused(msg) | Unreachable::Timeout(msg)) => {
+            return Err(CliError::failure("refused", msg));
         }
         Err(Unreachable::NotRunning) if !launch => {
             return Err(CliError::failure(
@@ -756,9 +618,7 @@ fn utf8(value: std::ffi::OsString, what: &str) -> Result<String, CliError> {
         .map_err(|_| CliError::argument(format!("{what} must be UTF-8")))
 }
 
-/// Start the GUI detached from this command, so it outlives the terminal.
-/// Inside a macOS bundle, through LaunchServices, which gives it the Dock
-/// icon and menu bar a double-click would.
+/// Start the GUI detached from this command (through `open -a` inside a macOS `.app` bundle).
 fn start_window() -> Result<(), CliError> {
     let exe = std::env::current_exe().map_err(|e| CliError::failure("launch", e))?;
     let mut command = match bundle_of(&exe) {
@@ -781,7 +641,6 @@ fn start_window() -> Result<(), CliError> {
     Ok(())
 }
 
-/// The `.app` an executable sits in, when it is the bundle's own binary.
 fn bundle_of(exe: &Path) -> Option<PathBuf> {
     if !cfg!(target_os = "macos") {
         return None;
@@ -800,8 +659,8 @@ fn wait_and_deliver(dir: &Path, request: &Request) -> Result<(), CliError> {
     loop {
         match deliver(dir, request) {
             Ok(()) => return Ok(()),
-            Err(Unreachable::Refused(message) | Unreachable::Timeout(message)) => {
-                return Err(CliError::failure("refused", message))
+            Err(Unreachable::Refused(msg) | Unreachable::Timeout(msg)) => {
+                return Err(CliError::failure("refused", msg))
             }
             Err(Unreachable::NotRunning) if Instant::now() < deadline => {
                 std::thread::sleep(Duration::from_millis(200));
@@ -1058,7 +917,7 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         let flood = std::thread::spawn(move || {
             let (mut peer, _) = listener.accept().unwrap();
-            let _ = peer.write_all(&vec![b'x'; 128]);
+            let _ = peer.write_all(&[b'x'; 128]);
         });
         let stream = TcpStream::connect(addr).unwrap();
         let res = read_bounded_line(&stream, 32, Duration::from_secs(2));
@@ -1079,7 +938,7 @@ mod tests {
 
             // Second connection answers normally.
             let (mut second, _) = listener.accept().unwrap();
-            let _ = read_bounded_line(&second, MAX_REQUEST_BYTES, Duration::from_secs(2));
+            let _ = read_bounded_line(&second, MAX_LINE_BYTES, Duration::from_secs(2));
             let _ = writeln!(second, "{{\"ok\":true}}");
             let _ = second.flush();
         });

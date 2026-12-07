@@ -345,18 +345,7 @@ pub fn attach_data_file_of(conn: &Connection, path: &str) -> Result<Vec<(Option<
             return Err(anyhow!(trf("error.file_not_found", &[&expanded])));
         }
         let stem = view_name_for(&expanded)?;
-        let mut created = Vec::new();
-        for (ix, sheet) in crate::excel::sheets(&expanded)?.iter().enumerate() {
-            let base = if ix == 0 {
-                stem.clone()
-            } else {
-                format!("{stem}_{sheet}")
-            };
-            let name = available_view_name_of(conn, &base);
-            if crate::excel::attach_sheet(conn, &expanded, sheet, &name)? {
-                created.push((Some(sheet.clone()), name));
-            }
-        }
+        let created = crate::excel::attach_workbook(conn, &expanded, &stem)?;
         if created.is_empty() {
             return Err(anyhow!(trf("error.excel_empty", &[&expanded])));
         }
@@ -396,6 +385,33 @@ pub fn attach_data_file_as_of(conn: &Connection, path: &str, view_name: &str) ->
 /// It is how a later re-attach tells its own relation, which it may replace,
 /// from one the user made under the same name, which it must not.
 pub(crate) const OWNED_COMMENT: &str = "ducklocal: attached file";
+
+/// Resolve the owned object in its catalog before dropping it. A USE command may
+/// have changed the active database since the file was attached.
+pub(crate) fn drop_registered_relation(conn: &Connection, name: &str) -> Result<()> {
+    let tx = conn.unchecked_transaction()?;
+    let object: Option<(String, String)> = tx.query_row(
+        "SELECT kind, database_name FROM (
+            SELECT 'VIEW' AS kind, database_name, schema_name, view_name AS name, comment FROM duckdb_views()
+            UNION ALL
+            SELECT 'TABLE', database_name, schema_name, table_name, comment FROM duckdb_tables()
+        ) WHERE name = ?1 AND comment = ?2 AND schema_name = 'main'
+          AND database_name = (SELECT database_name FROM duckdb_databases()
+                               WHERE NOT internal ORDER BY database_oid LIMIT 1)",
+        [name, OWNED_COMMENT],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    ).optional()?;
+    if let Some((kind, database)) = object {
+        let quote = crate::overview::quote;
+        tx.execute_batch(&format!(
+            "DROP {kind} {}.main.{}",
+            quote(&database),
+            quote(name)
+        ))?;
+    }
+    tx.commit()?;
+    Ok(())
+}
 
 /// Refuse when `name` is taken in the current schema by a relation DuckLocal
 /// did not create. Registered files are re-attached into whatever database is
@@ -927,6 +943,28 @@ mod tests {
             .unwrap();
         assert_eq!(n, 7);
         std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn removing_registered_view_preserves_same_name_in_active_catalog() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(&format!("CREATE VIEW orders AS SELECT 1; COMMENT ON VIEW orders IS '{OWNED_COMMENT}'; ATTACH ':memory:' AS other; USE other; CREATE VIEW orders AS SELECT 2 AS n; COMMENT ON VIEW orders IS '{OWNED_COMMENT}';")).unwrap();
+        drop_registered_relation(&conn, "orders").unwrap();
+        drop_registered_relation(&conn, "orders").unwrap();
+        assert_eq!(
+            conn.query_row("FROM orders", [], |r| r.get::<_, i64>(0))
+                .unwrap(),
+            2
+        );
+        assert_eq!(
+            conn.query_row(
+                "SELECT count(*) FROM duckdb_views() WHERE view_name='orders'",
+                [],
+                |r| r.get::<_, i64>(0)
+            )
+            .unwrap(),
+            1
+        );
     }
 
     #[test]

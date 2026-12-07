@@ -31,7 +31,7 @@ Your data stays on your machine, and there is no account. The only optional netw
 
 ### Data Exploration
 - **Schema sidebar**: browse tables/columns, generate SELECT statements, modify column types
-- **Results grid**: filtering, copy, CSV/Parquet export, and built-in visualization
+- **Results grid**: click a cell to read its full text or formatted JSON. With the grid focused, Ctrl+F (⌘F on macOS) finds matching cells without hiding surrounding rows. Enter and Shift+Enter move between matches. The grid also supports filtering, copy, CSV/Parquet export, and built-in visualization
 - **Overview tab**: column statistics (nulls, distinct values, range, distribution)
 - **Extensions tab**: manage DuckDB extensions (list, install, load, update)
 - **Query history**: recall and rerun previous queries

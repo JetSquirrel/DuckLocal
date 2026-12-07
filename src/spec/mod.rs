@@ -394,10 +394,7 @@ pub(crate) fn write_atomic(path: &Path, contents: &[u8]) -> std::io::Result<()> 
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
-    let base_name = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("file");
+    let base_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("file");
     let pid = std::process::id();
 
     let (tmp_path, mut file) = loop {
@@ -479,6 +476,17 @@ fn skip_leading_sql_comments(sql: &str) -> &str {
     &sql[i..]
 }
 
+/// Persistent single-threaded in-memory DuckDB connection used solely to call
+/// `json_serialize_sql` without executing user SQL.
+static READONLY_PARSER: std::sync::LazyLock<std::sync::Mutex<Result<duckdb::Connection, String>>> =
+    std::sync::LazyLock::new(|| {
+        let conn = crate::db::config()
+            .and_then(|c| c.with("threads", "1"))
+            .and_then(duckdb::Connection::open_in_memory_with_flags)
+            .map_err(|e| e.to_string());
+        std::sync::Mutex::new(conn)
+    });
+
 /// Validate final executable SQL (after any filter substitution) without
 /// running it: exactly one statement, and one that only reads.
 pub(crate) fn validate_readonly_sql(sql: &str) -> Result<(), String> {
@@ -491,15 +499,15 @@ pub(crate) fn validate_readonly_sql(sql: &str) -> Result<(), String> {
     if matches!(leading.as_str(), "pivot" | "unpivot") {
         return Ok(());
     }
-    let parser = crate::db::config()
-        .and_then(duckdb::Connection::open_in_memory_with_flags)
-        .map_err(|e| e.to_string())?;
-    let refused: bool = parser
-        .query_row(
+    let guard = READONLY_PARSER.lock().unwrap_or_else(|e| e.into_inner());
+    let parser = guard.as_ref().map_err(Clone::clone)?;
+    let mut stmt = parser
+        .prepare_cached(
             "SELECT coalesce(json_serialize_sql(?1::VARCHAR)::JSON->>'error' = 'true', true)",
-            [sql],
-            |row| row.get(0),
         )
+        .map_err(|e| e.to_string())?;
+    let refused: bool = stmt
+        .query_row([sql], |row| row.get(0))
         .map_err(|e| e.to_string())?;
     if refused {
         return Err("a dashboard query must be a single read-only statement \

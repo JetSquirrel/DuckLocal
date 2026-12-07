@@ -243,12 +243,69 @@ impl ChartData {
 
         // `(source row index, band, one value per series)`.
         let is_time_series = result.columns[0].kind == ColumnKind::Temporal;
-        let limit = if is_time_series { usize::MAX } else { MAX_BARS };
-        let (raw, source_bars) = collect_plot_rows(result, &value_ixes, limit);
-        let plotted = if is_time_series {
-            let source_points = raw.len();
-            let reduced = bucket_average(raw, MAX_POINTS);
-            if reduced.len() < source_points {
+        let rows: Vec<Arc<PlotPoint>> = if is_time_series {
+            // Collect flat numeric values + source row indices without allocating
+            // a Vec<f64> or SharedString per row before downsampling to MAX_POINTS.
+            let n_series = value_ixes.len();
+            let mut row_indices: Vec<usize> = Vec::with_capacity(result.rows.len());
+            let mut flat_vals: Vec<f64> = Vec::with_capacity(result.rows.len() * n_series);
+            let mut scratch = vec![0.0f64; n_series];
+            for (ix, row) in result.rows.iter().enumerate() {
+                if row.is_empty() {
+                    continue;
+                }
+                let mut ok = true;
+                for (slot, &col) in scratch.iter_mut().zip(&value_ixes) {
+                    match row.get(col).and_then(|v| parse_number(v)) {
+                        Some(v) => *slot = v,
+                        None => {
+                            ok = false;
+                            break;
+                        }
+                    }
+                }
+                if ok {
+                    row_indices.push(ix);
+                    flat_vals.extend_from_slice(&scratch);
+                }
+            }
+            let source_points = row_indices.len();
+            if source_points > MAX_POINTS {
+                let bucket_size = source_points.div_ceil(MAX_POINTS);
+                let mut reduced = Vec::with_capacity(MAX_POINTS);
+                let mut start = 0usize;
+                while start < source_points {
+                    let end = (start + bucket_size).min(source_points);
+                    let mut means = vec![0.0f64; n_series];
+                    let mut counts = vec![0usize; n_series];
+                    for r in start..end {
+                        let base = r * n_series;
+                        for s in 0..n_series {
+                            let value = flat_vals[base + s];
+                            if value.is_finite() {
+                                counts[s] += 1;
+                                let c = counts[s] as f64;
+                                let delta = value - means[s];
+                                if delta.is_finite() {
+                                    means[s] += delta / c;
+                                } else {
+                                    means[s] = means[s] * ((counts[s] - 1) as f64 / c) + value / c;
+                                }
+                            }
+                        }
+                    }
+                    let src_ix = row_indices[start];
+                    let band: SharedString = result.rows[src_ix][0].clone().into();
+                    let label: SharedString = format_value(means[0]).into();
+                    reduced.push(Arc::new(PlotPoint {
+                        band,
+                        label,
+                        present: vec![true; n_series],
+                        values: means,
+                        ix: src_ix,
+                    }));
+                    start = end;
+                }
                 let per_point = source_points.div_ceil(reduced.len().max(1));
                 notices.push(trf(
                     "chart.notice.downsampled",
@@ -258,31 +315,50 @@ impl ChartData {
                         &per_point.to_string(),
                     ],
                 ));
+                reduced
+            } else {
+                row_indices
+                    .into_iter()
+                    .enumerate()
+                    .map(|(k, src_ix)| {
+                        let values = flat_vals[k * n_series..(k + 1) * n_series].to_vec();
+                        let label: SharedString = format_value(values[0]).into();
+                        Arc::new(PlotPoint {
+                            band: result.rows[src_ix][0].clone().into(),
+                            label,
+                            present: vec![true; n_series],
+                            values,
+                            ix: src_ix,
+                        })
+                    })
+                    .collect()
             }
-            reduced
         } else {
+            let (raw, source_bars) = collect_plot_rows(result, &value_ixes, MAX_BARS);
             if source_bars > MAX_BARS {
                 notices.push(trf(
                     "chart.notice.bars_capped",
                     &[&MAX_BARS.to_string(), &source_bars.to_string()],
                 ));
             }
-            raw
-        };
-
-        let rows: Vec<Arc<PlotPoint>> = plotted
-            .into_iter()
-            .map(|(ix, band, values)| {
-                Arc::new(PlotPoint {
-                    band,
-                    label: format_value(values[0]).into(),
-                    present: vec![true; values.len()],
-                    values,
-                    ix,
+            raw.into_iter()
+                .map(|(ix, band, values)| {
+                    Arc::new(PlotPoint {
+                        band,
+                        label: format_value(values[0]).into(),
+                        present: vec![true; values.len()],
+                        values,
+                        ix,
+                    })
                 })
-            })
-            .collect();
-        let (pie, pie_skipped) = pie_slices(&rows);
+                .collect()
+        };
+        let (pie, pie_skipped) = if is_time_series {
+            // Pie is disallowed on time-series charts (`available_kinds`).
+            (Vec::new(), 0)
+        } else {
+            pie_slices(&rows)
+        };
 
         Self {
             label_name: result.columns[0].name.clone(),
@@ -550,22 +626,27 @@ impl ChartData {
 /// The first series as pie slices, largest first, the smallest folded into
 /// "other" past `MAX_SLICES`; plus how many rows had no finite positive value.
 pub(crate) fn pie_slices(rows: &[Arc<PlotPoint>]) -> (Vec<Arc<PieSlice>>, usize) {
-    let mut positive: Vec<(SharedString, f64)> = rows
+    let mut positive: Vec<(usize, f64)> = rows
         .iter()
-        .filter_map(|r| {
+        .enumerate()
+        .filter_map(|(ix, r)| {
             let v = *r.values.first()?;
-            (v.is_finite() && v > 0.).then(|| (r.band.clone(), v))
+            (v.is_finite() && v > 0.).then_some((ix, v))
         })
         .collect();
     let skipped = rows.len() - positive.len();
     if positive.is_empty() {
         return (Vec::new(), skipped);
     }
-    positive.sort_by(|a, b| b.1.total_cmp(&a.1));
+    let cmp = |a: &(usize, f64), b: &(usize, f64)| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0));
     let folded = positive.len() > MAX_SLICES;
     let kept = if folded {
-        MAX_SLICES - 1
+        let k = MAX_SLICES - 1;
+        positive.select_nth_unstable_by(k, cmp);
+        positive[..k].sort_unstable_by(cmp);
+        k
     } else {
+        positive.sort_unstable_by(cmp);
         positive.len()
     };
     let largest = positive[0].1;
@@ -576,25 +657,33 @@ pub(crate) fn pie_slices(rows: &[Arc<PlotPoint>]) -> (Vec<Arc<PieSlice>>, usize)
     } else {
         f64::MAX
     };
-    let total_f64: f64 = positive[..kept].iter().map(|(_, v)| *v).sum::<f64>()
-        + if folded { raw_rest } else { 0. };
-    // Keep exact f32 values when the sum fits comfortably in f32; otherwise
-    // scale proportionally so `PieChart` never receives `f32::INFINITY`.
-    let fits_f32 = total_f64.is_finite() && total_f64 <= f32::MAX as f64 * 0.5;
+    let total_f64: f64 =
+        positive[..kept].iter().map(|(_, v)| *v).sum::<f64>() + if folded { raw_rest } else { 0. };
+    // Keep exact f32 values when all kept slices fit without overflow or
+    // underflow to 0.0_f32; otherwise scale proportionally against `largest`.
+    let min_kept = positive[kept - 1].1;
+    let fits_f32 = total_f64.is_finite()
+        && total_f64 <= f32::MAX as f64 * 0.5
+        && min_kept >= f32::MIN_POSITIVE as f64
+        && (!folded || rest >= f32::MIN_POSITIVE as f64);
     let to_f32 = |v: f64| -> f32 {
-        if fits_f32 {
+        let scaled = if fits_f32 {
             v as f32
         } else {
             ((v / largest) * 1e6) as f32
+        };
+        if scaled > 0.0 && scaled.is_finite() {
+            scaled
+        } else {
+            f32::MIN_POSITIVE
         }
     };
-    let mut slices: Vec<Arc<PieSlice>> = positive
-        .into_iter()
-        .take(kept)
+    let mut slices: Vec<Arc<PieSlice>> = positive[..kept]
+        .iter()
         .enumerate()
-        .map(|(slot, (name, amount))| {
+        .map(|(slot, &(ix, amount))| {
             Arc::new(PieSlice {
-                name,
+                name: rows[ix].band.clone(),
                 value: to_f32(amount),
                 amount,
                 slot: Some(slot),
@@ -605,7 +694,7 @@ pub(crate) fn pie_slices(rows: &[Arc<PlotPoint>]) -> (Vec<Arc<PieSlice>>, usize)
         let rest_f32 = if fits_f32 {
             rest as f32
         } else {
-            (rest_ratio * 1e6) as f32
+            ((rest_ratio * 1e6) as f32).max(f32::MIN_POSITIVE)
         };
         slices.push(Arc::new(PieSlice {
             name: tr("chart.map.other").into(),
@@ -622,6 +711,7 @@ pub(crate) fn pie_slices(rows: &[Arc<PlotPoint>]) -> (Vec<Arc<PieSlice>>, usize)
 /// bucket boundaries; the bucket keeps the first point's band and source index.
 /// Non-finite values are skipped rather than poisoning their bucket, and a
 /// running mean avoids sum overflow on huge finite values.
+#[cfg(test)]
 fn bucket_average(
     rows: Vec<(usize, SharedString, Vec<f64>)>,
     max_points: usize,
@@ -636,9 +726,7 @@ fn bucket_average(
             let mut means = vec![0.0; first.len()];
             let mut counts = vec![0usize; first.len()];
             for (_, _, values) in bucket {
-                for ((mean, count), &value) in
-                    means.iter_mut().zip(&mut counts).zip(values)
-                {
+                for ((mean, count), &value) in means.iter_mut().zip(&mut counts).zip(values) {
                     if value.is_finite() {
                         *count += 1;
                         let delta = value - *mean;
@@ -1385,10 +1473,7 @@ mod tests {
         assert_eq!(parse_number("-Infinity"), None);
         assert_eq!(super::format_value(f64::NAN), "—");
         assert_eq!(super::format_value(f64::INFINITY), "—");
-        assert_eq!(
-            format_ticks(&[0., f64::NAN, 10_000.]),
-            ["0", "—", "10K"]
-        );
+        assert_eq!(format_ticks(&[0., f64::NAN, 10_000.]), ["0", "—", "10K"]);
 
         // bucket_average skips NaN/Inf instead of poisoning the bucket.
         let averaged = super::bucket_average(
@@ -1440,7 +1525,9 @@ mod tests {
         let (slices, skipped) = super::pie_slices(&points);
         assert_eq!(skipped, 2);
         assert_eq!(slices.len(), 2);
-        assert!(slices.iter().all(|s| s.value().is_finite() && s.value() > 0.));
+        assert!(slices
+            .iter()
+            .all(|s| s.value().is_finite() && s.value() > 0.));
         assert_eq!(slices[0].amount(), 2e50);
         assert_eq!(slices[1].amount(), 1e50);
         assert!(((slices[0].value() / slices[1].value()) - 2.0).abs() < 1e-4);
@@ -1492,6 +1579,19 @@ mod tests {
         assert_eq!(data.resolve(ChartKind::Map), ChartKind::Area);
         assert_eq!(data.resolve(ChartKind::Pie), ChartKind::Area);
         assert_eq!(data.resolve(ChartKind::Line), ChartKind::Line);
+    }
+
+    #[test]
+    fn tiny_pie_slices_keep_their_proportions() {
+        let data = ChartData::prepare(&result(
+            vec![
+                column("label", ColumnKind::Text),
+                column("weight", ColumnKind::Numeric),
+            ],
+            vec![vec!["a", "1e-50"], vec!["b", "2e-50"]],
+        ));
+        assert_eq!(data.pie.len(), 2);
+        assert_eq!(data.pie[0].value / data.pie[1].value, 2.);
     }
 
     #[test]

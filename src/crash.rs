@@ -1,16 +1,5 @@
-//! The window's log file and crash reports.
-//!
-//! A release build has no console on Windows and is not started from one on
-//! macOS, so what `tracing` writes to stderr reaches no one, and a panic —
-//! which aborts the process (`panic = "abort"`) — leaves nothing behind. The
-//! window therefore also logs to `<data>/logs/ducklocal.log`, and a panic
-//! writes `crash-<unix seconds>.log` beside it *synchronously*, from the hook,
-//! before the abort. A `crash.pending` marker naming that report tells the
-//! next launch to say what happened (`take_pending`).
-//!
-//! Only the window does this: the CLI keeps its stderr, which its caller sees.
+//! Window log file and synchronous panic crash reports under `<data_dir>/logs/`.
 
-use std::fmt::Write as _;
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -21,31 +10,22 @@ use tracing_subscriber::util::SubscriberInitExt;
 use tracing_subscriber::Layer as _;
 
 const LOG_FILE: &str = "ducklocal.log";
-/// The previous launch's log, kept so a crash's lead-up survives the
-/// relaunch that reports it.
 const PREVIOUS_LOG_FILE: &str = "ducklocal.previous.log";
 const REPORT_PREFIX: &str = "crash-";
 const PENDING_MARKER: &str = "crash.pending";
-/// How many crash reports are kept, newest first.
 const KEPT_REPORTS: usize = 10;
 
 fn resolve_logs_dir(override_dir: Option<std::ffi::OsString>) -> Option<PathBuf> {
-    let data_dir = match override_dir.filter(|v| !v.is_empty()) {
-        Some(dir) => PathBuf::from(dir),
-        None => directories::ProjectDirs::from("", "", "DuckLocal")?
-            .data_dir()
-            .to_path_buf(),
-    };
-    Some(data_dir.join("logs"))
+    crate::history::resolve_data_dir(override_dir)
+        .ok()
+        .map(|dir| dir.join("logs"))
 }
 
-/// Where the log and the crash reports live: beside the history store.
 pub fn logs_dir() -> Option<PathBuf> {
     resolve_logs_dir(std::env::var_os("DUCKLOCAL_DATA_DIR"))
 }
 
-/// Log to stderr as before and to the log file, then install the panic hook.
-/// A log folder that cannot be made costs the file, never the launch.
+/// Initialize stderr + file tracing and install the synchronous panic hook.
 pub fn init() {
     let filter = || {
         tracing_subscriber::EnvFilter::try_from_default_env()
@@ -68,7 +48,6 @@ pub fn init() {
     }
 }
 
-/// This launch's log, the last one's moved aside.
 fn open_log(dir: &Path) -> Option<File> {
     let log = dir.join(LOG_FILE);
     if log.exists() {
@@ -90,8 +69,6 @@ fn install_hook(dir: PathBuf) {
             thread.name().unwrap_or("unnamed"),
             &std::backtrace::Backtrace::force_capture().to_string(),
         );
-        // Each step on its own: a report written without its marker is
-        // still on disk to find.
         let path = dir.join(format!("{REPORT_PREFIX}{secs}.log"));
         if fs::write(&path, report).is_ok() {
             fs::write(dir.join(PENDING_MARKER), path.to_string_lossy().as_bytes()).ok();
@@ -108,37 +85,23 @@ fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
         .unwrap_or_else(|| "(no message)".to_string())
 }
 
-/// The report's text. Its first line is the panic message, which is what the
-/// next launch shows.
 fn report_text(message: &str, location: Option<&str>, thread: &str, backtrace: &str) -> String {
-    let mut text = String::new();
-    // `write!` to a String cannot fail.
-    let _ = writeln!(text, "{message}");
-    let _ = writeln!(text);
-    let _ = writeln!(text, "location: {}", location.unwrap_or("unknown"));
-    let _ = writeln!(text, "thread: {thread}");
-    let _ = writeln!(text, "version: {}", env!("CARGO_PKG_VERSION"));
-    let _ = writeln!(
-        text,
-        "os: {} {}",
+    format!(
+        "{message}\n\nlocation: {}\nthread: {thread}\nversion: {}\nos: {} {}\nduckdb: {}\n\n{backtrace}\n",
+        location.unwrap_or("unknown"),
+        env!("CARGO_PKG_VERSION"),
         std::env::consts::OS,
-        std::env::consts::ARCH
-    );
-    let _ = writeln!(text, "duckdb: {}", crate::storage::library_version());
-    let _ = writeln!(text);
-    let _ = writeln!(text, "{backtrace}");
-    text
+        std::env::consts::ARCH,
+        crate::storage::library_version(),
+    )
 }
 
-/// A crash the last run left a report for.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CrashReport {
     pub path: PathBuf,
-    /// The panic message: the report's first line.
     pub summary: String,
 }
 
-/// The report of a crash not yet told about, once: the marker goes with it.
 pub fn take_pending() -> Option<CrashReport> {
     take_pending_in(&logs_dir()?)
 }
@@ -157,8 +120,6 @@ fn take_pending_in(dir: &Path) -> Option<CrashReport> {
     Some(CrashReport { path, summary })
 }
 
-/// Remove all but the newest `keep` reports. Their names carry the time, so
-/// the newest sort last.
 fn prune_reports(dir: &Path, keep: usize) {
     let Ok(entries) = fs::read_dir(dir) else {
         return;
@@ -176,8 +137,8 @@ fn prune_reports(dir: &Path, keep: usize) {
         })
         .collect();
     reports.sort();
-    let excess = reports.len().saturating_sub(keep);
-    for (_, path) in reports.into_iter().take(excess) {
+    let drop_n = reports.len().saturating_sub(keep);
+    for (_, path) in reports.into_iter().take(drop_n) {
         fs::remove_file(path).ok();
     }
 }

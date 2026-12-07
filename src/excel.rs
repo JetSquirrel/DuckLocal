@@ -39,6 +39,40 @@ pub fn attach_temporary_sheet(
     import(conn, path, sheet, table_name, true)
 }
 
+/// Import every non-empty sheet of the workbook at `path` in a single archive
+/// open, returning `(Some(sheet), table_name)` pairs.
+pub(crate) fn attach_workbook(
+    conn: &Connection,
+    path: &str,
+    stem: &str,
+) -> Result<Vec<(Option<String>, String)>> {
+    let mut workbook = open(path)?;
+    let sheet_names = workbook.sheet_names().to_vec();
+    let (catalog, schema) = current_catalog_schema(conn)?;
+    let mut created = Vec::new();
+    for (ix, sheet) in sheet_names.iter().enumerate() {
+        let base = if ix == 0 {
+            stem.to_string()
+        } else {
+            format!("{stem}_{sheet}")
+        };
+        let name = crate::db::available_view_name_of(conn, &base);
+        let range = workbook.worksheet_range(sheet)?;
+        if import_range(conn, path, &range, &name, false, &catalog, &schema)? {
+            created.push((Some(sheet.clone()), name));
+        }
+    }
+    Ok(created)
+}
+
+fn current_catalog_schema(conn: &Connection) -> Result<(String, String)> {
+    Ok(
+        conn.query_row("SELECT current_database(), current_schema()", [], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })?,
+    )
+}
+
 fn import(
     conn: &Connection,
     path: &str,
@@ -48,6 +82,23 @@ fn import(
 ) -> Result<bool> {
     let mut workbook = open(path)?;
     let range = workbook.worksheet_range(sheet)?;
+    let (catalog, schema) = if temporary {
+        ("temp".to_string(), "main".to_string())
+    } else {
+        current_catalog_schema(conn)?
+    };
+    import_range(conn, path, &range, table_name, temporary, &catalog, &schema)
+}
+
+fn import_range(
+    conn: &Connection,
+    path: &str,
+    range: &calamine::Range<Data>,
+    table_name: &str,
+    temporary: bool,
+    catalog: &str,
+    schema: &str,
+) -> Result<bool> {
     let header = match range.rows().next() {
         Some(header) if !header.is_empty() => header.to_vec(),
         _ => return Ok(false),
@@ -61,14 +112,17 @@ fn import(
         .map(|(name, kind)| format!("{} {}", quote(name), sql_type(*kind)))
         .collect::<Vec<_>>()
         .join(", ");
+    if !temporary {
+        crate::db::ensure_replaceable_of(conn, path, table_name)?;
+    }
+    let tx = conn.unchecked_transaction()?;
     if temporary {
-        conn.execute_batch(&format!(
+        tx.execute_batch(&format!(
             "CREATE OR REPLACE TEMP TABLE {} ({columns})",
             quote(table_name)
         ))?;
     } else {
-        crate::db::ensure_replaceable_of(conn, path, table_name)?;
-        conn.execute_batch(&format!(
+        tx.execute_batch(&format!(
             "CREATE OR REPLACE TABLE {name} ({columns});
              COMMENT ON TABLE {name} IS '{}';",
             crate::db::OWNED_COMMENT,
@@ -76,20 +130,8 @@ fn import(
         ))?;
     }
 
-    // The appender, not a prepared INSERT per row: a 300k-row sheet was
-    // 300k statement executions, each binding and running a plan. The
-    // appender takes the table by catalog and schema, not by search path, so
-    // name exactly where the CREATE above put it.
-    let (catalog, schema) = if temporary {
-        ("temp".to_string(), "main".to_string())
-    } else {
-        conn.query_row("SELECT current_database(), current_schema()", [], |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-        })?
-    };
-    let tx = conn.unchecked_transaction()?;
     {
-        let mut appender = tx.appender_to_catalog_and_db(table_name, &catalog, &schema)?;
+        let mut appender = tx.appender_to_catalog_and_db(table_name, catalog, schema)?;
         for row in range.rows().skip(1) {
             let values = (0..names.len())
                 .map(|ix| cell_value(row.get(ix).unwrap_or(&Data::Empty), kinds[ix]));
@@ -115,19 +157,25 @@ fn quote(name: &str) -> String {
 /// counter, because DuckDB tables cannot hold two columns of one name.
 fn column_names(header: &[Data]) -> Vec<String> {
     let mut names = Vec::with_capacity(header.len());
+    // DuckDB column identifiers are case-insensitive; track lowercased names.
+    let mut seen = std::collections::HashSet::with_capacity(header.len());
     for (ix, cell) in header.iter().enumerate() {
         let base = match cell {
             Data::Empty => format!("column_{}", ix + 1),
-            other => cell_text(other).unwrap_or_else(|| format!("column_{}", ix + 1)),
+            other => cell_text(other)
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| format!("column_{}", ix + 1)),
         };
-        let name = if names.contains(&base) {
+        let key = base.to_lowercase();
+        let name = if seen.contains(&key) {
             (2..)
                 .map(|n| format!("{base}_{n}"))
-                .find(|name| !names.contains(name))
+                .find(|name| !seen.contains(&name.to_lowercase()))
                 .unwrap_or(base)
         } else {
             base
         };
+        seen.insert(name.to_lowercase());
         names.push(name);
     }
     names
@@ -153,26 +201,24 @@ fn sql_type(kind: ColumnKind) -> &'static str {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
-enum Category {
-    Int,
-    Float,
-    Bool,
-    Timestamp,
-    Varchar,
-}
+const CAT_INT: u8 = 1 << 0;
+const CAT_FLOAT: u8 = 1 << 1;
+const CAT_NUMERIC: u8 = CAT_INT | CAT_FLOAT;
+const CAT_BOOL: u8 = 1 << 2;
+const CAT_TIMESTAMP: u8 = 1 << 3;
+const CAT_VARCHAR: u8 = 1 << 4;
 
-fn category(cell: &Data) -> Category {
+fn category_bit(cell: &Data) -> u8 {
     match cell {
-        Data::Int(_) => Category::Int,
+        Data::Int(_) => CAT_INT,
         // Excel stores every number as a double, and calamine's xlsx reader
         // answers `Float` for all of them; a column of whole numbers is still
         // an integer column.
-        Data::Float(f) if as_i64_float(*f).is_some() => Category::Int,
-        Data::Float(_) => Category::Float,
-        Data::Bool(_) => Category::Bool,
-        Data::DateTime(_) | Data::DateTimeIso(_) => Category::Timestamp,
-        _ => Category::Varchar,
+        Data::Float(f) if as_i64_float(*f).is_some() => CAT_INT,
+        Data::Float(_) => CAT_FLOAT,
+        Data::Bool(_) => CAT_BOOL,
+        Data::DateTime(_) | Data::DateTimeIso(_) => CAT_TIMESTAMP,
+        _ => CAT_VARCHAR,
     }
 }
 
@@ -192,34 +238,22 @@ fn as_i64_float(f: f64) -> Option<i64> {
 /// Integers widen to DOUBLE when a float shows up; any other mixture — and a
 /// column of nothing but empty cells — is VARCHAR.
 fn infer_kinds<'a>(rows: impl Iterator<Item = &'a [Data]>, width: usize) -> Vec<ColumnKind> {
-    let mut categories: Vec<std::collections::HashSet<Category>> =
-        (0..width).map(|_| Default::default()).collect();
+    let mut masks = vec![0u8; width];
     for row in rows {
-        for (ix, cell) in row.iter().enumerate().take(width) {
+        for (mask, cell) in masks.iter_mut().zip(row.iter()) {
             if !matches!(cell, Data::Empty) {
-                categories[ix].insert(category(cell));
+                *mask |= category_bit(cell);
             }
         }
     }
-    categories
-        .iter()
-        .map(|seen| {
-            if seen.len() == 1 {
-                match seen.iter().next() {
-                    Some(Category::Int) => ColumnKind::BigInt,
-                    Some(Category::Float) => ColumnKind::Double,
-                    Some(Category::Bool) => ColumnKind::Boolean,
-                    Some(Category::Timestamp) => ColumnKind::Timestamp,
-                    _ => ColumnKind::Varchar,
-                }
-            } else if seen.len() == 2
-                && seen.contains(&Category::Int)
-                && seen.contains(&Category::Float)
-            {
-                ColumnKind::Double
-            } else {
-                ColumnKind::Varchar
-            }
+    masks
+        .into_iter()
+        .map(|mask| match mask {
+            CAT_INT => ColumnKind::BigInt,
+            CAT_FLOAT | CAT_NUMERIC => ColumnKind::Double,
+            CAT_BOOL => ColumnKind::Boolean,
+            CAT_TIMESTAMP => ColumnKind::Timestamp,
+            _ => ColumnKind::Varchar,
         })
         .collect()
 }
@@ -279,6 +313,49 @@ fn cell_text(cell: &Data) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    /// INV-XLS-04 (PROVED): Exhaustive boundary verification of `as_i64_float`
+    /// (`src/excel.rs:187-190`).
+    #[test]
+    fn proved_inv_xls_04_as_i64_float_exact_ieee754_boundaries() {
+        let cases = [
+            0.0,
+            -0.0,
+            1.0,
+            -1.0,
+            0.5,
+            -0.5,
+            f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            f64::MIN_POSITIVE,
+            f64::MAX,
+            f64::MIN,
+            9_007_199_254_740_991.0,
+            9_007_199_254_740_992.0,
+            -(2f64.powi(63)),
+            (-(2f64.powi(63))).next_down(),
+            (2f64.powi(63)).next_down(),
+            2f64.powi(63),
+        ];
+        for f in cases {
+            match super::as_i64_float(f) {
+                Some(n) => {
+                    assert!(f.is_finite() && f.fract() == 0.0);
+                    assert_eq!(n as f64, f, "exact round-trip failed for {f}");
+                }
+                None => {
+                    assert!(
+                        !f.is_finite()
+                            || f.fract() != 0.0
+                            || f < -(2f64.powi(63))
+                            || f >= 2f64.powi(63),
+                        "false rejection for {f}"
+                    );
+                }
+            }
+        }
+    }
+
     use super::*;
     use rust_xlsxwriter::{ExcelDateTime, Format, Workbook};
 

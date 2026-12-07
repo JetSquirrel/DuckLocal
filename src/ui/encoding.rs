@@ -1,36 +1,16 @@
-//! The chart tab's column picks: which column runs along x, which is
-//! measured on y and how its rows combine, and which splits the measure into
-//! series — the shelves of a drag-and-drop explorer, as three menus.
-//!
-//! A pick is grouped by DuckDB over the whole result, not over the rows the
-//! grid loaded: the result's query is wrapped in a `GROUP BY`, and only the
-//! bands and series the chart can show come back. Those rows then go through
-//! the same preparation as a dashboard plot, so a pick draws what a `.dash`
-//! `plot` block with the same columns would.
-//!
-//! Which bands come back: along an ordered x (a time or a number) the first
-//! ones; along categories the largest, by their total. Which series: the
-//! largest by total size. Each answer row also says how many there were in
-//! all, so the chart can say what it left out.
+//! Chart tab column picks (x, y + aggregate, optional series split) and SQL / `.dash` generation.
 
 use crate::i18n::tr;
 use crate::query::{ColumnKind, ColumnMeta};
 use crate::spec::model::Plot;
 use crate::ui::chart::{ChartKind, MAX_BARS, MAX_SERIES};
 
-/// How many categories come back: a bar chart's worth. A pie folds them
-/// further.
 pub(crate) const MAX_CATEGORY_BANDS: usize = MAX_BARS;
-/// How many points along an ordered x come back, before the chart's own
-/// downsampling averages them into a drawable line.
 pub(crate) const MAX_ORDERED_BANDS: usize = 50_000;
-/// The answer's last three columns: a row's band, counted from 1 in the
-/// chart's order, and how many bands and series there were in all.
 pub(crate) const BAND_COLUMN: &str = "__ducklocal_band";
 pub(crate) const BANDS_COLUMN: &str = "__ducklocal_bands";
 pub(crate) const SERIES_COLUMN: &str = "__ducklocal_series";
 
-/// How the rows that share a band combine into its value.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Aggregate {
     #[default]
@@ -67,20 +47,16 @@ impl Aggregate {
     }
 }
 
-/// What the user mapped onto the chart.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Encoding {
     pub x: String,
-    /// The measured column; `None` counts rows.
+    /// Measured column; `None` counts rows.
     pub y: Option<String>,
     pub agg: Aggregate,
-    /// The column whose values become series.
     pub series: Option<String>,
 }
 
 impl Encoding {
-    /// Where a first pick starts: Auto's own x, the first number after it
-    /// summed (or rows counted when there is none), no split.
     pub fn starting(columns: &[ColumnMeta]) -> Option<Self> {
         let x = columns.first()?;
         let y = columns
@@ -96,7 +72,6 @@ impl Encoding {
         })
     }
 
-    /// The measure as the chart names it: `sum(amount)`, `count(*)`.
     pub fn value_name(&self) -> String {
         match &self.y {
             Some(y) => format!("{}({y})", self.agg.function()),
@@ -104,38 +79,25 @@ impl Encoding {
         }
     }
 
-    /// Whether this pick can be drawn from a result with `columns`: every
-    /// column it names is there once, y is a number, and no two of x, the
-    /// split and the measure share a name. A pick kept from an earlier
-    /// result that does not fit leaves the chart on Auto, without being
-    /// forgotten.
+    /// Whether every referenced column exists uniquely, `y` is numeric, and output names are distinct.
     pub fn applies_to(&self, columns: &[ColumnMeta]) -> bool {
         let once = |name: &str| columns.iter().filter(|c| c.name == name).count() == 1;
-        if !once(&self.x) {
+        if !once(&self.x)
+            || self.y.as_deref().is_some_and(|y| {
+                !once(y) || !column(columns, y).is_some_and(|c| c.kind == ColumnKind::Numeric)
+            })
+            || self.series.as_deref().is_some_and(|s| !once(s))
+        {
             return false;
         }
-        if let Some(y) = &self.y {
-            if !once(y) || !column(columns, y).is_some_and(|c| c.kind == ColumnKind::Numeric) {
-                return false;
-            }
-        }
-        if let Some(series) = &self.series {
-            if !once(series) {
-                return false;
-            }
-        }
-        // `prepare` finds columns ignoring case, so case alone does not tell
-        // two apart.
-        let value = self.value_name().to_lowercase();
-        let mut names = vec![self.x.to_lowercase(), value];
+        // `prepare` matches columns case-insensitively.
+        let mut names = vec![self.x.to_lowercase(), self.value_name().to_lowercase()];
         names.extend(self.series.iter().map(|s| s.to_lowercase()));
         names.sort();
         names.dedup();
         names.len() == 2 + usize::from(self.series.is_some())
     }
 
-    /// Whether x runs in order (a time or a number) rather than naming
-    /// categories.
     pub fn x_is_ordered(&self, columns: &[ColumnMeta]) -> bool {
         column(columns, &self.x)
             .is_some_and(|c| matches!(c.kind, ColumnKind::Temporal | ColumnKind::Numeric))
@@ -145,24 +107,27 @@ impl Encoding {
         column(columns, &self.x).is_some_and(|c| c.kind == ColumnKind::Temporal)
     }
 
-    /// SQL that groups `relation` (the result's query, parenthesized) by this
-    /// pick: one row per band and series, ordered as the chart draws them,
-    /// the kept bands and series only, each row's band in `BAND_COLUMN` and
-    /// the totals in `BANDS_COLUMN` and `SERIES_COLUMN`.
-    pub fn sql(&self, relation: &str, x_ordered: bool) -> String {
+    fn sql_parts(&self, cast_double: bool) -> (String, String, String, Option<String>, String) {
         let quote = crate::overview::quote;
         let x = quote(&self.x);
         let value = quote(&self.value_name());
+        let cast = if cast_double { "::DOUBLE" } else { "" };
         let measure = match &self.y {
-            Some(y) => format!("{}({})::DOUBLE", self.agg.function(), quote(y)),
-            None => "count(*)::DOUBLE".to_string(),
+            Some(y) => format!("{}({}){cast}", self.agg.function(), quote(y)),
+            None => format!("count(*){cast}"),
         };
         let series = self.series.as_deref().map(quote);
         let split = series
             .as_deref()
             .map(|s| format!("{s}, "))
             .unwrap_or_default();
-        // Along categories the largest bands first; along an order, in order.
+        (x, value, measure, series, split)
+    }
+
+    /// SQL that groups `relation` by this encoding with band/series caps and totals.
+    pub fn sql(&self, relation: &str, x_ordered: bool) -> String {
+        let quote = crate::overview::quote;
+        let (x, value, measure, series, split) = self.sql_parts(true);
         let (band_order, cap) = if x_ordered {
             (format!("{x} NULLS LAST"), MAX_ORDERED_BANDS)
         } else {
@@ -214,23 +179,9 @@ impl Encoding {
         )
     }
 
-    /// This pick as `.dash` blocks to paste into a dashboard: a query that
-    /// groups `statement` — the result's SQL, one statement — and a plot of
-    /// it drawn as `kind`, titled `title`. The query groups plainly, without
-    /// the chart's caps: a dashboard plot applies its own.
+    /// Render this encoding as `.dash` query + plot blocks.
     pub fn dash(&self, statement: &str, kind: &str, title: &str, ordered: bool) -> String {
-        let quote = crate::overview::quote;
-        let x = quote(&self.x);
-        let value = quote(&self.value_name());
-        let measure = match &self.y {
-            Some(y) => format!("{}({})", self.agg.function(), quote(y)),
-            None => "count(*)".to_string(),
-        };
-        let series = self.series.as_deref().map(quote);
-        let split = series
-            .as_deref()
-            .map(|s| format!("{s}, "))
-            .unwrap_or_default();
+        let (x, value, measure, series, split) = self.sql_parts(false);
         let order = match (&series, ordered) {
             (None, false) => format!("{value} DESC"),
             (None, true) => x.clone(),
@@ -242,8 +193,6 @@ impl Encoding {
              GROUP BY ALL\n\
              ORDER BY {order}"
         );
-        // The heredoc's closing indent comes off every line, so the
-        // statement reads back exactly as written.
         let mut delimiter = "SQL".to_string();
         while sql.lines().any(|line| line.trim() == delimiter) {
             delimiter.push('_');
@@ -263,8 +212,6 @@ impl Encoding {
         text
     }
 
-    /// The `.dash` plot block this pick is, drawn as `kind` (a `.dash` plot
-    /// type) over the grouped answer.
     pub(crate) fn plot(&self, kind: &str) -> Plot {
         Plot {
             name: "chart".into(),
@@ -297,9 +244,6 @@ impl Encoding {
     }
 }
 
-/// The `.dash` plot type a pick draws as `kind` (the chart tab's pick): a
-/// pie needs categories and one series, a map needs no pick at all; Auto
-/// draws an area over time and bars otherwise.
 pub(crate) fn dash_kind(kind: ChartKind, temporal: bool, split: bool) -> &'static str {
     match kind {
         ChartKind::Bar => "bar",
@@ -312,7 +256,6 @@ pub(crate) fn dash_kind(kind: ChartKind, temporal: bool, split: bool) -> &'stati
     }
 }
 
-/// A column name as a `.dash` value: bare when it can be, a string when not.
 fn dash_value(name: &str) -> String {
     let mut chars = name.chars();
     let bare = chars

@@ -1,6 +1,4 @@
-//! The lazy S3 browse tree: node model, the async listing that fills it in
-//! on expand, and the `TreeItem` projection `build_tree_items` hangs off the
-//! schema tree's S3 root.
+//! Lazy S3 browse tree: node model, async listing on expand, and `TreeItem` projection.
 
 use std::collections::HashMap;
 
@@ -18,25 +16,22 @@ enum S3NodeKind {
     File,
 }
 
-/// Lazily loaded children of an S3 tree node (root, bucket, or prefix).
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub(super) enum S3Children {
+    #[default]
     NotLoaded,
     Loading,
     Loaded(Vec<S3Node>),
     Failed(String),
 }
 
-/// One entry of the S3 browse tree kept by the sidebar.
 #[derive(Clone)]
 pub(super) struct S3Node {
     id: SharedString,
     label: String,
     kind: S3NodeKind,
-    /// Bucket + prefix used to list this node's children on expand.
     bucket: String,
     prefix: String,
-    /// `s3://bucket/key` for files, used to generate the SELECT query.
     s3_uri: Option<String>,
     detail: Option<String>,
     children: S3Children,
@@ -44,18 +39,27 @@ pub(super) struct S3Node {
 }
 
 impl S3Node {
-    fn bucket_node(name: String) -> Self {
+    fn base(id: String, label: String, kind: S3NodeKind, bucket: String) -> Self {
         Self {
-            id: format!("s3:bucket:{name}").into(),
-            label: name.clone(),
-            kind: S3NodeKind::Bucket,
-            bucket: name,
+            id: id.into(),
+            label,
+            kind,
+            bucket,
             prefix: String::new(),
             s3_uri: None,
             detail: None,
             children: S3Children::NotLoaded,
             expanded: false,
         }
+    }
+
+    fn bucket_node(name: String) -> Self {
+        Self::base(
+            format!("s3:bucket:{name}"),
+            name.clone(),
+            S3NodeKind::Bucket,
+            name,
+        )
     }
 
     fn prefix_node(bucket: &str, prefix: String) -> Self {
@@ -66,52 +70,37 @@ impl S3Node {
             .unwrap_or(&prefix)
             .to_string();
         Self {
-            id: format!("s3:prefix:{bucket}/{prefix}").into(),
-            label,
-            kind: S3NodeKind::Prefix,
-            bucket: bucket.to_string(),
-            prefix,
-            s3_uri: None,
-            detail: None,
-            children: S3Children::NotLoaded,
-            expanded: false,
+            prefix: prefix.clone(),
+            ..Self::base(
+                format!("s3:prefix:{bucket}/{prefix}"),
+                label,
+                S3NodeKind::Prefix,
+                bucket.to_string(),
+            )
         }
     }
 
     fn file_node(bucket: &str, key: String, size: i64) -> Self {
         let label = key.rsplit('/').next().unwrap_or(&key).to_string();
         Self {
-            id: format!("s3:file:{bucket}/{key}").into(),
-            label,
-            kind: S3NodeKind::File,
-            bucket: bucket.to_string(),
-            prefix: String::new(),
-            // Only data files DuckDB can read directly get a click-to-query action.
             s3_uri: crate::db::is_data_file(&key).then(|| format!("s3://{bucket}/{key}")),
             detail: Some(format_size(size)),
-            children: S3Children::NotLoaded,
-            expanded: false,
+            ..Self::base(
+                format!("s3:file:{bucket}/{key}"),
+                label,
+                S3NodeKind::File,
+                bucket.to_string(),
+            )
         }
     }
 }
 
-/// Browse state of the S3 root node, kept across tree rebuilds.
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub(super) struct S3Browse {
     pub(super) expanded: bool,
     pub(super) children: S3Children,
 }
 
-impl Default for S3Browse {
-    fn default() -> Self {
-        Self {
-            expanded: false,
-            children: S3Children::NotLoaded,
-        }
-    }
-}
-
-/// Which node's listing an in-flight S3 request belongs to.
 #[derive(Clone)]
 pub(super) enum S3LoadTarget {
     Root,
@@ -123,7 +112,6 @@ enum S3FetchKind {
     Objects { bucket: String, prefix: String },
 }
 
-/// Human-readable object size for the sidebar detail column.
 fn format_size(bytes: i64) -> String {
     if bytes >= 1 << 30 {
         format!("{:.1} GB", bytes as f64 / (1 << 30) as f64)
@@ -136,8 +124,20 @@ fn format_size(bytes: i64) -> String {
     }
 }
 
+fn expand_for_load(
+    expanded_slot: &mut bool,
+    children: &mut S3Children,
+    expanded: bool,
+    target: S3LoadTarget,
+) -> Option<S3LoadTarget> {
+    *expanded_slot = expanded;
+    (expanded && matches!(children, S3Children::NotLoaded)).then(|| {
+        *children = S3Children::Loading;
+        target
+    })
+}
+
 impl Sidebar {
-    /// Track expansion of S3 nodes and kick off lazy listing on first expand.
     pub(super) fn on_tree_event(&mut self, event: &TreeEvent, cx: &mut Context<Self>) {
         let (id, expanded) = match event {
             TreeEvent::Expanded(id) => (id, true),
@@ -150,23 +150,17 @@ impl Sidebar {
             return;
         };
         let load = if id == "s3:root" {
-            browse.expanded = expanded;
-            if expanded && matches!(browse.children, S3Children::NotLoaded) {
-                browse.children = S3Children::Loading;
-                Some(S3LoadTarget::Root)
-            } else {
-                None
-            }
-        } else if let Some(node) = find_s3_node_mut(&mut browse.children, id) {
-            node.expanded = expanded;
-            if expanded && matches!(node.children, S3Children::NotLoaded) {
-                node.children = S3Children::Loading;
-                Some(S3LoadTarget::Node(node.id.clone()))
-            } else {
-                None
-            }
+            expand_for_load(
+                &mut browse.expanded,
+                &mut browse.children,
+                expanded,
+                S3LoadTarget::Root,
+            )
         } else {
-            None
+            find_s3_node_mut(&mut browse.children, id).and_then(|node| {
+                let target = S3LoadTarget::Node(node.id.clone());
+                expand_for_load(&mut node.expanded, &mut node.children, expanded, target)
+            })
         };
 
         if let Some(target) = load {
@@ -175,7 +169,6 @@ impl Sidebar {
         }
     }
 
-    /// Fire the blocking list call for a node that just entered `Loading`.
     fn start_s3_load(&mut self, target: S3LoadTarget, cx: &mut Context<Self>) {
         let Some(config) = self.state.read(cx).s3_config.clone() else {
             return;
@@ -184,8 +177,7 @@ impl Sidebar {
             S3LoadTarget::Root => S3FetchKind::Buckets,
             S3LoadTarget::Node(id) => {
                 let Some((bucket, prefix)) = self.s3_browse.as_ref().and_then(|browse| {
-                    find_s3_node(&browse.children, id)
-                        .map(|node| (node.bucket.clone(), node.prefix.clone()))
+                    find_s3_node(&browse.children, id).map(|n| (n.bucket.clone(), n.prefix.clone()))
                 }) else {
                     return;
                 };
@@ -205,13 +197,13 @@ impl Sidebar {
                         let mut nodes: Vec<S3Node> = listing
                             .prefixes
                             .into_iter()
-                            .map(|prefix| S3Node::prefix_node(bucket, prefix))
+                            .map(|p| S3Node::prefix_node(bucket, p))
                             .collect();
                         nodes.extend(
                             listing
                                 .objects
                                 .into_iter()
-                                .map(|object| S3Node::file_node(bucket, object.key, object.size)),
+                                .map(|o| S3Node::file_node(bucket, o.key, o.size)),
                         );
                         Ok(nodes)
                     }
@@ -219,7 +211,7 @@ impl Sidebar {
             })
             .await;
             this.update(cx, |this, cx| {
-                this.finish_s3_load(generation, target, result, cx);
+                this.finish_s3_load(generation, target, result, cx)
             })
             .ok();
         })
@@ -253,7 +245,6 @@ impl Sidebar {
         self.rebuild_tree(cx);
     }
 
-    /// Reload the bucket list (also the retry path after a failure).
     pub(super) fn refresh_s3(&mut self, cx: &mut Context<Self>) {
         self.s3_gen = self.s3_gen.wrapping_add(1);
         if let Some(browse) = self.s3_browse.as_mut() {
@@ -266,46 +257,31 @@ impl Sidebar {
 }
 
 fn find_s3_node<'a>(children: &'a S3Children, id: &str) -> Option<&'a S3Node> {
-    fn find_in<'a>(nodes: &'a [S3Node], id: &str) -> Option<&'a S3Node> {
-        for node in nodes {
-            if node.id.as_ref() == id {
-                return Some(node);
-            }
-            if let Some(found) = find_s3_node(&node.children, id) {
-                return Some(found);
-            }
-        }
-        None
-    }
-    match children {
-        S3Children::Loaded(nodes) => find_in(nodes, id),
-        _ => None,
-    }
+    let S3Children::Loaded(nodes) = children else {
+        return None;
+    };
+    nodes.iter().find_map(|node| {
+        (node.id.as_ref() == id)
+            .then_some(node)
+            .or_else(|| find_s3_node(&node.children, id))
+    })
 }
 
 fn find_s3_node_mut<'a>(children: &'a mut S3Children, id: &str) -> Option<&'a mut S3Node> {
-    fn find_in<'a>(nodes: &'a mut [S3Node], id: &str) -> Option<&'a mut S3Node> {
-        for node in nodes {
-            if node.id.as_ref() == id {
-                return Some(node);
-            }
-            if let S3Children::Loaded(children) = &mut node.children {
-                if let Some(found) = find_in(children, id) {
-                    return Some(found);
-                }
-            }
+    let S3Children::Loaded(nodes) = children else {
+        return None;
+    };
+    for node in nodes {
+        if node.id.as_ref() == id {
+            return Some(node);
         }
-        None
+        if let Some(found) = find_s3_node_mut(&mut node.children, id) {
+            return Some(found);
+        }
     }
-    match children {
-        S3Children::Loaded(nodes) => find_in(nodes, id),
-        _ => None,
-    }
+    None
 }
 
-/// Children of an S3 node: loading/error placeholders until the listing
-/// arrives. An unloaded node still needs one (disabled) child so the tree
-/// treats it as an expandable folder.
 pub(super) fn s3_children_items(
     parent_id: &str,
     children: &S3Children,
@@ -324,13 +300,10 @@ pub(super) fn s3_children_items(
             vec![placeholder("loading", tr("sidebar.s3.loading").to_string())]
         }
         S3Children::Failed(message) => vec![placeholder("error", message.clone())],
-        S3Children::Loaded(nodes) => {
-            if nodes.is_empty() {
-                vec![placeholder("empty", tr("sidebar.s3.empty").to_string())]
-            } else {
-                nodes.iter().map(|node| s3_node_item(node, meta)).collect()
-            }
+        S3Children::Loaded(nodes) if nodes.is_empty() => {
+            vec![placeholder("empty", tr("sidebar.s3.empty").to_string())]
         }
+        S3Children::Loaded(nodes) => nodes.iter().map(|n| s3_node_item(n, meta)).collect(),
     }
 }
 

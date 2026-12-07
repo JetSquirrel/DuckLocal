@@ -1,15 +1,12 @@
-//! SQL the sidebar generates for its row actions: `SELECT` previews for
-//! tables, columns, and S3 files, `ALTER COLUMN` for type edits — and the
-//! table description "Copy table info" puts on the clipboard. Pure
-//! functions, tested as such.
+//! Generated SQL (`SELECT`, `ALTER COLUMN`) and Markdown table descriptions.
+
+use std::fmt::Write;
 
 use super::model::{ColumnRef, TableRef};
 use crate::schema::{NodeKind, TableInfo};
 use crate::script::SearchPath;
 use crate::ui::completion::{identifier_insert, relative_table_name};
 
-/// Quoted table path for generated SQL, as short as `path` allows: after
-/// `USE nl_railway`, a preview reads `FROM stations`.
 fn qualified_table_name(table: &TableRef, path: Option<&SearchPath>) -> String {
     relative_table_name(path, &table.database, &table.schema, &table.name)
 }
@@ -21,8 +18,6 @@ pub(super) fn select_star_sql(table: &TableRef, path: Option<&SearchPath>) -> St
     )
 }
 
-/// The whole relation, for a column overview: a `LIMIT` would summarize the
-/// first rows instead of the table.
 pub(super) fn overview_sql(table: &TableRef, path: Option<&SearchPath>) -> String {
     format!("FROM {};", qualified_table_name(table, path))
 }
@@ -31,8 +26,6 @@ pub(super) fn select_column_sql(column: &ColumnRef, path: Option<&SearchPath>) -
     select_columns_sql(&column.table, &[column.name.as_str()], path)
 }
 
-/// The picked columns of `table`, in the order given; none picked is every
-/// column.
 pub(super) fn select_columns_sql(
     table: &TableRef,
     names: &[&str],
@@ -41,7 +34,7 @@ pub(super) fn select_columns_sql(
     if names.is_empty() {
         return select_star_sql(table, path);
     }
-    let columns: Vec<String> = names.iter().map(|name| identifier_insert(name)).collect();
+    let columns: Vec<String> = names.iter().map(|n| identifier_insert(n)).collect();
     format!(
         "SELECT {}\nFROM {}\nLIMIT 100;",
         columns.join(", "),
@@ -49,9 +42,6 @@ pub(super) fn select_columns_sql(
     )
 }
 
-/// `new_type` stays raw: types with parameters (`DECIMAL(10,2)`) are valid
-/// input, and the database owner is the one typing it. Always fully
-/// qualified: it runs right away, not in the user's session context.
 pub(super) fn alter_column_type_sql(column: &ColumnRef, new_type: &str) -> String {
     format!(
         "ALTER TABLE {} ALTER COLUMN {} SET DATA TYPE {new_type}",
@@ -64,9 +54,6 @@ pub(super) fn select_s3_file_sql(uri: &str) -> String {
     format!("SELECT *\nFROM '{}'\nLIMIT 100;", uri.replace('\'', "''"))
 }
 
-/// A table as Markdown, for pasting into a chat, an issue or an agent's
-/// prompt: the name a query uses, what it is, its size, and every column
-/// with its type.
 pub(super) fn table_info_text(table: &TableInfo) -> String {
     let name = relative_table_name(None, &table.database, &table.schema, &table.name);
     let kind = match table.kind {
@@ -75,19 +62,19 @@ pub(super) fn table_info_text(table: &TableInfo) -> String {
     };
     let rows = table
         .estimated_rows
-        .map(|rows| format!(", ~{rows} rows"))
+        .map(|n| format!(", ~{n} rows"))
         .unwrap_or_default();
     let mut text = format!(
         "{name} ({kind}{rows}, {} columns)\n\n| column | type |\n|---|---|\n",
         table.columns.len()
     );
-    for column in &table.columns {
-        // A pipe in a name would end the cell early.
-        text.push_str(&format!(
-            "| {} | {} |\n",
-            column.name.replace('|', "\\|"),
-            column.data_type
-        ));
+    for col in &table.columns {
+        let _ = writeln!(
+            text,
+            "| {} | {} |",
+            col.name.replace('|', "\\|"),
+            col.data_type
+        );
     }
     text
 }

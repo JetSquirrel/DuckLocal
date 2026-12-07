@@ -117,8 +117,8 @@ impl SizeScale {
                 } else {
                     1.
                 };
-                let d = (MIN_SIZED + (MAX_SIZED - MIN_SIZED) * t as f32)
-                    .clamp(MIN_SIZED, MAX_SIZED);
+                let d =
+                    (MIN_SIZED + (MAX_SIZED - MIN_SIZED) * t as f32).clamp(MIN_SIZED, MAX_SIZED);
                 d.is_finite().then_some(d)
             }
             _ => None,
@@ -248,15 +248,26 @@ impl GeoData {
             None => category_column(result, &valid, label_ix),
         };
 
-        // The scale's ends come from the values that can sit on it.
+        // Parse the size column once: find `(min, max)` across all valid rows
+        // while keeping the parsed values for the plotted slice.
+        let plotted_len = valid_count.min(MAX_GEO_POINTS);
+        let mut parsed_sizes: Vec<Option<f64>> = Vec::new();
         let size_key = style.size.and_then(|(column, scale)| {
-            let (min, max) = valid
-                .iter()
-                .filter_map(|(ix, _, _)| parse_number(result.rows[*ix].get(column)?))
-                .filter(|value| scale.usable(*value))
-                .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), v| {
-                    (lo.min(v), hi.max(v))
-                });
+            parsed_sizes.reserve(plotted_len);
+            let mut min = f64::INFINITY;
+            let mut max = f64::NEG_INFINITY;
+            for (k, &(ix, _, _)) in valid.iter().enumerate() {
+                let parsed = result.rows[ix]
+                    .get(column)
+                    .and_then(|cell| parse_number(cell));
+                if k < plotted_len {
+                    parsed_sizes.push(parsed);
+                }
+                if let Some(v) = parsed.filter(|v| scale.usable(*v)) {
+                    min = min.min(v);
+                    max = max.max(v);
+                }
+            }
             (min.is_finite() && max.is_finite() && min <= max)
                 .then_some((column, SizeKey { scale, min, max }))
         });
@@ -283,7 +294,8 @@ impl GeoData {
         let mut points: Vec<GeoPoint> = valid
             .into_iter()
             .take(MAX_GEO_POINTS)
-            .map(|(ix, lat, lng)| {
+            .enumerate()
+            .map(|(k, (ix, lat, lng))| {
                 let row = &result.rows[ix];
                 let label = match label_ix.and_then(|l| row.get(l)) {
                     Some(text) => text.clone().into(),
@@ -293,9 +305,7 @@ impl GeoData {
                     .as_ref()
                     .and_then(|c| row.get(c.column).map(|v| c.slot(v)));
                 let diameter = match (&size_key, style.size) {
-                    (Some((column, key)), _) => row
-                        .get(*column)
-                        .and_then(|cell| parse_number(cell))
+                    (Some((_, key)), _) => parsed_sizes[k]
                         .and_then(|value| key.scale.diameter(value, key.min, key.max))
                         .unwrap_or_else(|| {
                             size_missing += 1;
@@ -384,17 +394,19 @@ impl GeoData {
 /// `(row index, latitude, longitude)` for every row whose two cells parse as
 /// coordinates in range.
 fn valid_coordinates(result: &QueryResult, lat_ix: usize, lng_ix: usize) -> Vec<(usize, f64, f64)> {
-    result
-        .rows
-        .iter()
-        .enumerate()
-        .filter_map(|(ix, row)| {
-            let lat = parse_number(row.get(lat_ix)?)?;
-            let lng = parse_number(row.get(lng_ix)?)?;
-            ((-90.0..=90.0).contains(&lat) && (-180.0..=180.0).contains(&lng))
-                .then_some((ix, lat, lng))
-        })
-        .collect()
+    let mut valid = Vec::with_capacity(result.rows.len());
+    for (ix, row) in result.rows.iter().enumerate() {
+        let Some(lat) = row.get(lat_ix).and_then(|s| parse_number(s)) else {
+            continue;
+        };
+        let Some(lng) = row.get(lng_ix).and_then(|s| parse_number(s)) else {
+            continue;
+        };
+        if (-90.0..=90.0).contains(&lat) && (-180.0..=180.0).contains(&lng) {
+            valid.push((ix, lat, lng));
+        }
+    }
+    valid
 }
 
 /// The latitude and longitude columns names alone suggest, as `detect` finds
@@ -641,9 +653,12 @@ fn fitted_extent(points: &[GeoPoint]) -> ((f64, f64, f64, f64), usize) {
         return (full, 0);
     }
     let quantiles = |mut values: Vec<f64>| {
-        values.sort_by(f64::total_cmp);
-        let cut = (((values.len() as f64) * OUTLIER_SHARE) as usize).max(OUTLIER_MIN);
-        (values[cut], values[values.len() - 1 - cut])
+        let len = values.len();
+        let cut = (((len as f64) * OUTLIER_SHARE) as usize).max(OUTLIER_MIN);
+        let hi_ix = len - 1 - cut;
+        let (_, &mut lo, right) = values.select_nth_unstable_by(cut, f64::total_cmp);
+        let (_, &mut hi, _) = right.select_nth_unstable_by(hi_ix - cut - 1, f64::total_cmp);
+        (lo, hi)
     };
     let (x0, x1) = quantiles(points.iter().map(|p| p.x).collect());
     let (y0, y1) = quantiles(points.iter().map(|p| p.y).collect());
@@ -712,28 +727,24 @@ fn nice_step(span: f64, pixels: f64) -> f64 {
 /// non-finite bounds can never allocate an unbounded graticule.
 fn steps_within(min: f64, max: f64, step: f64) -> impl Iterator<Item = f64> {
     const MAX_GRATICULE_STEPS: i64 = 10_000;
-    let (first, last) = if min.is_finite()
-        && max.is_finite()
-        && step.is_finite()
-        && step > 0.
-        && min <= max
-    {
-        let first_f = (min / step).ceil();
-        let last_f = (max / step).floor();
-        if first_f.is_finite()
-            && last_f.is_finite()
-            && first_f >= i64::MIN as f64
-            && last_f <= i64::MAX as f64
-        {
-            let first = first_f as i64;
-            let last = (last_f as i64).min(first.saturating_add(MAX_GRATICULE_STEPS));
-            (first, last)
+    let (first, last) =
+        if min.is_finite() && max.is_finite() && step.is_finite() && step > 0. && min <= max {
+            let first_f = (min / step).ceil();
+            let last_f = (max / step).floor();
+            if first_f.is_finite()
+                && last_f.is_finite()
+                && first_f >= i64::MIN as f64
+                && last_f <= i64::MAX as f64
+            {
+                let first = first_f as i64;
+                let last = (last_f as i64).min(first.saturating_add(MAX_GRATICULE_STEPS));
+                (first, last)
+            } else {
+                (1, 0)
+            }
         } else {
             (1, 0)
-        }
-    } else {
-        (1, 0)
-    };
+        };
     (first..=last).map(move |k| k as f64 * step)
 }
 
@@ -982,18 +993,37 @@ impl Plot for GeoPlot {
         // Held to the sheet: a point the view leaves out (`outside`) is not
         // drawn over the axis labels.
         let ring = background;
+        let default_color = cx.theme().blue;
+        let cat_colors: Vec<Hsla> = (0..self.data.categories.len())
+            .map(|slot| self.data.category_color(slot, cx))
+            .collect();
         let sheet = ContentMask {
             bounds: area.dilate(px(DOT_SIZE / 2.)),
         };
+        let (clip_l, clip_r) = (
+            view.area.origin.x - DOT_SIZE / 2.,
+            view.area.origin.x + view.area.size.width + DOT_SIZE / 2.,
+        );
+        let (clip_t, clip_b) = (
+            view.area.origin.y - DOT_SIZE / 2.,
+            view.area.origin.y + view.area.size.height + DOT_SIZE / 2.,
+        );
         window.with_content_mask(Some(sheet), |window| {
             for p in self.data.points.iter() {
                 let (x, y) = view.project(p.x, p.y);
-                let color = self.color_of(p, cx);
                 let d = p.diameter;
-                let origin = bounds.origin + point(px(x - d / 2.), px(y - d / 2.));
+                let r = d / 2.;
+                if x + r < clip_l || x - r > clip_r || y + r < clip_t || y - r > clip_b {
+                    continue;
+                }
+                let color = p
+                    .category
+                    .and_then(|slot| cat_colors.get(slot).copied())
+                    .unwrap_or(default_color);
+                let origin = bounds.origin + point(px(x - r), px(y - r));
                 window.paint_quad(quad(
                     Bounds::new(origin, size(px(d), px(d))),
-                    px(d / 2.),
+                    px(r),
                     Background::from(color),
                     px(1.),
                     ring,
@@ -1162,9 +1192,9 @@ mod tests {
     // Deliberately not `use super::*`: that pulls in `gpui_kit::*`, whose
     // `test` macro shadows the built-in `#[test]`.
     use super::{
-        extent_is_finite, format_degrees, inverse_mercator_y, is_lat_name, is_lng_name,
-        mercator_y, nice_step, steps_within, GeoData, MapStyle, SizeScale, DOT_SIZE,
-        MAX_CATEGORIES, MAX_SIZED, MIN_SIZED,
+        extent_is_finite, format_degrees, inverse_mercator_y, is_lat_name, is_lng_name, mercator_y,
+        nice_step, steps_within, GeoData, MapStyle, SizeScale, DOT_SIZE, MAX_CATEGORIES, MAX_SIZED,
+        MIN_SIZED,
     };
     use crate::query::{ColumnKind, ColumnMeta, QueryResult};
 

@@ -1,26 +1,4 @@
-//! `ducklocal schema`: what there is to query, sized for a prompt.
-//!
-//! An agent about to write SQL needs the relations and their columns, and
-//! learning them one `DESCRIBE` at a time costs a call per table. This answers
-//! in one: data files (PATHs — files, folders and globs, expanded the way the
-//! GUI expands a drop) and, with a database, its tables and views. A glob is
-//! one relation, as a dashboard `source` reads it, when its files share a
-//! reader; a folder is its files.
-//!
-//! A small catalog comes back whole. A large one would drown the prompt it is
-//! meant for, so past [`FULL_RELATIONS`] relations or [`FULL_COLUMNS`] columns
-//! only the [`SUMMARY_FULL`] largest keep their columns; the rest are listed
-//! by name, kind, rows and column count, and the output says how to ask for
-//! one of them whole (`--table`) or for everything (`--full`).
-//!
-//! `--stats` goes one level deeper on one relation: exact per-column
-//! statistics (nulls, distinct, min/max, median, decimals, day coverage) —
-//! what decides a chart's axis before one is drawn. It is `profile.rs`'s
-//! report; `ducklocal profile` remains as its deprecated spelling.
-//!
-//! Every relation carries `from`: the SQL that reads it, ready to paste after
-//! `FROM`. Row counts are what is cheap to know — a table's estimate, a
-//! Parquet footer's count — and `null` where knowing would mean a scan.
+//! `ducklocal schema`: prompt-sized JSON catalog of data files, globs, and database relations.
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -58,48 +36,38 @@ With --stats: {target, row_count,
 columns: [{name, type, nulls, distinct, ...}]}.
 ";
 
+const fn flag(name: &'static str, takes_value: bool) -> FlagSpec {
+    FlagSpec { name, takes_value }
+}
+
 const SPEC: &[FlagSpec] = &[
-    FlagSpec {
-        name: "--database",
-        takes_value: true,
-    },
-    FlagSpec {
-        name: "--table",
-        takes_value: true,
-    },
-    FlagSpec {
-        name: "--full",
-        takes_value: false,
-    },
-    FlagSpec {
-        name: "--stats",
-        takes_value: false,
-    },
+    flag("--database", true),
+    flag("--table", true),
+    flag("--full", false),
+    flag("--stats", false),
 ];
 
-/// A catalog up to this many relations comes back whole.
 const FULL_RELATIONS: usize = 12;
-/// …and up to this many columns across them.
 const FULL_COLUMNS: usize = 400;
-/// How many relations keep their columns in a summary.
 const SUMMARY_FULL: usize = 5;
 
-/// One queryable thing, before the output decides how much of it to show.
+#[derive(serde::Serialize)]
 struct Relation {
     name: String,
     kind: &'static str,
     from: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
     path: Option<String>,
-    /// What `--stats` profiles: a file's path as shown, or a table's name.
+    #[serde(skip)]
     target: String,
     rows: Option<i64>,
+    #[serde(skip)]
     columns: Vec<(String, String)>,
-    /// Why its columns could not be read: the file is there but DuckDB could
-    /// not describe it.
+    #[serde(skip_serializing_if = "Option::is_none")]
     error: Option<String>,
-    /// A workbook's sheets, which have no table function to read them by.
+    #[serde(skip_serializing_if = "Option::is_none")]
     sheets: Option<Vec<String>>,
-    /// How many files a glob matched.
+    #[serde(skip_serializing_if = "Option::is_none")]
     files: Option<usize>,
 }
 
@@ -112,19 +80,16 @@ pub(crate) fn run(args: &[OsString]) -> Result<String, CliError> {
     let mut stats = false;
     for arg in parse_args("schema", args, SPEC, &[])? {
         match arg {
-            Arg::Flag("--database", Some(value)) => {
-                database = Some(crate::cli::database_path(&value)?);
-            }
-            Arg::Flag("--table", Some(value)) => {
+            Arg::Flag("--database", Some(v)) => database = Some(crate::cli::database_path(&v)?),
+            Arg::Flag("--table", Some(v)) => {
                 table = Some(
-                    value
-                        .into_string()
+                    v.into_string()
                         .map_err(|_| CliError::argument("--table must be UTF-8"))?,
                 );
             }
             Arg::Flag("--full", None) => full = true,
             Arg::Flag("--stats", None) => stats = true,
-            Arg::Positional(value) => paths.push(value.to_string_lossy().into_owned()),
+            Arg::Positional(v) => paths.push(v.to_string_lossy().into_owned()),
             _ => {
                 return Err(CliError::failure(
                     "internal",
@@ -134,8 +99,6 @@ pub(crate) fn run(args: &[OsString]) -> Result<String, CliError> {
         }
     }
 
-    // PATHs resolve as the GUI resolves them, database files included: a
-    // `.duckdb` named as a PATH is the same request as --database.
     let sources = crate::sources::resolve(&paths);
     if !sources.problems.is_empty() {
         return Err(CliError::argument(sources.problems.join("\n")));
@@ -155,7 +118,6 @@ pub(crate) fn run(args: &[OsString]) -> Result<String, CliError> {
             ),
         );
     }
-
     if stats && full {
         return Err(CliError::argument(
             "--stats and --full are two answers; ask for one",
@@ -163,14 +125,12 @@ pub(crate) fn run(args: &[OsString]) -> Result<String, CliError> {
     }
 
     let connection = crate::cli::open(database.clone(), false)?;
-    // Canonical, as the files are: on Windows a shell's `E:\proj` and the
-    // disk's `E:\Proj` are one folder, and only matching spellings strip.
+    // Canonicalize cwd to match canonicalized file paths (matters for Windows drive/case).
     let cwd = std::env::current_dir().unwrap_or_default();
     let cwd = crate::sources::canonical_file_path(&cwd.to_string_lossy())
         .map(PathBuf::from)
         .unwrap_or(cwd);
-    // A glob over files of one format reads as one relation; its files are
-    // not listed again on their own.
+
     let mut relations = Vec::new();
     let mut in_a_glob = std::collections::HashSet::new();
     for path in &paths {
@@ -205,8 +165,7 @@ pub(crate) fn run(args: &[OsString]) -> Result<String, CliError> {
         };
         let found = relations.swap_remove(index);
         if stats {
-            drop(connection);
-            return crate::cli::profile_target(&found.target, database);
+            return profile_relation(&connection, &found);
         }
         return Ok(json!({
             "detail": "full",
@@ -218,27 +177,25 @@ pub(crate) fn run(args: &[OsString]) -> Result<String, CliError> {
 
     if stats {
         let [only] = relations.as_slice() else {
+            const SHOWN: usize = 8;
+            let mut names: Vec<&str> = relations
+                .iter()
+                .take(SHOWN)
+                .map(|r| r.name.as_str())
+                .collect();
+            if relations.len() > SHOWN {
+                names.push("…");
+            }
             return Err(CliError::argument(format!(
                 "--stats profiles one relation; these arguments name {}",
                 relations.len()
             ))
-            .with_hint({
-                // The names to pick from, enough of them to pick by.
-                const SHOWN: usize = 8;
-                let mut names: Vec<&str> = relations
-                    .iter()
-                    .take(SHOWN)
-                    .map(|r| r.name.as_str())
-                    .collect();
-                if relations.len() > SHOWN {
-                    names.push("…");
-                }
-                format!("Add --table NAME to pick one: {}", names.join(", "))
-            }));
+            .with_hint(format!(
+                "Add --table NAME to pick one: {}",
+                names.join(", ")
+            )));
         };
-        let target = only.target.clone();
-        drop(connection);
-        return crate::cli::profile_target(&target, database);
+        return profile_relation(&connection, only);
     }
 
     let total_columns: usize = relations.iter().map(|r| r.columns.len()).sum();
@@ -267,65 +224,49 @@ pub(crate) fn run(args: &[OsString]) -> Result<String, CliError> {
     Ok(output.to_string())
 }
 
-/// A relation as output: everything, or everything but the column list.
-fn entry(relation: &Relation, with_columns: bool) -> Value {
-    let mut value = json!({
-        "name": relation.name,
-        "kind": relation.kind,
-        "from": relation.from,
-        "rows": relation.rows,
-        "column_count": relation.columns.len(),
-    });
-    if let Some(path) = &relation.path {
-        value["path"] = json!(path);
-    }
-    if let Some(error) = &relation.error {
-        value["error"] = json!(error);
-    }
-    if let Some(sheets) = &relation.sheets {
-        value["sheets"] = json!(sheets);
-    }
-    if let Some(files) = relation.files {
-        value["files"] = json!(files);
-    }
-    if with_columns {
-        value["columns"] = json!(relation
-            .columns
-            .iter()
-            .map(|(name, ty)| json!({"name": name, "type": ty}))
-            .collect::<Vec<_>>());
-    }
-    value
+#[derive(serde::Serialize)]
+struct RelationEntry<'a> {
+    #[serde(flatten)]
+    relation: &'a Relation,
+    column_count: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    columns: Option<Vec<Value>>,
 }
 
-/// Which relations keep their columns in a summary: the `n` with the most
-/// rows, unknown counts after known ones, catalog order breaking ties.
+fn entry(relation: &Relation, with_columns: bool) -> RelationEntry<'_> {
+    RelationEntry {
+        relation,
+        column_count: relation.columns.len(),
+        columns: with_columns.then(|| {
+            relation
+                .columns
+                .iter()
+                .map(|(name, ty)| json!({"name": name, "type": ty}))
+                .collect()
+        }),
+    }
+}
+
 fn largest(relations: &[Relation], n: usize) -> Vec<bool> {
     let mut order: Vec<usize> = (0..relations.len()).collect();
     order.sort_by_key(|&ix| std::cmp::Reverse(relations[ix].rows.unwrap_or(-1)));
     let mut keep = vec![false; relations.len()];
-    for &ix in order.iter().take(n) {
-        keep[ix] = true;
-    }
+    order.iter().take(n).for_each(|&ix| keep[ix] = true);
     keep
 }
 
-/// `--table` matches a relation's name as listed, its unqualified table name,
-/// or — for a file — the path as given or its file name.
-/// The relation name `wanted` is a slip of — one or two edits away, ignoring
-/// case — as DuckDB suggests for a table a query misnames.
 fn closest_name<'a>(relations: &'a [Relation], wanted: &str) -> Option<&'a str> {
     let wanted = wanted.trim().to_lowercase();
     relations
         .iter()
         .map(|r| {
-            let distance = crate::cli::edit_distance(&wanted, &r.name.to_lowercase());
-            (distance, r.name.as_str())
+            (
+                crate::cli::edit_distance(&wanted, &r.name.to_lowercase()),
+                r.name.as_str(),
+            )
         })
-        // A short name is a few edits from anything; it has to keep most of
-        // its letters to be a slip.
-        .filter(|(distance, _)| *distance <= 2 && *distance * 2 < wanted.chars().count())
-        .min_by_key(|(distance, _)| *distance)
+        .filter(|(d, _)| *d <= 2 && *d * 2 < wanted.chars().count())
+        .min_by_key(|(d, _)| *d)
         .map(|(_, name)| name)
 }
 
@@ -334,10 +275,14 @@ fn names_match(relation: &Relation, wanted: &str) -> bool {
     if relation.name.eq_ignore_ascii_case(wanted) {
         return true;
     }
-    if let Some(last) = relation.name.rsplit('.').next() {
-        if relation.kind != "file" && last.eq_ignore_ascii_case(wanted) {
-            return true;
-        }
+    if relation.kind != "file"
+        && relation
+            .name
+            .rsplit('.')
+            .next()
+            .is_some_and(|last| last.eq_ignore_ascii_case(wanted))
+    {
+        return true;
     }
     relation.path.as_deref().is_some_and(|path| {
         path == wanted
@@ -347,15 +292,69 @@ fn names_match(relation: &Relation, wanted: &str) -> bool {
     })
 }
 
-/// A data file as a relation: its columns per DuckDB's reader, and its row
-/// count when the format keeps one.
+fn sql_literal(path: &str) -> String {
+    format!("'{}'", path.replace('\'', "''"))
+}
+
+fn reader_relation(
+    connection: &duckdb::Connection,
+    kind: &'static str,
+    reader: &str,
+    read_path: &str,
+    shown: String,
+    empty: bool,
+    files: Option<usize>,
+) -> Relation {
+    let read_lit = sql_literal(read_path);
+    // DuckDB reads an empty CSV as one synthetic `column0` VARCHAR column.
+    let (columns, error) = if empty {
+        (Vec::new(), Some("The file is empty (0 bytes)".to_string()))
+    } else {
+        match describe(connection, &format!("SELECT * FROM {reader}({read_lit})")) {
+            Ok(columns) => (columns, None),
+            Err(message) => (Vec::new(), Some(message)),
+        }
+    };
+    let rows = if empty {
+        Some(0)
+    } else if reader == "read_parquet" {
+        connection
+            .query_row(
+                &format!("SELECT sum(num_rows)::BIGINT FROM parquet_file_metadata({read_lit})"),
+                [],
+                |row| row.get::<_, Option<i64>>(0),
+            )
+            .ok()
+            .flatten()
+    } else {
+        None
+    };
+    let shown_lit = sql_literal(&shown);
+    let from = if reader == "read_csv_auto" && !read_path.to_ascii_lowercase().ends_with(".csv") {
+        format!("{reader}({shown_lit})")
+    } else {
+        shown_lit
+    };
+    Relation {
+        name: shown.clone(),
+        kind,
+        from,
+        target: shown.clone(),
+        path: Some(shown),
+        rows,
+        columns,
+        error,
+        sheets: None,
+        files,
+    }
+}
+
 #[hotpath::measure]
 fn file_relation(connection: &duckdb::Connection, file: &str, cwd: &Path) -> Relation {
     let shown = Path::new(file)
         .strip_prefix(cwd)
         .map(|p| p.to_string_lossy().into_owned())
         .unwrap_or_else(|_| file.to_string());
-    let literal = format!("'{}'", shown.replace('\'', "''"));
     if crate::db::is_excel_file(file) {
         return Relation {
             name: shown.clone(),
@@ -375,64 +374,22 @@ fn file_relation(connection: &duckdb::Connection, file: &str, cwd: &Path) -> Rel
         };
     }
     let reader = crate::db::data_file_reader(file).unwrap_or("read_csv_auto");
-    let absolute = format!("'{}'", file.replace('\'', "''"));
-    // DuckDB reads an empty CSV as one VARCHAR column named column0, which
-    // is a column the file does not have.
     let empty = std::fs::metadata(file).is_ok_and(|m| m.len() == 0);
-    let (columns, error) = if empty {
-        (Vec::new(), Some("The file is empty (0 bytes)".to_string()))
-    } else {
-        match describe(connection, &format!("SELECT * FROM {reader}({absolute})")) {
-            Ok(columns) => (columns, None),
-            Err(message) => (Vec::new(), Some(message)),
-        }
-    };
-    let rows = (reader == "read_parquet")
-        .then(|| {
-            connection
-                .query_row(
-                    &format!("SELECT sum(num_rows)::BIGINT FROM parquet_file_metadata({absolute})"),
-                    [],
-                    |row| row.get::<_, Option<i64>>(0),
-                )
-                .ok()
-                .flatten()
-        })
-        .flatten();
-    Relation {
-        name: shown.clone(),
-        kind: "file",
-        // A quoted path is how DuckDB reads a file by its extension; the
-        // explicit reader is only needed where the extension is ambiguous.
-        from: if reader == "read_csv_auto" && !file.to_ascii_lowercase().ends_with(".csv") {
-            format!("{reader}({literal})")
-        } else {
-            literal
-        },
-        target: shown.clone(),
-        path: Some(shown),
-        rows: if empty { Some(0) } else { rows },
-        columns,
-        error,
-        sheets: None,
-        files: None,
-    }
+    reader_relation(connection, "file", reader, file, shown, empty, None)
 }
 
-/// Glob `pattern` as one relation over its matched `files`, read the way a
-/// `source` reads it — `None` when they are not all of one format (or the
-/// pattern matched nothing), and are listed one by one instead.
 fn glob_relation(
     connection: &duckdb::Connection,
     pattern: &str,
     files: &[String],
     cwd: &Path,
 ) -> Option<Relation> {
-    let first = files.first()?;
-    let reader = crate::db::data_file_reader(first)?;
+    // Reusing a broad wildcard in DuckDB would also open ignored non-data files.
+    let reader = crate::db::data_file_reader(pattern)?;
+    files.first()?;
     if files
         .iter()
-        .any(|file| crate::db::data_file_reader(file) != Some(reader))
+        .any(|f| crate::db::data_file_reader(f) != Some(reader))
     {
         return None;
     }
@@ -441,46 +398,17 @@ fn glob_relation(
         .strip_prefix(cwd)
         .map(|p| p.to_string_lossy().into_owned())
         .unwrap_or_else(|_| pattern.to_string());
-    let literal = |path: &str| format!("'{}'", path.replace('\'', "''"));
-    let read = literal(&absolute.to_string_lossy());
-    let (columns, error) = match describe(connection, &format!("SELECT * FROM {reader}({read})")) {
-        Ok(columns) => (columns, None),
-        Err(message) => (Vec::new(), Some(message)),
-    };
-    let rows = (reader == "read_parquet")
-        .then(|| {
-            connection
-                .query_row(
-                    &format!("SELECT sum(num_rows)::BIGINT FROM parquet_file_metadata({read})"),
-                    [],
-                    |row| row.get::<_, Option<i64>>(0),
-                )
-                .ok()
-                .flatten()
-        })
-        .flatten();
-    let csv = pattern.to_ascii_lowercase().ends_with(".csv");
-    Some(Relation {
-        name: shown.clone(),
-        kind: "glob",
-        from: if reader == "read_csv_auto" && !csv {
-            format!("{reader}({})", literal(&shown))
-        } else {
-            literal(&shown)
-        },
-        target: shown.clone(),
-        path: Some(shown),
-        rows,
-        columns,
-        error,
-        sheets: None,
-        files: Some(files.len()),
-    })
+    Some(reader_relation(
+        connection,
+        "glob",
+        reader,
+        &absolute.to_string_lossy(),
+        shown,
+        false,
+        Some(files.len()),
+    ))
 }
 
-/// Every table and view the database holds, named as SQL on this connection
-/// reaches it: bare in the default schema, `schema.table` elsewhere, and
-/// `database.schema.table` outside the attached file.
 fn database_relations(connection: &duckdb::Connection) -> Result<Vec<Relation>, CliError> {
     let current: String = connection
         .query_row("SELECT current_database()", [], |row| row.get(0))
@@ -499,24 +427,21 @@ fn database_relations(connection: &duckdb::Connection) -> Result<Vec<Relation>, 
             } else {
                 vec![&table.name]
             };
+            let name = parts.join(".");
             Relation {
-                name: parts.join("."),
                 kind: match table.kind {
                     crate::schema::NodeKind::Table => "table",
                     crate::schema::NodeKind::View => "view",
                 },
-                from: parts
-                    .iter()
-                    .map(|part| quote(part))
-                    .collect::<Vec<_>>()
-                    .join("."),
+                from: parts.iter().map(|p| quote(p)).collect::<Vec<_>>().join("."),
                 path: None,
-                target: parts.join("."),
+                target: name.clone(),
+                name,
                 rows: table.estimated_rows,
                 columns: table
                     .columns
                     .into_iter()
-                    .map(|column| (column.name, column.data_type))
+                    .map(|c| (c.name, c.data_type))
                     .collect(),
                 error: None,
                 sheets: None,
@@ -526,14 +451,25 @@ fn database_relations(connection: &duckdb::Connection) -> Result<Vec<Relation>, 
         .collect())
 }
 
-/// An identifier as SQL: bare when it can be, double-quoted when not.
+fn profile_relation(conn: &duckdb::Connection, relation: &Relation) -> Result<String, CliError> {
+    let from = if matches!(relation.kind, "table" | "view") {
+        relation.from.clone()
+    } else {
+        crate::profile::relation_of(conn, &relation.target)
+            .map_err(|e| CliError::argument(e.to_string()))?
+    };
+    crate::profile::run(conn, &relation.target, &from)
+        .map(|stats| stats.to_string())
+        .map_err(|e| CliError::failure("sql", e))
+}
+
 fn quote(name: &str) -> String {
     let mut chars = name.chars();
     let plain = chars
         .next()
         .is_some_and(|c| c.is_ascii_lowercase() || c == '_')
         && chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_');
-    if plain {
+    if plain && !crate::cli::is_reserved_keyword(name) {
         name.to_string()
     } else {
         format!("\"{}\"", name.replace('"', "\"\""))
@@ -542,18 +478,12 @@ fn quote(name: &str) -> String {
 
 #[hotpath::measure]
 fn describe(connection: &duckdb::Connection, sql: &str) -> Result<Vec<(String, String)>, String> {
-    let mut statement = connection
+    let mut stmt = connection
         .prepare(&format!("DESCRIBE {sql}"))
         .map_err(|e| e.to_string())?;
-    let mut rows = statement.query([]).map_err(|e| e.to_string())?;
-    let mut columns = Vec::new();
-    while let Some(row) = rows.next().map_err(|e| e.to_string())? {
-        columns.push((
-            row.get::<_, String>(0).map_err(|e| e.to_string())?,
-            row.get::<_, String>(1).map_err(|e| e.to_string())?,
-        ));
-    }
-    Ok(columns)
+    stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+        .and_then(|rows| rows.collect())
+        .map_err(|e| e.to_string())
 }
 
 #[cfg(test)]

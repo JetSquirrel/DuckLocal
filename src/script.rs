@@ -1,18 +1,4 @@
-//! What the editor's Run executes: a script of one or more statements, in
-//! order, on the shared connection — the way the DuckDB shell reads its input.
-//!
-//! A script is split into pieces here rather than by DuckDB's parser for two
-//! reasons. Dot commands (`.tables`, `.schema`) are shell syntax the parser
-//! rejects, and each piece keeps its byte range in the editor text, so an
-//! error in the third statement underlines the third statement.
-//!
-//! Execution stops at the first failure, as the shell's `-bail` does: running
-//! `SELECT` after a failed `ATTACH` would only report a second, misleading
-//! error. Pieces after it are reported as not run.
-//!
-//! The CLI's `query` command stays single-statement on purpose: its JSON
-//! output is one result, and it validates before executing so a script cannot
-//! slip a `COPY … TO` past it.
+//! Multi-statement script splitter and runner (SQL statements and shell dot commands).
 
 use std::ops::Range;
 
@@ -25,60 +11,44 @@ use crate::query::QueryOutcome;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PieceKind {
     Sql,
-    /// A shell command, `.name args` on one line.
     Dot,
 }
 
-/// One statement or dot command of a script.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Piece {
     pub kind: PieceKind,
-    /// Byte range in the script, trimmed, without the terminating `;`.
+    /// Trimmed byte range in the script, excluding any terminating `;`.
     pub range: Range<usize>,
 }
 
-/// Split `script` into statements and dot commands.
-///
-/// Statements end at a `;` outside string literals, quoted identifiers,
-/// dollar-quoted strings and comments; the last one needs none. A dot command
-/// is a line starting with `.` where a statement would start, and ends at the
-/// end of its line. A piece holding only comments is dropped.
+/// Split `script` into SQL statements and line-oriented dot commands, dropping comment-only pieces.
 pub fn split(script: &str) -> Vec<Piece> {
     let bytes = script.as_bytes();
     let mut pieces = Vec::new();
     let mut i = 0;
-    while i < bytes.len() {
-        // Where the next piece's first token is, past blanks and comments.
-        let Some(start) = skip_trivia(script, i) else {
-            break;
-        };
-        if bytes[start] == b'.' {
+    while let Some(start) = skip_trivia(script, i) {
+        let (kind, end) = if bytes[start] == b'.' {
             let end = script[start..]
                 .find('\n')
                 .map_or(script.len(), |ix| start + ix);
-            let text = script[start..end].trim_end();
-            // A trailing `;` is a habit from SQL, not part of the command.
-            let text = text.strip_suffix(';').unwrap_or(text).trim_end();
-            pieces.push(Piece {
-                kind: PieceKind::Dot,
-                range: start..start + text.len(),
-            });
-            i = end;
-            continue;
+            (PieceKind::Dot, end)
+        } else {
+            let end = statement_end(script, start);
+            (PieceKind::Sql, end)
+        };
+        let mut text = script[start..end].trim_end();
+        if kind == PieceKind::Dot {
+            text = text.strip_suffix(';').unwrap_or(text).trim_end();
         }
-        let end = statement_end(script, start);
-        let text = script[start..end].trim_end();
         pieces.push(Piece {
-            kind: PieceKind::Sql,
+            kind,
             range: start..start + text.len(),
         });
-        // Past the `;`, if there was one.
-        i = end + 1;
+        i = end;
     }
     pieces
 }
 
-/// The first byte at or after `from` that is not whitespace or a comment.
 fn skip_trivia(script: &str, mut from: usize) -> Option<usize> {
     let bytes = script.as_bytes();
     loop {
@@ -97,23 +67,22 @@ fn skip_trivia(script: &str, mut from: usize) -> Option<usize> {
     }
 }
 
-/// The byte index of the `;` ending the statement that starts at `start`, or
-/// the script's length when it runs to the end.
 fn statement_end(script: &str, start: usize) -> usize {
     let bytes = script.as_bytes();
     let mut i = start;
     while i < bytes.len() {
         match bytes[i] {
             b';' => return i,
+            // Guard identifier bytes so `col_e'...'` is not misread as an `E'...'` escape string.
             b'E' | b'e'
                 if bytes.get(i + 1) == Some(&b'\'')
                     && (i == start || !is_ident_byte(bytes[i - 1])) =>
             {
-                i = skip_escape_string(script, i + 1);
+                i = skip_quoted(script, i + 1, b'\'', true);
                 continue;
             }
             quote @ (b'\'' | b'"') => {
-                i = skip_quoted(bytes, i, quote);
+                i = skip_quoted(script, i, quote, false);
                 continue;
             }
             b'-' if script[i..].starts_with("--") => {
@@ -140,70 +109,22 @@ fn statement_end(script: &str, start: usize) -> usize {
     bytes.len()
 }
 
-/// Whether `byte` can continue an identifier before a quote, so `col_e'...'`
-/// is not misread as an `E'...'` escape string.
 fn is_ident_byte(byte: u8) -> bool {
     byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'$' || byte >= 0x80
 }
 
-/// Skip a standard single- or double-quoted literal starting at `start`,
-/// where doubled quotes (`''` / `""`) stay inside the literal.
-fn skip_quoted(bytes: &[u8], start: usize, quote: u8) -> usize {
+/// Skip a quoted literal starting at `start` (handling doubled quotes, and `\` escapes when `allow_backslash`).
+fn skip_quoted(script: &str, start: usize, quote: u8, allow_backslash: bool) -> usize {
+    let bytes = script.as_bytes();
     let mut i = start + 1;
     while i < bytes.len() {
-        if bytes[i] == quote {
+        if allow_backslash && bytes[i] == b'\\' {
+            i += 1 + script[i + 1..].chars().next().map_or(0, char::len_utf8);
+        } else if bytes[i] == quote {
             if bytes.get(i + 1) == Some(&quote) {
                 i += 2;
-                continue;
-            }
-            return i + 1;
-        }
-        i += 1;
-    }
-    bytes.len()
-}
-
-/// Skip a DuckDB/PostgreSQL C-style escape string (`E'...'` / `e'...'`)
-/// whose opening quote sits at `quote_start`. Both `\` escapes (`\'`, `\\`)
-/// and doubled quotes (`''`) stay inside the literal.
-fn skip_escape_string(script: &str, quote_start: usize) -> usize {
-    let bytes = script.as_bytes();
-    let mut i = quote_start + 1;
-    while i < bytes.len() {
-        match bytes[i] {
-            b'\\' => {
-                i += 1;
-                if let Some(ch) = script[i..].chars().next() {
-                    i += ch.len_utf8();
-                }
-            }
-            b'\'' => {
-                if bytes.get(i + 1) == Some(&b'\'') {
-                    i += 2;
-                } else {
-                    return i + 1;
-                }
-            }
-            _ => i += 1,
-        }
-    }
-    bytes.len()
-}
-
-/// Skip a block comment starting at `start`, tracking nested `/* ... */`
-/// pairs as DuckDB does.
-fn skip_block_comment(bytes: &[u8], start: usize) -> usize {
-    let mut depth = 1usize;
-    let mut i = start + 2;
-    while i + 1 < bytes.len() {
-        if bytes[i] == b'/' && bytes[i + 1] == b'*' {
-            depth += 1;
-            i += 2;
-        } else if bytes[i] == b'*' && bytes[i + 1] == b'/' {
-            depth -= 1;
-            i += 2;
-            if depth == 0 {
-                return i;
+            } else {
+                return i + 1;
             }
         } else {
             i += 1;
@@ -212,26 +133,43 @@ fn skip_block_comment(bytes: &[u8], start: usize) -> usize {
     bytes.len()
 }
 
-/// `$tag$` or `$$` at the start of `text`, the opening of a dollar-quoted
-/// string. `$1` — a parameter — is not one.
+/// Skip a nested `/* ... */` block comment starting at `start`.
+fn skip_block_comment(bytes: &[u8], start: usize) -> usize {
+    let (mut depth, mut i) = (1usize, start + 2);
+    while i + 1 < bytes.len() {
+        match &bytes[i..i + 2] {
+            b"/*" => {
+                depth += 1;
+                i += 2;
+            }
+            b"*/" => {
+                depth -= 1;
+                i += 2;
+                if depth == 0 {
+                    return i;
+                }
+            }
+            _ => i += 1,
+        }
+    }
+    bytes.len()
+}
+
+/// Match `$tag$` or `$$` at the start of `text` (rejecting digit-leading tags like `$1$`).
 fn dollar_tag(text: &str) -> Option<&str> {
     let rest = &text[1..];
     let len = rest
         .bytes()
         .take_while(|b| b.is_ascii_alphanumeric() || *b == b'_')
         .count();
-    if rest.as_bytes().get(len) != Some(&b'$') {
-        return None;
-    }
-    // A tag cannot start with a digit, or `$1$` would open a string.
-    if rest.as_bytes().first().is_some_and(u8::is_ascii_digit) {
+    if rest.as_bytes().get(len) != Some(&b'$')
+        || rest.as_bytes().first().is_some_and(u8::is_ascii_digit)
+    {
         return None;
     }
     Some(&text[..len + 2])
 }
 
-/// The dot commands this shell understands, for `.help` and for the error an
-/// unknown one gets.
 const DOT_COMMANDS: &[(&str, &str)] = &[
     (".tables ?PATTERN?", "script.dot.help.tables"),
     (".schema ?PATTERN?", "script.dot.help.schema"),
@@ -239,9 +177,6 @@ const DOT_COMMANDS: &[(&str, &str)] = &[
     (".help", "script.dot.help.help"),
 ];
 
-/// The SQL a dot command stands for. `PATTERN` is an `ILIKE` pattern, as in
-/// the DuckDB shell: `%` and `_` are wildcards, and a pattern without them
-/// matches a name exactly (ignoring case).
 pub fn dot_command_sql(command: &str) -> Result<String> {
     let mut words = command.split_whitespace();
     let name = words.next().unwrap_or(".");
@@ -315,15 +250,11 @@ fn help_sql() -> String {
     )
 }
 
-/// One piece of a run script, and what came of it: `None` when an earlier
-/// piece failed and this one never ran.
 pub struct Step {
     pub piece: Piece,
     pub outcome: Option<Result<QueryOutcome>>,
 }
 
-/// The database and schema unqualified names resolve against, as `USE` left
-/// them.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SearchPath {
     pub database: String,
@@ -332,20 +263,16 @@ pub struct SearchPath {
 
 pub struct ScriptOutcome {
     pub steps: Vec<Step>,
-    /// Read after the script ran, so a `USE` in it is reflected; `None` when
-    /// the connection could not say.
     pub search_path: Option<SearchPath>,
 }
 
 impl ScriptOutcome {
-    /// The step a single-result caller reports: the first failure, else the
-    /// last step that returned rows, else the last step.
+    /// First failing step, else the last step returning rows, else the last step.
     pub fn primary(&self) -> Option<usize> {
         primary_step(&self.steps)
     }
 }
 
-/// See [`ScriptOutcome::primary`].
 pub fn primary_step(steps: &[Step]) -> Option<usize> {
     steps
         .iter()
@@ -358,7 +285,6 @@ pub fn primary_step(steps: &[Step]) -> Option<usize> {
         .or_else(|| steps.len().checked_sub(1))
 }
 
-/// Run `script` on the shared connection.
 pub fn run(script: &str) -> Result<ScriptOutcome> {
     crate::db::with_connection(|conn| Ok(run_of(conn, script)))
 }
@@ -404,8 +330,6 @@ pub fn search_path_of(conn: &Connection) -> Option<SearchPath> {
     .ok()
 }
 
-/// A one-line label for a piece: its first line, whitespace collapsed,
-/// shortened to `max_chars`.
 pub fn summary(text: &str, max_chars: usize) -> String {
     let collapsed = text.split_whitespace().collect::<Vec<_>>().join(" ");
     if collapsed.chars().count() <= max_chars {
@@ -601,10 +525,7 @@ mod tests {
         // Nested block comments track depth in both trivia and statement bodies.
         assert_eq!(
             texts("/* outer /* nested ; */ still comment ; */ SELECT 1; SELECT 2"),
-            [
-                (PieceKind::Sql, "SELECT 1"),
-                (PieceKind::Sql, "SELECT 2"),
-            ]
+            [(PieceKind::Sql, "SELECT 1"), (PieceKind::Sql, "SELECT 2"),]
         );
         assert_eq!(
             texts("SELECT /* /* ; */ ; */ 1; SELECT 2"),

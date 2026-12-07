@@ -1,37 +1,4 @@
-//! The view half of a `.dash` spec: the file as a workspace tab.
-//!
-//! `mod.rs` checks a spec without a window; this module draws one. A
-//! `Dashboard` parses and validates its file, runs every query on the window's
-//! connection, and lays the plots out on a twelve-column grid: each plot
-//! spans its `width`, plots fill a row left to right and wrap, and each row is
-//! one panel of a vertical resizable stack — the row heights are the user's
-//! to drag, and a stack taller than the tab scrolls. The data a plot draws is
-//! `prepare`'s business; the view only renders what it prepares. A plot whose
-//! query failed, or whose columns do not resolve, shows the reason in its own
-//! panel: one bad plot never takes the dashboard down. And a reload follows
-//! the app rule: a spec that no longer validates never replaces a working
-//! dashboard — the previous one stays up and the reason appears above it.
-//!
-//! One chart note: the catalog's `BarChart` and `LineChart` draw a single
-//! series and its one multi-series chart fills areas, so every `bar`, a
-//! pivoted `line` and every `scatter` are drawn by the plots in `plot.rs` —
-//! grouped bars, bare lines, unconnected dots — on the same primitives the
-//! catalog charts compose.
-//!
-//! A `filter` block makes a plot pickable: a click on a bar, or on a table's
-//! row, picks a value, and every query that reads `$name` re-runs with it —
-//! only those, and only when the SQL they would run has changed; the picking
-//! plot's own queries never narrow (see `filter.rs`). The picks show as chips
-//! above the plots, each clearing its own; a click on the picked bar again
-//! clears it too.
-//!
-//! The toolbar's source toggle swaps the whole body for the spec's text in an
-//! editor — not a read-only one: the source is where a dashboard is fixed.
-//! Edits are written back with the save button or ⌘S, and a save reloads; a
-//! save whose spec no longer validates keeps the last working dashboard up
-//! and says why above it. While the buffer holds unsaved edits the tab shows
-//! a dirty dot, and an external change to the file is a conflict banner
-//! rather than a silent overwrite; with a clean buffer it just reloads.
+//! The view half of a `.dash` spec: a `.dash` file open as a workspace tab.
 
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
@@ -52,7 +19,6 @@ use gpui_kit::component::menu::{PopupMenu, PopupMenuItem};
 use gpui_kit::component::popover::Popover;
 use gpui_kit::component::resizable::{resizable_panel, resize_handle_appearance, v_resizable};
 use gpui_kit::component::scroll::ScrollableElement as _;
-use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::table::{
     Column, ColumnSort, DataTable, TableDelegate, TableEvent, TableState,
 };
@@ -82,163 +48,88 @@ use crate::ui::chart::{legend_row, map_notes, picking_legend_row, pie_parts, Pie
 use crate::ui::completion::starts_with_ignore_case;
 use crate::ui::geo::GeoPlot;
 use crate::ui::results::{fit_column_width, sorted_rows};
+use crate::ui::{banner, bounds_probe, centered_notice, loading_state, muted_xs, panel_frame};
 
-/// The plot panels' default and drag bounds, in the spirit of the workspace's
-/// own results split.
 const PLOT_DEFAULT: f32 = 300.;
-/// A pie ring's outer radius, as a share of its box's shorter side: room
-/// left for the slice that lifts on hover.
 const PIE_RADIUS: f32 = 0.44;
 const PLOT_MIN: f32 = 160.;
 const PLOT_MAX: f32 = 800.;
-/// A row of nothing but cards holds one number each: it starts short.
 const CARD_DEFAULT: f32 = 104.;
-/// A card with a note under its value needs a line more.
 const CARD_NOTED: f32 = 124.;
 const CARD_MIN: f32 = 80.;
 const CARD_MAX: f32 = 400.;
-/// A row of nothing but text panels heads what follows: a title and a line.
 const TEXT_DEFAULT: f32 = 76.;
-/// A text panel's measures at the default interface size, for sizing its row
-/// to its words: padding and gaps, the title's line, one line of words, and
-/// one character's average width at the words' size.
 const TEXT_PADDING: f32 = 30.;
 const TEXT_TITLE: f32 = 34.;
 const TEXT_LINE: f32 = 24.;
 const TEXT_CHAR: f32 = 8.5;
-/// The width a text panel is taken to have before the first layout.
 const TEXT_ROOM_GUESS: f32 = 900.;
 const TEXT_MIN: f32 = 40.;
-/// The space between two plots' cards, and between the cards and the tab's
-/// edges.
 const PAGE_GAP: f32 = 8.;
-/// A plot card's corner radius.
 const PANEL_RADIUS: f32 = 8.;
-
-/// What a sortable header's arrow takes beside the column name.
 const SORT_ICON_WIDTH: f32 = 20.;
-
-/// A table plot's chrome around its rows — title, header row, padding — and
-/// one row's height, for sizing a row of tables to its content.
 const TABLE_CHROME: f32 = 84.;
 const TABLE_ROW: f32 = 30.;
 const TABLE_MIN: f32 = 120.;
+const CARD_INSET: f32 = 20.;
+const CARD_PADDING: f32 = 2. * (CARD_INSET + 1.) + PAGE_GAP;
+const CARD_VALUE_MAX: f32 = 32.;
+const CARD_VALUE_MIN: f32 = 14.;
+const PRESENCE_TAG_RISE: f32 = 8.;
+const PRESENCE_TICK: std::time::Duration = std::time::Duration::from_millis(250);
+const ADDING_HEIGHT: f32 = 56.;
+const MAX_PREFIX_SCAN: usize = 64;
 
-/// A `.dash` file open as a tab: its plots, and the run that produced them.
+/// A `.dash` file open as a workspace tab.
 pub struct Dashboard {
-    /// The tab's id, baked into the resizable group's element id so two
-    /// dashboards never share panel sizes.
     id: u64,
     path: PathBuf,
-    /// Why nothing can be drawn: the spec itself did not read, parse or
-    /// validate, and no earlier spec is still drawable. Per-plot failures live
-    /// on the plot instead.
     spec_error: Option<String>,
-    /// Why what is shown is out of date, while an earlier run still draws.
     stale_reason: Option<String>,
     plots: Vec<PreparedPlot>,
-    /// The successful query results by query name, for the `table` plots that
-    /// render the grid directly.
     results: HashMap<String, Arc<QueryResult>>,
-    /// Table entities, one per table plot. They need a window to create, so
-    /// they are built lazily at render and dropped on every landed run.
     tables: Vec<Option<Entity<TableState<SpecTableDelegate>>>>,
-    /// Coordinates in-flight runs and queued reloads/refilters without
-    /// dropping reloads or misattributing `external_reload`.
     runs: RunQueue,
-    /// Whether the body shows the spec's source instead of the plots.
     showing_source: bool,
-    /// The spec text as last read from (or written to) disk, or why it could
-    /// not be read: the baseline the editor's dirty state is measured against.
     source: Option<Result<String, String>>,
-    /// The editor the source view draws in, built lazily like the tables;
-    /// `source_version`/`editor_version` pair so a re-read pushes to the
-    /// editor once, and no render resets its scroll or cursor.
     source_editor: Option<Entity<EditorState>>,
     source_version: u64,
     editor_version: u64,
-    /// The file's stamp as last written by us or reloaded by the watcher, so
-    /// our own save does not come back as an "external" change.
     known_stamp: FileStamp,
-    /// The file changed on disk while the buffer held unsaved edits. Shown as
-    /// a banner; the buffer is never overwritten to resolve it — saving is
-    /// the resolution.
     conflict: bool,
-    /// Polls the spec file for external changes. Dropping it ends the
-    /// watcher, which is how closing the tab stops watching.
     watcher: Option<Task<()>>,
-    /// Which scroller the wheel gesture in progress moves: a table plot, or
-    /// the stack it sits in (see `wheel`).
     wheel: WheelLatch,
-    /// The spec the plots on screen came from: which filters exist and which
-    /// plot each picks on.
     spec: Option<Arc<Spec>>,
-    /// What each filter has picked, by filter name. Survives reloads for as
-    /// long as the filter does.
     picks: HashMap<String, Pick>,
-    /// Each query's last outcome and the SQL that produced it: a re-run after
-    /// a pick reuses every query whose SQL the pick did not change.
     outcomes: Outcomes,
-    /// Where each pickable plot was last laid out, by plot name, for a click
-    /// to find its bar.
     plot_bounds: HashMap<String, Rc<Cell<Option<Bounds<Pixels>>>>>,
-    /// The slice each pie's key has picked out, by plot name. A view of the
-    /// pie, not a filter: no query runs again.
     pie_picked: HashMap<String, SharedString>,
-    /// Row-selection subscriptions of the pickable tables, by table entity;
-    /// dropped with them.
     table_subscriptions: Vec<(EntityId, Subscription)>,
-    /// The plots turned over to show their SQL, by plot name.
     sql_shown: HashSet<String>,
-    /// Cached tree-sitter SQL highlight runs per query name.
     sql_styles: super::highlight::SqlStyleCache,
-    /// The plot blown up to fill the dashboard, by plot name; Esc or its
-    /// button puts it back on the grid.
     maximized: Option<String>,
-    /// Takes Esc while a plot is blown up.
     focus: FocusHandle,
-    /// Each card's value size for this frame, by plot index: the smallest
-    /// any card in its grid row needs, so a row of numbers reads as one.
     card_sizes: HashMap<usize, f32>,
-    /// The review threads on the plots, as last read from the comments file
-    /// beside the spec (see `comments`), and why it could not be read.
     comments: Comments,
     comments_error: Option<String>,
-    /// The plot whose comment card is open, by plot name.
     comment_open: Option<String>,
-    /// Each plot's comment card, by plot name; built lazily at render, since
-    /// its text box needs a window, and kept so a half-written comment
-    /// survives the card closing.
     comment_cards: HashMap<String, Entity<CommentCard>>,
-    /// Agents at work on this dashboard and what their edits changed (see
-    /// `presence`).
     presence: Presence,
-    /// Whether the timer that ends quiet sessions and counts how long the
-    /// changed plots have been in view is running.
     presence_ticking: bool,
     _presence_tick: Option<Task<()>>,
-    /// Where each plot with a change mark was last drawn, to tell whether
-    /// the person can see it.
     card_bounds: HashMap<String, Rc<Cell<Option<Bounds<Pixels>>>>>,
-    /// When the plots were last painted, and whether the window had focus
-    /// then: a hidden tab or an unfocused window shows nobody anything.
     painted: Rc<Cell<Option<Instant>>>,
     window_active: Rc<Cell<bool>>,
-    /// Each plot's definition as last drawn — its block and its query's SQL —
-    /// to tell which plots an edit on disk changed.
     plot_prints: HashMap<String, String>,
 }
 
-/// Which run `Dashboard` should start now.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum RunAction {
     Reload { external: bool },
     Refilter,
 }
 
-/// Serializes dashboard runs so saves or external edits arriving while a run is
-/// in flight are queued rather than dropped, and `external_reload` is strictly
-/// scoped to the run started for an external change.
+/// Serializes dashboard runs so concurrent reloads/refilters queue rather than drop.
 #[derive(Debug, Default)]
 struct RunQueue {
     running: bool,
@@ -256,9 +147,7 @@ impl RunQueue {
     fn request_reload(&mut self, external: bool) -> Option<RunAction> {
         if self.running {
             self.reload_pending = true;
-            if external {
-                self.external_reload_pending = true;
-            }
+            self.external_reload_pending |= external;
             return None;
         }
         self.running = true;
@@ -281,13 +170,11 @@ impl RunQueue {
     }
 
     /// Mark the in-flight run complete, returning `(was_external, next_action)`.
-    /// If `next_action` is `Some`, the next run is already marked in flight.
     fn finish(&mut self) -> (bool, Option<RunAction>) {
         let was_external = std::mem::take(&mut self.external_reload);
         self.running = false;
         if std::mem::take(&mut self.reload_pending) {
             let external = std::mem::take(&mut self.external_reload_pending);
-            // A full reload runs against current picks, subsuming any pending refilter.
             self.refilter_pending = false;
             self.running = true;
             self.external_reload = external;
@@ -302,15 +189,12 @@ impl RunQueue {
     }
 }
 
-/// What a dashboard asks of the workspace around it.
 pub enum DashboardEvent {
-    /// Open this SQL in a new query tab, under this title.
     OpenSql { sql: String, title: String },
 }
 
 impl EventEmitter<DashboardEvent> for Dashboard {}
 
-/// Each query's outcome by name, with the SQL that ran.
 type Outcomes = HashMap<String, (String, Result<Arc<QueryResult>, String>)>;
 
 impl Dashboard {
@@ -367,8 +251,7 @@ impl Dashboard {
         self.runs.is_running()
     }
 
-    /// What the tab shows, for `ducklocal open --state`: each plot and whether it
-    /// drew, and every filter with the value it has picked, if any.
+    /// Snapshot of plots and active filter picks for `ducklocal open --state`.
     pub fn summary(&self) -> serde_json::Value {
         use serde_json::json;
         let filters = self.spec.as_ref().map_or_else(Vec::new, |spec| {
@@ -408,24 +291,17 @@ impl Dashboard {
         self.showing_source
     }
 
-    /// The source editor, once the source view has been opened — for the
-    /// workspace to focus when its tab comes forward.
     pub fn source_editor(&self) -> Option<Entity<EditorState>> {
         self.source_editor.clone()
     }
 
-    /// The buffer holds edits the file does not: the editor differs from the
-    /// text as last read from (or written to) disk.
     pub fn is_dirty(&self, cx: &App) -> bool {
-        match (&self.source_editor, &self.source) {
-            (Some(editor), Some(Ok(text))) => editor.read(cx).value().as_str() != text.as_str(),
-            _ => false,
-        }
+        matches!(
+            (&self.source_editor, &self.source),
+            (Some(editor), Some(Ok(text))) if editor.read(cx).value().as_str() != text.as_str()
+        )
     }
 
-    /// Swap the body between the plots and the spec's source. Opening the
-    /// source re-reads the file — unless the buffer holds unsaved edits,
-    /// which a view switch must never throw away.
     pub fn toggle_source(&mut self, cx: &mut Context<Self>) {
         self.showing_source = !self.showing_source;
         if self.showing_source && !self.is_dirty(cx) {
@@ -434,9 +310,6 @@ impl Dashboard {
         cx.notify();
     }
 
-    /// Write the editor's text back to the spec file and reload. A save whose
-    /// spec no longer validates keeps the last working dashboard up, per the
-    /// reload rule. Returns why the write itself failed, for a notification.
     pub fn save(&mut self, cx: &mut Context<Self>) -> Result<(), String> {
         let (Some(editor), Some(Ok(_))) = (&self.source_editor, &self.source) else {
             return Ok(());
@@ -450,36 +323,28 @@ impl Dashboard {
         })?;
         self.source_version += 1;
         self.source = Some(Ok(text));
-        // The editor already holds what was written: mark the versions in
-        // sync rather than pushing the text back and resetting the cursor.
         self.editor_version = self.source_version;
         self.known_stamp = FileStamp::capture(&self.path);
         self.conflict = false;
-        // User's own save supersedes any queued external edit attribution.
         self.runs.clear_pending_external();
         self.reload(cx);
         Ok(())
     }
 
-    /// Poll the spec file and reload when an external change settles. A dirty
-    /// buffer is never overwritten: the change is a conflict banner instead,
-    /// and our own saves are filtered out by their stamp.
     fn watch(&mut self, cx: &mut Context<Self>) {
         let watched = self.path.clone();
         let comments_path = comments::path_for(&self.path);
-        let watcher = cx.spawn(async move |this, cx| {
+        self.watcher = Some(cx.spawn(async move |this, cx| {
             let mut stamp = FileStamp::capture(&watched);
             let mut debounce = Debounce::new();
-            // The comments file is followed too, so an agent's reply shows
-            // on its plot without a reload.
             let mut comments_stamp = FileStamp::capture(&comments_path);
             let mut comments_debounce = Debounce::new();
             loop {
                 smol::Timer::after(POLL_INTERVAL).await;
-                let next = FileStamp::capture(&comments_path);
-                let changed = next != comments_stamp;
-                comments_stamp = next;
-                if comments_debounce.observe(Instant::now(), changed)
+                let next_c = FileStamp::capture(&comments_path);
+                let c_changed = next_c != comments_stamp;
+                comments_stamp = next_c;
+                if comments_debounce.observe(Instant::now(), c_changed)
                     && this
                         .update(cx, |this, cx| {
                             this.load_comments();
@@ -492,26 +357,19 @@ impl Dashboard {
                 let next = FileStamp::capture(&watched);
                 let changed = next != stamp;
                 stamp = next.clone();
-                if !debounce.observe(Instant::now(), changed) {
-                    continue;
-                }
-                if this
-                    .update(cx, |this, cx| this.external_changed(next, cx))
-                    .is_err()
+                if debounce.observe(Instant::now(), changed)
+                    && this
+                        .update(cx, |this, cx| this.external_changed(next, cx))
+                        .is_err()
                 {
-                    // The tab is gone, so there is nothing to reload into.
                     break;
                 }
             }
-        });
-        self.watcher = Some(watcher);
+        }));
     }
 
-    /// The file moved on disk. A clean buffer just follows it; a dirty one is
-    /// told about the conflict and keeps its edits.
     fn external_changed(&mut self, stamp: FileStamp, cx: &mut Context<Self>) {
         if stamp == self.known_stamp {
-            // Our own save, coming back around the poll.
             return;
         }
         self.known_stamp = stamp;
@@ -525,36 +383,29 @@ impl Dashboard {
         self.request_reload(true, cx);
     }
 
-    /// An agent's command said what it is doing to this dashboard.
     pub fn apply_presence(&mut self, update: &presence::Update, cx: &mut Context<Self>) {
         self.presence.apply(update, Instant::now());
         self.keep_presence_fresh(cx);
         cx.notify();
     }
 
-    /// Whether an agent is at work on this dashboard, for the tab strip.
     pub fn has_presence(&self) -> bool {
         self.presence.is_working()
     }
 
-    /// Threads an agent answered that are still open: a question back to the
-    /// person, or a request it could not carry out.
     fn waiting_threads(&self) -> usize {
         self.comments
             .threads
             .iter()
-            .filter(|thread| {
-                !thread.resolved
-                    && thread
-                        .comments
+            .filter(|t| {
+                !t.resolved
+                    && t.comments
                         .last()
-                        .is_some_and(|comment| comment.author == comments::Author::Agent)
+                        .is_some_and(|c| c.author == comments::Author::Agent)
             })
             .count()
     }
 
-    /// End quiet sessions and count the changed plots' time in view, for as
-    /// long as there is anything to show.
     fn keep_presence_fresh(&mut self, cx: &mut Context<Self>) {
         if self.presence_ticking || self.presence.is_empty() {
             return;
@@ -563,13 +414,10 @@ impl Dashboard {
         self._presence_tick = Some(cx.spawn(async move |this, cx| loop {
             smol::Timer::after(PRESENCE_TICK).await;
             let more = this.update(cx, |this, cx| {
-                let waiting = this.waiting_threads();
-                let mut moved = this.presence.tick(Instant::now(), waiting);
+                let mut moved = this.presence.tick(Instant::now(), this.waiting_threads());
                 if this.presence.has_changes() {
                     let seen = this.plots_in_view();
                     moved |= this.presence.viewed(&seen, PRESENCE_TICK);
-                    // A frame each tick while marks wait to be seen: what is
-                    // in view is read off the last one painted.
                     cx.notify();
                 }
                 if moved {
@@ -584,48 +432,48 @@ impl Dashboard {
         }));
     }
 
-    /// The changed plots the person can see now: drawn in the last moment,
-    /// in a focused window, and fully inside the scrolled view — or, for a
-    /// plot taller than the view, filling it.
     fn plots_in_view(&self) -> Vec<String> {
         let fresh = self
             .painted
             .get()
             .is_some_and(|at| at.elapsed() < PRESENCE_TICK * 2);
-        if !fresh || !self.window_active.get() || self.showing_source {
-            return Vec::new();
-        }
-        let Some(view) = self.wheel.viewport().get() else {
+        let Some(view) = (fresh && self.window_active.get() && !self.showing_source)
+            .then(|| self.wheel.viewport().get())
+            .flatten()
+        else {
             return Vec::new();
         };
         self.card_bounds
             .iter()
-            .filter(|(name, _)| self.presence.change(name).is_some())
-            .filter(|(_, cell)| {
-                cell.get().is_some_and(|card| {
-                    let top = card.top().max(view.top());
-                    let bottom = card.bottom().min(view.bottom());
-                    let shown = bottom - top;
-                    shown >= card.size.height.min(view.size.height) * 0.95
-                })
+            .filter(|(name, cell)| {
+                self.presence.change(name).is_some()
+                    && cell.get().is_some_and(|card| {
+                        let shown = card.bottom().min(view.bottom()) - card.top().max(view.top());
+                        shown >= card.size.height.min(view.size.height) * 0.95
+                    })
             })
             .map(|(name, _)| name.clone())
             .collect()
     }
 
-    /// Re-read the comments file. A file that does not read keeps the threads
-    /// last shown, and says why on the comments faces.
-    fn load_comments(&mut self) {
-        match comments::load(&self.path) {
+    fn set_comments(&mut self, result: Result<Comments, String>) -> bool {
+        match result {
             Ok(loaded) => {
                 self.comments = loaded;
                 self.comments_error = None;
+                true
             }
-            Err(error) => self.comments_error = Some(error),
+            Err(error) => {
+                self.comments_error = Some(error);
+                false
+            }
         }
     }
 
-    /// The threads on the plots, for the comment cards.
+    fn load_comments(&mut self) {
+        self.set_comments(comments::load(&self.path));
+    }
+
     pub fn comments(&self) -> &Comments {
         &self.comments
     }
@@ -634,14 +482,26 @@ impl Dashboard {
         self.comments_error.clone()
     }
 
-    /// A plot's title, for the comment card to quote; its name when the plot
-    /// is gone.
+    fn plot_titles(&self) -> HashMap<String, String> {
+        self.plots
+            .iter()
+            .map(|p| {
+                let title = if p.title.is_empty() {
+                    p.name.clone()
+                } else {
+                    p.title.clone()
+                };
+                (p.name.clone(), title)
+            })
+            .collect()
+    }
+
     pub fn plot_title(&self, plot: &str) -> SharedString {
         self.plots
             .iter()
             .find(|p| p.name == plot)
-            .map(|p| SharedString::from(p.title.to_string()))
-            .unwrap_or_else(|| SharedString::from(plot.to_string()))
+            .map_or_else(|| plot.to_string(), |p| p.title.clone())
+            .into()
     }
 
     pub fn close_comments(&mut self, cx: &mut Context<Self>) {
@@ -649,9 +509,6 @@ impl Dashboard {
         cx.notify();
     }
 
-    /// Post a comment on `plot`: a reply to `replying`, or a new thread.
-    /// Written straight to the comments file; `false` when it could not be,
-    /// with the reason kept for the card to show.
     pub fn post_comment(
         &mut self,
         plot: &str,
@@ -666,33 +523,17 @@ impl Dashboard {
                 Ok(())
             }
         });
-        let posted = self.comments_written(result);
+        let posted = self.set_comments(result.map(|(_, loaded)| loaded));
         cx.notify();
         posted
     }
 
     pub fn set_resolved(&mut self, id: &str, resolved: bool, cx: &mut Context<Self>) {
         let result = comments::update(&self.path, |c| c.set_resolved(id, resolved));
-        self.comments_written(result);
+        self.set_comments(result.map(|(_, loaded)| loaded));
         cx.notify();
     }
 
-    fn comments_written(&mut self, result: Result<((), Comments), String>) -> bool {
-        match result {
-            Ok((_, loaded)) => {
-                self.comments = loaded;
-                self.comments_error = None;
-                true
-            }
-            Err(error) => {
-                self.comments_error = Some(error);
-                false
-            }
-        }
-    }
-
-    /// Read the spec file for the source view; a failure is kept as the
-    /// message the view shows instead of the source.
     fn read_source(&mut self) {
         self.source_version += 1;
         self.source = Some(std::fs::read_to_string(&self.path).map_err(|error| {
@@ -703,9 +544,6 @@ impl Dashboard {
         }));
     }
 
-    /// Re-read the spec and re-run every query on the window's connection: the
-    /// toolbar's reload, and what a change of database asks for. If a run is
-    /// already in flight, queues the reload to start once it lands.
     pub fn reload(&mut self, cx: &mut Context<Self>) {
         self.request_reload(false, cx);
     }
@@ -716,8 +554,6 @@ impl Dashboard {
         }
     }
 
-    /// Re-run after a pick changed: every query whose SQL the picks leave as
-    /// it was keeps its result, so only the narrowed plots redraw.
     fn refilter(&mut self, cx: &mut Context<Self>) {
         if let Some(action) = self.runs.request_refilter() {
             self.dispatch_run(action, cx);
@@ -728,17 +564,11 @@ impl Dashboard {
         match action {
             RunAction::Reload { .. } => {
                 if self.showing_source && !self.is_dirty(cx) {
-                    // The source view shows the file as it is now, not as it was when
-                    // toggled open — but a dirty buffer is the user's work, and a
-                    // reload is no reason to lose it.
                     self.read_source();
                 }
-                // A reload re-reads the data as well as the spec: nothing is reused.
                 self.start_run(HashMap::new(), cx);
             }
-            RunAction::Refilter => {
-                self.start_run(self.outcomes.clone(), cx);
-            }
+            RunAction::Refilter => self.start_run(self.outcomes.clone(), cx),
         }
     }
 
@@ -751,20 +581,11 @@ impl Dashboard {
             this.update(cx, |this, cx| {
                 let (was_external, next_action) = this.runs.finish();
                 match run.spec_error {
-                    // A reload that failed never replaces a working dashboard:
-                    // the previous one stays up and the reason appears above
-                    // it — the difference between a typo while editing and
-                    // losing the dashboard to it.
-                    Some(error) if !this.plots.is_empty() => {
-                        this.stale_reason = Some(error);
-                    }
+                    Some(error) if !this.plots.is_empty() => this.stale_reason = Some(error),
                     spec_error => {
                         this.spec_error = spec_error;
                         this.stale_reason = None;
-                        // A table whose query came back as the very same
-                        // result keeps its entity: its scroll position and
-                        // its selected row — the pick — are the user's.
-                        let tables = run
+                        let tables: Vec<_> = run
                             .plots
                             .iter()
                             .map(|plot| {
@@ -772,36 +593,19 @@ impl Dashboard {
                                     .plots
                                     .iter()
                                     .position(|p| p.name == plot.name && p.kind == "table")?;
-                                let same = match (
-                                    this.results.get(&plot.query),
-                                    run.results.get(&plot.query),
-                                ) {
-                                    (Some(a), Some(b)) => Arc::ptr_eq(a, b),
-                                    _ => false,
-                                };
+                                let same = matches!(
+                                    (this.results.get(&plot.query), run.results.get(&plot.query)),
+                                    (Some(a), Some(b)) if Arc::ptr_eq(a, b)
+                                );
                                 same.then(|| this.tables.get(old).cloned().flatten())
                                     .flatten()
                             })
-                            .collect::<Vec<_>>();
+                            .collect();
                         this.table_subscriptions.retain(|(id, _)| {
-                            tables
-                                .iter()
-                                .flatten()
-                                .any(|table| table.entity_id() == *id)
+                            tables.iter().flatten().any(|t| t.entity_id() == *id)
                         });
                         this.tables = tables;
-                        let titles: HashMap<String, String> = this
-                            .plots
-                            .iter()
-                            .map(|plot| {
-                                let title = if plot.title.is_empty() {
-                                    plot.name.clone()
-                                } else {
-                                    plot.title.clone()
-                                };
-                                (plot.name.clone(), title)
-                            })
-                            .collect();
+                        let titles = this.plot_titles();
                         let mut plots = run.plots;
                         for plot in &mut plots {
                             if let Some(before) = this.plots.iter().find(|p| p.name == plot.name) {
@@ -812,13 +616,10 @@ impl Dashboard {
                         this.results = run.results;
                         this.outcomes = run.outcomes;
                         this.spec = run.spec;
-                        // An edit on disk: the plots it changed, added and
-                        // took out are an agent's, when one has been at work.
                         let prints = run.prints;
                         if was_external {
                             let before = &this.plot_prints;
-                            let mut changed = Vec::new();
-                            let mut added = Vec::new();
+                            let (mut changed, mut added) = (Vec::new(), Vec::new());
                             for (name, print) in &prints {
                                 match before.get(name) {
                                     None => added.push(name.clone()),
@@ -843,46 +644,32 @@ impl Dashboard {
                             this.keep_presence_fresh(cx);
                         }
                         this.plot_prints = prints;
-                        // Prune per-plot UI state and caches for plots/queries
-                        // removed or renamed by this reload.
                         let live_plots: HashSet<&str> =
                             this.plots.iter().map(|p| p.name.as_str()).collect();
                         this.comment_cards
-                            .retain(|name, _| live_plots.contains(name.as_str()));
+                            .retain(|n, _| live_plots.contains(n.as_str()));
                         this.plot_bounds
-                            .retain(|name, _| live_plots.contains(name.as_str()));
+                            .retain(|n, _| live_plots.contains(n.as_str()));
                         this.card_bounds
-                            .retain(|name, _| live_plots.contains(name.as_str()));
+                            .retain(|n, _| live_plots.contains(n.as_str()));
                         this.pie_picked
-                            .retain(|name, _| live_plots.contains(name.as_str()));
-                        this.sql_shown
-                            .retain(|name| live_plots.contains(name.as_str()));
-                        if this
-                            .comment_open
-                            .as_deref()
-                            .is_some_and(|name| !live_plots.contains(name))
-                        {
-                            this.comment_open = None;
-                        }
-                        if this
-                            .maximized
-                            .as_deref()
-                            .is_some_and(|name| !live_plots.contains(name))
-                        {
-                            this.maximized = None;
+                            .retain(|n, _| live_plots.contains(n.as_str()));
+                        this.sql_shown.retain(|n| live_plots.contains(n.as_str()));
+                        for slot in [&mut this.comment_open, &mut this.maximized] {
+                            if slot.as_deref().is_some_and(|n| !live_plots.contains(n)) {
+                                *slot = None;
+                            }
                         }
                         let live_queries: HashSet<&str> = this
                             .spec
                             .as_ref()
-                            .map(|spec| spec.queries.iter().map(|q| q.name.as_str()).collect())
+                            .map(|s| s.queries.iter().map(|q| q.name.as_str()).collect())
                             .unwrap_or_default();
-                        this.sql_styles
-                            .retain(|query| live_queries.contains(query));
-                        // A pick whose filter is gone from the spec goes too.
-                        let spec = this.spec.clone();
+                        this.sql_styles.retain(|query| live_queries.contains(query));
                         this.picks.retain(|name, _| {
-                            spec.as_ref()
-                                .is_some_and(|spec| spec.filters.iter().any(|f| &f.name == name))
+                            this.spec
+                                .as_ref()
+                                .is_some_and(|s| s.filters.iter().any(|f| &f.name == name))
                         });
                     }
                 }
@@ -896,29 +683,25 @@ impl Dashboard {
         .detach();
     }
 
-    /// Whether a click on this plot picks a value: some filter names it.
     fn is_pickable(&self, plot: &str) -> bool {
         self.spec
             .as_ref()
             .is_some_and(|spec| spec.filters.iter().any(|f| f.plot == plot))
     }
 
-    /// The band a bar plot shows as picked: the value of a filter that picks
-    /// the plot's own x.
     fn picked_band(&self, plot: &PreparedPlot) -> Option<SharedString> {
-        let spec = self.spec.as_ref()?;
-        spec.filters
+        self.spec
+            .as_ref()?
+            .filters
             .iter()
             .filter(|f| f.plot == plot.name && f.column.eq_ignore_ascii_case(&plot.label_name))
             .find_map(|f| self.picks.get(&f.name))
             .map(|pick| SharedString::from(pick.value.clone().unwrap_or_else(|| "NULL".into())))
     }
 
-    /// A click on a pickable bar plot: the band under it becomes the pick —
-    /// or, when it is the band already picked, the pick is cleared.
     fn bar_clicked(&mut self, ix: usize, position: Point<Pixels>, cx: &mut Context<Self>) {
         let plot = &self.plots[ix];
-        let Some(bounds) = self.plot_bounds.get(&plot.name).and_then(|cell| cell.get()) else {
+        let Some(bounds) = self.plot_bounds.get(&plot.name).and_then(|c| c.get()) else {
             return;
         };
         let local = point(position.x - bounds.origin.x, position.y - bounds.origin.y);
@@ -928,7 +711,6 @@ impl Dashboard {
         let Some(result) = self.results.get(&plot.query).cloned() else {
             return;
         };
-        // The row the bar came from: the first whose x is the band.
         let Some(x) = result
             .columns
             .iter()
@@ -946,8 +728,6 @@ impl Dashboard {
         self.pick_row(&name, &result, row, true, cx);
     }
 
-    /// Pick, for every filter on `plot`, its column's value in `row`. With
-    /// `toggle`, a pick that is already the one made clears instead.
     fn pick_row(
         &mut self,
         plot: &str,
@@ -961,19 +741,18 @@ impl Dashboard {
         };
         let mut changed = false;
         for filter in spec.filters.iter().filter(|f| f.plot == plot) {
-            let Some(column) = result
+            let Some(col) = result
                 .columns
                 .iter()
                 .position(|c| c.name.eq_ignore_ascii_case(&filter.column))
             else {
                 continue;
             };
-            let Some(cell) = result.rows.get(row).and_then(|r| r.get(column)) else {
+            let Some(cell) = result.rows.get(row).and_then(|r| r.get(col)) else {
                 continue;
             };
             let pick = Pick {
                 column: filter.column.clone(),
-                // A cell showing NULL: SQL NULL, or the text 'NULL'.
                 value: (cell != "NULL").then(|| cell.clone()),
             };
             if self.picks.get(&filter.name) == Some(&pick) {
@@ -992,8 +771,6 @@ impl Dashboard {
         }
     }
 
-    /// Clear one filter's pick, or every pick; a table it was picked on lets
-    /// go of its selected row.
     fn clear_picks(&mut self, only: Option<&str>, cx: &mut Context<Self>) {
         let cleared: Vec<String> = self
             .picks
@@ -1022,21 +799,19 @@ impl Dashboard {
         cx.notify();
     }
 
-    /// The picks in force, as chips above the plots: each says what it
-    /// narrows to and clears on its ✕.
     fn render_picks(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         if self.picks.is_empty() {
             return None;
         }
         let spec = self.spec.clone()?;
-        let chips = spec
+        let chips: Vec<_> = spec
             .filters
             .iter()
             .filter_map(|filter| Some((filter, self.picks.get(&filter.name)?)))
             .enumerate()
             .map(|(ix, (filter, pick))| {
                 let name = filter.name.clone();
-                let value = pick.value.clone().unwrap_or_else(|| "NULL".into());
+                let value = pick.value.as_deref().unwrap_or("NULL");
                 Button::new(("dashboard-pick", ix))
                     .outline()
                     .xsmall()
@@ -1045,7 +820,7 @@ impl Dashboard {
                     .tooltip(tr("dashboard.filter.clear"))
                     .on_click(cx.listener(move |this, _, _, cx| this.clear_picks(Some(&name), cx)))
             })
-            .collect::<Vec<_>>();
+            .collect();
         let several = chips.len() > 1;
         Some(
             h_flex()
@@ -1057,12 +832,7 @@ impl Dashboard {
                 .items_center()
                 .border_b_1()
                 .border_color(cx.theme().border)
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(cx.theme().muted_foreground)
-                        .child(tr("dashboard.filter.label")),
-                )
+                .child(muted_xs(tr("dashboard.filter.label"), cx))
                 .children(chips)
                 .when(several, |this| {
                     this.child(
@@ -1077,11 +847,6 @@ impl Dashboard {
         )
     }
 
-    /// One panel of the grid: the plot, or — turned over by the SQL button
-    /// in its top-right corner — the SQL behind it. Beside that button, the
-    /// comment button opens the plot's comment card over the dashboard.
-    /// Both stay out of the way until the pointer is over the plot, except
-    /// that a plot with open threads keeps their count in sight.
     fn render_plot(
         &mut self,
         ix: usize,
@@ -1089,28 +854,26 @@ impl Dashboard {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let group = SharedString::from(format!("dashboard-plot-{ix}"));
-        let shown = self.sql_shown.contains(&self.plots[ix].name);
+        let name = self.plots[ix].name.clone();
+        let shown = self.sql_shown.contains(&name);
         let face = if shown {
             self.render_sql(ix, cx)
         } else {
             self.render_plot_face(ix, window, cx)
         };
-        let name = self.plots[ix].name.clone();
         let toggle = Button::new(("dashboard-sql", ix))
             .xsmall()
             .ghost()
-            // The glyph a query tab wears: this plot's query. Back is the
-            // chart's own glyph, as the spec view's button has it.
             .icon(if shown {
                 AssetIcon::ChartNoAxesColumn
             } else {
                 AssetIcon::SquareTerminal
             })
-            .tooltip(if shown {
-                tr("dashboard.sql.hide_tooltip")
+            .tooltip(tr(if shown {
+                "dashboard.sql.hide_tooltip"
             } else {
-                tr("dashboard.sql.show_tooltip")
-            })
+                "dashboard.sql.show_tooltip"
+            }))
             .on_click(cx.listener({
                 let name = name.clone();
                 move |this, _, _, cx| {
@@ -1129,29 +892,27 @@ impl Dashboard {
             } else {
                 AssetIcon::Maximize2
             }))
-            .tooltip(if is_max {
-                tr("dashboard.restore_plot.tooltip")
+            .tooltip(tr(if is_max {
+                "dashboard.restore_plot.tooltip"
             } else {
-                tr("dashboard.maximize.tooltip")
-            })
+                "dashboard.maximize.tooltip"
+            }))
             .on_click(cx.listener({
                 let name = name.clone();
-                move |this, _, window, cx| {
-                    this.toggle_maximized(&name, window, cx);
-                }
+                move |this, _, window, cx| this.toggle_maximized(&name, window, cx)
             }));
-        // A text panel runs no query: there is no SQL to show.
         let has_sql = self.plots[ix].kind != "text";
         let comments = self.render_comment_button(ix, window, cx);
-        let open = self.comments.open_on(&name);
-        let commenting = self.comment_open.as_deref() == Some(name.as_str());
-        let hover_only = |this: Div, keep: bool| {
-            if keep {
-                this
-            } else {
-                this.opacity(0.)
-                    .group_hover(group.clone(), |style| style.opacity(1.))
-            }
+        let keep_comments =
+            self.comments.open_on(&name) > 0 || self.comment_open.as_deref() == Some(name.as_str());
+        let radius = cx.theme().radius;
+        let bg = cx.theme().background;
+        let wrap = |keep: bool, backed: bool| {
+            div()
+                .when(!keep, |d| {
+                    d.opacity(0.).group_hover(group.clone(), |s| s.opacity(1.))
+                })
+                .when(backed, |d| d.rounded(radius).bg(bg))
         };
         div()
             .size_full()
@@ -1164,26 +925,13 @@ impl Dashboard {
                     .top_1p5()
                     .right_2()
                     .gap_0p5()
-                    .child(hover_only(div(), open > 0 || commenting).child(comments))
-                    .when(has_sql, |this| {
-                        this.child(
-                            hover_only(div(), shown)
-                                .rounded(cx.theme().radius)
-                                .bg(cx.theme().background)
-                                .child(toggle),
-                        )
-                    })
-                    .child(
-                        hover_only(div(), is_max)
-                            .rounded(cx.theme().radius)
-                            .bg(cx.theme().background)
-                            .child(maximize),
-                    ),
+                    .child(wrap(keep_comments, false).child(comments))
+                    .when(has_sql, |this| this.child(wrap(shown, true).child(toggle)))
+                    .child(wrap(is_max, true).child(maximize)),
             )
             .into_any_element()
     }
 
-    /// Blow plot `name` up to fill the dashboard, or put it back.
     fn toggle_maximized(&mut self, name: &str, window: &mut Window, cx: &mut Context<Self>) {
         if self.maximized.as_deref() == Some(name) {
             self.maximized = None;
@@ -1194,13 +942,11 @@ impl Dashboard {
         cx.notify();
     }
 
-    /// The blown-up plot's index; `None` once a reload drops it.
     fn maximized_ix(&self) -> Option<usize> {
         let name = self.maximized.as_deref()?;
         self.plots.iter().position(|plot| plot.name == name)
     }
 
-    /// The blown-up plot alone, as a card filling the dashboard.
     fn render_maximized(
         &mut self,
         ix: usize,
@@ -1212,7 +958,7 @@ impl Dashboard {
                 .wheel
                 .viewport()
                 .get()
-                .map(|viewport| viewport.size.width.as_f32() - CARD_PADDING - PAGE_GAP);
+                .map(|v| v.size.width.as_f32() - CARD_PADDING - PAGE_GAP);
             let size = card_value_size(self.plots[ix].card.as_deref().unwrap_or_default(), room);
             self.card_sizes.insert(ix, size);
         }
@@ -1221,36 +967,21 @@ impl Dashboard {
             .size_full()
             .p(px(PAGE_GAP))
             .child(
-                div()
-                    .size_full()
-                    .relative()
-                    .overflow_hidden()
-                    .when(boxed, |this| {
-                        this.bg(crate::ui::palette::panel(cx))
-                            .border_1()
-                            .border_color(cx.theme().border)
-                            .rounded(px(PANEL_RADIUS))
-                    })
+                panel_frame(boxed, PANEL_RADIUS, cx)
                     .child(self.render_plot(ix, window, cx))
                     .children(self.render_plot_presence(ix, cx)),
             )
             .into_any_element()
     }
 
-    /// The font size at which card `ix`'s value fits its share of the
-    /// dashboard's last laid-out width, less its padding.
     fn card_value_size(&self, ix: usize) -> f32 {
         let plot = &self.plots[ix];
-        let room = self.wheel.viewport().get().map(|viewport| {
-            viewport.size.width.as_f32() * plot.width as f32 / model::GRID_COLUMNS as f32
-                - CARD_PADDING
+        let room = self.wheel.viewport().get().map(|v| {
+            v.size.width.as_f32() * plot.width as f32 / model::GRID_COLUMNS as f32 - CARD_PADDING
         });
         card_value_size(plot.card.as_deref().unwrap_or_default(), room)
     }
 
-    /// The height a row of text panels needs for its title and words at the
-    /// width each has and the interface size in use: a fixed height clipped
-    /// a second line, and every line at a larger size.
     fn text_row_height(&self, row: &[usize]) -> f32 {
         let scale = f32::from(crate::ui::scale::design(1.));
         let viewport = self.wheel.viewport().get().map(|v| v.size.width.as_f32());
@@ -1283,27 +1014,22 @@ impl Dashboard {
             .fold(TEXT_DEFAULT, f32::max)
     }
 
-    /// The height a grid row of nothing but drawn tables needs to show every
-    /// row of the longest, up to a chart's default height; `None` for any
-    /// other row.
     fn table_row_height(&self, row: &[usize]) -> Option<f32> {
-        let rows = row
+        let longest = row
             .iter()
             .map(|&ix| {
                 let plot = &self.plots[ix];
-                if plot.kind != "table" || plot.failure.is_some() {
-                    return None;
-                }
-                let result = self.results.get(&plot.query)?;
-                // A truncated result carries a banner above the grid.
-                Some(result.rows.len() + usize::from(result.truncated))
+                (plot.kind == "table" && plot.failure.is_none())
+                    .then(|| self.results.get(&plot.query))
+                    .flatten()
+                    .map(|r| r.rows.len() + usize::from(r.truncated))
             })
-            .collect::<Option<Vec<_>>>()?;
-        let longest = rows.into_iter().max()? as f32;
+            .collect::<Option<Vec<_>>>()?
+            .into_iter()
+            .max()? as f32;
         Some((TABLE_CHROME + longest * TABLE_ROW).min(PLOT_DEFAULT))
     }
 
-    /// Lazily create (or fetch) the comment card entity for `name`.
     fn comment_card(
         &mut self,
         name: &str,
@@ -1319,8 +1045,6 @@ impl Dashboard {
         card
     }
 
-    /// The comment button and the card it opens: a speech bubble, with the
-    /// count of open threads beside it once there are any.
     fn render_comment_button(
         &mut self,
         ix: usize,
@@ -1337,15 +1061,9 @@ impl Dashboard {
         };
         let button = Button::new(("dashboard-comments", ix))
             .xsmall()
-            .map(|this| {
-                if open > 0 {
-                    this.outline()
-                } else {
-                    this.ghost()
-                }
-            })
+            .map(|b| if open > 0 { b.outline() } else { b.ghost() })
             .icon(Icon::new(AssetIcon::MessageSquare))
-            .when(open > 0, |this| this.label(open.to_string()))
+            .when(open > 0, |b| b.label(open.to_string()))
             .tooltip(tr("dashboard.comments.show_tooltip"));
         Popover::new(("dashboard-comment-card", ix))
             .anchor(Anchor::TopRight)
@@ -1366,9 +1084,6 @@ impl Dashboard {
             .into_any_element()
     }
 
-    /// The SQL a plot's query last ran — sources and the current picks
-    /// included, so it runs as it stands in a query tab — or, before it has
-    /// run, the query as written.
     fn render_sql(&mut self, ix: usize, cx: &mut Context<Self>) -> AnyElement {
         let plot = &self.plots[ix];
         let title = plot.title.clone();
@@ -1376,25 +1091,22 @@ impl Dashboard {
         let sql = self
             .outcomes
             .get(&query_name)
-            .map(|(sql, _)| sql.clone())
+            .map(|(sql, _)| sql.as_str())
             .or_else(|| {
-                self.spec.as_ref().and_then(|spec| {
-                    spec.queries
-                        .iter()
-                        .find(|q| q.name == query_name)
-                        .map(|q| q.sql.clone())
-                })
+                self.spec
+                    .as_ref()?
+                    .queries
+                    .iter()
+                    .find(|q| q.name == query_name)
+                    .map(|q| q.sql.as_str())
             })
-            .unwrap_or_default();
-        let sql = sql.trim().to_string();
+            .unwrap_or_default()
+            .trim()
+            .to_string();
         let styles = self
             .sql_styles
             .styles(&query_name, &sql, &cx.theme().highlight_theme);
-        let copied = sql.clone();
-        let opened = sql.clone();
-        let tab_title = title.clone();
-        // Headed as the plot's face is, so flipping to the SQL does not move
-        // the title.
+        let (copied, opened, tab_title) = (sql.clone(), sql.clone(), title.clone());
         v_flex()
             .size_full()
             .px(px(CARD_INSET))
@@ -1485,16 +1197,14 @@ impl Dashboard {
                 is_empty,
             )
         };
-        // The axis subtitle the results chart shows: which series, over which
-        // x column — for a pie, what the shares are of; for a map, which
-        // columns place the points. Tables and failures have nothing to say.
         let drawn = !is_table && failure.is_none() && !is_empty;
         if failure.is_none() && self.is_pickable(&self.plots[ix].name) {
             let hint = tr("dashboard.filter.hint").to_string();
-            notice = Some(match notice.take() {
-                Some(notice) => crate::i18n::join(&notice, &hint),
-                None => hint,
-            });
+            notice = Some(
+                notice
+                    .take()
+                    .map_or(hint.clone(), |n| crate::i18n::join(&n, &hint)),
+            );
         }
         let mut legend = Vec::new();
         let mut pie_body = None;
@@ -1521,17 +1231,13 @@ impl Dashboard {
                     trf("chart.pie.title", &[&series, &label_name])
                 }
                 _ => {
-                    // Several series need a key; one is named in the title.
                     if self.plots[ix].series_names.len() > 1 {
                         legend = self.plots[ix]
                             .series_names
                             .iter()
                             .enumerate()
                             .map(|(s, name)| {
-                                (
-                                    crate::ui::palette::color(s, cx),
-                                    SharedString::from(name.clone()),
-                                )
+                                (crate::ui::palette::color(s, cx), name.clone().into())
                             })
                             .collect();
                     }
@@ -1539,13 +1245,10 @@ impl Dashboard {
                 }
             }
         });
-        // One muted line under the title: what is plotted, then what a click
-        // does. A key that already names the series says the first half
-        // better, so a keyed line or bar plot leaves it out.
         let keyed_xy = !legend.is_empty() && !matches!(self.plots[ix].kind.as_str(), "pie" | "map");
         let subtitle = match (axes.filter(|_| !keyed_xy), notice) {
-            (Some(axes), Some(notice)) => Some(crate::i18n::join(&axes, &notice)),
-            (axes, notice) => axes.or(notice),
+            (Some(a), Some(n)) => Some(crate::i18n::join(&a, &n)),
+            (a, n) => a.or(n),
         };
 
         let body = if let Some(message) = failure {
@@ -1563,21 +1266,13 @@ impl Dashboard {
             empty_chart(cx)
         } else if self.plots[ix].kind == "bar" && self.is_pickable(&self.plots[ix].name) {
             let picked = self.picked_band(&self.plots[ix]);
+            let name = self.plots[ix].name.clone();
             let chart = GroupedBars::new(
-                (
-                    ElementId::from("dashboard-chart"),
-                    self.plots[ix].name.clone(),
-                ),
+                (ElementId::from("dashboard-chart"), name.clone()),
                 &self.plots[ix],
             )
             .selected(picked);
-            // The chart fills this box, so the box's bounds are the chart's:
-            // the canvas records them for the click to hit-test against.
-            let bounds = self
-                .plot_bounds
-                .entry(self.plots[ix].name.clone())
-                .or_default()
-                .clone();
+            let bounds = self.plot_bounds.entry(name).or_default().clone();
             div()
                 .size_full()
                 .px_2()
@@ -1588,13 +1283,7 @@ impl Dashboard {
                         .relative()
                         .cursor_pointer()
                         .child(chart)
-                        .child(
-                            canvas(move |b, _, _| bounds.set(Some(b)), |_, _, _, _| {})
-                                .absolute()
-                                .top_0()
-                                .left_0()
-                                .size_full(),
-                        )
+                        .child(bounds_probe(bounds))
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(move |this, event: &MouseDownEvent, _, cx| {
@@ -1631,26 +1320,17 @@ impl Dashboard {
                             .text_base()
                             .font_weight(FontWeight::MEDIUM)
                             .text_ellipsis()
-                            // Clear of the SQL and comment buttons.
                             .pr_16()
                             .child(title),
                     )
                     .when_some(subtitle, |this, subtitle| {
-                        this.child(
-                            div()
-                                .text_xs()
-                                .text_color(cx.theme().muted_foreground)
-                                .text_ellipsis()
-                                .child(subtitle),
-                        )
+                        this.child(muted_xs(subtitle, cx).text_ellipsis())
                     })
                     .when(!legend.is_empty(), |this| {
                         let plot = &self.plots[ix];
                         if plot.kind != "pie" {
                             return this.child(legend_row(legend, cx));
                         }
-                        // A pie's key picks a slice out; the same entry again
-                        // puts the whole back.
                         let name = plot.name.clone();
                         let keyed = legend
                             .into_iter()
@@ -1682,9 +1362,6 @@ impl Dashboard {
             .into_any_element()
     }
 
-    /// A pie as a ring sized to its panel, with the total — or the slice its
-    /// key picked out — in the middle, plus its legend computed in the same
-    /// `pie_parts` call so the plot face does not build the pie twice per frame.
     fn render_pie(
         &mut self,
         ix: usize,
@@ -1714,16 +1391,22 @@ impl Dashboard {
         );
         let slice = picked.and_then(|name| plot.pie.iter().find(|s| *s.name() == name));
         let (value, caption) = match slice {
-            Some(slice) => (
-                short_text(plot.format, slice.amount()),
-                format!("{} · {:.1}%", slice.name(), slice.amount() / total * 100.),
-            ),
+            Some(slice) => {
+                let pct = if total != 0. && total.is_finite() {
+                    slice.amount() / total * 100.
+                } else {
+                    0.
+                };
+                (
+                    short_text(plot.format, slice.amount()),
+                    format!("{} · {pct:.1}%", slice.name()),
+                )
+            }
             None => (
                 short_text(plot.format, total),
                 tr("chart.pie.center_total").to_string(),
             ),
         };
-        let muted = cx.theme().muted_foreground;
         let body = div()
             .size_full()
             .px_2()
@@ -1737,9 +1420,7 @@ impl Dashboard {
                         this.child(
                             v_flex()
                                 .absolute()
-                                .top_0()
-                                .left_0()
-                                .size_full()
+                                .inset_0()
                                 .items_center()
                                 .justify_center()
                                 .child(
@@ -1748,7 +1429,7 @@ impl Dashboard {
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .child(value),
                                 )
-                                .child(div().text_xs().text_color(muted).child(caption)),
+                                .child(muted_xs(caption, cx)),
                         )
                     })
                     .child(
@@ -1762,17 +1443,13 @@ impl Dashboard {
                             |_, _, _, _| {},
                         )
                         .absolute()
-                        .top_0()
-                        .left_0()
-                        .size_full(),
+                        .inset_0(),
                     ),
             )
             .into_any_element();
         (body, legend)
     }
 
-    /// A `table` plot draws its query's grid; the query is guaranteed to have
-    /// succeeded, because `prepare` would have made the failure otherwise.
     fn render_table(
         &mut self,
         ix: usize,
@@ -1788,27 +1465,20 @@ impl Dashboard {
             let table = cx.new(|cx| TableState::new(delegate, window, cx));
             let plot = self.plots[ix].name.clone();
             if self.is_pickable(&plot) {
-                // A row selected — by click or by the arrow keys — is a pick;
-                // the table's own highlight is what shows it. The row is a
-                // position in the shown order, which a sort may have changed.
                 let picked_from = result.clone();
-                let subscription =
-                    cx.subscribe(&table, move |this, table, event: &TableEvent, cx| {
-                        if let TableEvent::SelectRow(row) = event {
-                            let row = table.read(cx).delegate().source_row(*row);
-                            this.pick_row(&plot, &picked_from, row, false, cx);
-                        }
-                    });
-                self.table_subscriptions
-                    .push((table.entity_id(), subscription));
+                let sub = cx.subscribe(&table, move |this, table, event: &TableEvent, cx| {
+                    if let TableEvent::SelectRow(row) = event {
+                        let row = table.read(cx).delegate().source_row(*row);
+                        this.pick_row(&plot, &picked_from, row, false, cx);
+                    }
+                });
+                self.table_subscriptions.push((table.entity_id(), sub));
             }
-            // After a sort, the selected row moves to where its row went.
-            let subscription = cx.observe(&table, |_, table, cx| {
+            let sub = cx.observe(&table, |_, table, cx| {
                 table.update(cx, |table, cx| {
-                    let Some(before) = table.delegate_mut().resorted.take() else {
-                        return;
-                    };
-                    let Some(selected) = table.selected_row() else {
+                    let (Some(before), Some(selected)) =
+                        (table.delegate_mut().resorted.take(), table.selected_row())
+                    else {
                         return;
                     };
                     let row = before.get(selected).copied().unwrap_or(selected);
@@ -1817,13 +1487,10 @@ impl Dashboard {
                     }
                 });
             });
-            self.table_subscriptions
-                .push((table.entity_id(), subscription));
+            self.table_subscriptions.push((table.entity_id(), sub));
             self.tables[ix] = Some(table);
         }
         let table = self.tables[ix].clone().expect("built just above");
-        let truncated = result.truncated;
-        let row_count = result.rows.len();
         let rows = table
             .read(cx)
             .vertical_scroll_handle
@@ -1831,21 +1498,16 @@ impl Dashboard {
             .borrow()
             .base_handle
             .clone();
-        // Stripes only once the rows fill the panel: striping pads a short
-        // table with empty rows down to the panel's foot, which reads as
-        // rows of nothing rather than as the end of the data.
         let overflows = rows.max_offset().y > px(0.);
         let wheel = self.wheel.clone();
-        // Where the table sits, for the wheel to tell whether it is on screen.
         let bounds: Rc<Cell<Option<Bounds<Pixels>>>> = Rc::default();
-        let record = bounds.clone();
         v_flex()
             .size_full()
-            .when(truncated, |this| {
+            .when(result.truncated, |this| {
                 this.child(
                     Alert::warning(
                         ("dashboard-truncated", ix),
-                        trf("results.truncated", &[&row_count.to_string()]),
+                        trf("results.truncated", &[&result.rows.len().to_string()]),
                     )
                     .banner()
                     .small(),
@@ -1856,11 +1518,12 @@ impl Dashboard {
                     .flex_1()
                     .min_h_0()
                     .relative()
-                    // Runs after the table's own scrolling and before the
-                    // stack's, so it decides whether the stack moves too.
-                    .on_scroll(move |event, window, cx| {
-                        if wheel.table_scrolled(ix, &rows, bounds.get(), event, window) {
-                            cx.stop_propagation();
+                    .on_scroll({
+                        let bounds = bounds.clone();
+                        move |event, window, cx| {
+                            if wheel.table_scrolled(ix, &rows, bounds.get(), event, window) {
+                                cx.stop_propagation();
+                            }
                         }
                     })
                     .child(
@@ -1870,21 +1533,11 @@ impl Dashboard {
                             .scrollbar_visible(true, false),
                     )
                     .child(crate::ui::results::horizontal_scrollbar(&table, cx))
-                    .child(
-                        canvas(move |b, _, _| record.set(Some(b)), |_, _, _, _| {})
-                            .absolute()
-                            .top_0()
-                            .left_0()
-                            .size_full(),
-                    ),
+                    .child(bounds_probe(bounds)),
             )
             .into_any_element()
     }
 
-    /// The spec itself, in the same editor the query tabs use — editable,
-    /// with completion, and never reset under the user's hands: a re-read
-    /// pushes to it only when the text actually differs. A file that cannot
-    /// be read shows its error here rather than replacing the tab.
     fn render_source(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let body = match &self.source {
             Some(Ok(_)) => {
@@ -1898,23 +1551,17 @@ impl Dashboard {
                                 hard_tabs: false,
                             });
                         state.lsp_mut().completion_provider = Some(Rc::new(SpecCompletionProvider));
-                        // Installed before the editor first renders, so the
-                        // component's tree-sitter factory — which has no
-                        // `.dash` grammar — never takes the slot.
                         state.set_highlighter_factory(crate::spec::highlight::factory(), cx);
                         state
                     }));
                 }
                 let editor = self.source_editor.clone().expect("built just above");
                 if self.editor_version != self.source_version {
-                    let text = match &self.source {
-                        Some(Ok(text)) => text.clone(),
-                        _ => unreachable!("matched above"),
+                    let Some(Ok(text)) = &self.source else {
+                        unreachable!("matched above");
                     };
-                    // Pushing back what the editor already shows would only
-                    // reset its cursor — after a save, that is exactly the
-                    // text on disk.
                     if editor.read(cx).value().as_str() != text.as_str() {
+                        let text = text.clone();
                         editor.update(cx, |state, cx| state.set_value(text, window, cx));
                     }
                     self.editor_version = self.source_version;
@@ -1932,17 +1579,11 @@ impl Dashboard {
                         .title(tr("dashboard.spec_failed")),
                 )
                 .into_any_element(),
-            // toggle_source reads before flipping, so this is one frame at most.
-            None => self.render_loading(cx),
+            None => loading_state(tr("results.running"), cx),
         };
         v_flex().size_full().child(body).into_any_element()
     }
 
-    /// The spec would not read, parse or validate: the whole tab is the error,
-    /// the way an app that has never loaded shows its failure.
-    /// An agent's mark on plot `ix`: a ring in the agent colour over the card
-    /// — breathing while it says it is about to edit the plot, steady once
-    /// its edit has changed or added it, until the person has seen it.
     fn render_plot_presence(&self, ix: usize, cx: &App) -> Option<AnyElement> {
         let name = &self.plots[ix].name;
         let color = crate::ui::palette::presence(cx);
@@ -1966,8 +1607,6 @@ impl Dashboard {
         )
     }
 
-    /// The name tag of an agent's mark: on the card's top edge, half over the
-    /// gap above it, so it never covers the plot's own title.
     fn render_presence_tag(&self, ix: usize, cx: &App) -> Option<AnyElement> {
         let name = &self.plots[ix].name;
         let (text, ongoing) = match self.presence.change(name) {
@@ -1990,6 +1629,8 @@ impl Dashboard {
                 .left(px(PAGE_GAP / 2. + 10.))
                 .child(presence_dot(
                     format!("presence-dot-{}-{name}-{ongoing}", self.id).into(),
+                    gpui_kit::white(),
+                    false,
                     ongoing,
                 ))
                 .child(text)
@@ -1997,23 +1638,16 @@ impl Dashboard {
         )
     }
 
-    /// Records where a marked plot is drawn, for `plots_in_view`.
     fn record_card_bounds(&mut self, ix: usize) -> Option<AnyElement> {
         let name = &self.plots[ix].name;
         self.presence.change(name)?;
-        let cell = self.card_bounds.entry(name.clone()).or_default().clone();
-        Some(
-            canvas(move |bounds, _, _| cell.set(Some(bounds)), |_, _, _, _| {})
-                .absolute()
-                .inset_0()
-                .into_any_element(),
-        )
+        Some(bounds_probe(
+            self.card_bounds.entry(name.clone()).or_default().clone(),
+        ))
     }
 
-    /// The plots an agent said it is about to add, held a place for below
-    /// the last row until its edit lands.
     fn render_adding(&self, cx: &App) -> Option<AnyElement> {
-        let names: Vec<String> = self.plots.iter().map(|plot| plot.name.clone()).collect();
+        let names: Vec<String> = self.plots.iter().map(|p| p.name.clone()).collect();
         let adding = self.presence.adding(&names);
         if adding.is_empty() {
             return None;
@@ -2036,9 +1670,10 @@ impl Dashboard {
                         .bg(color.opacity(0.04))
                         .text_sm()
                         .text_color(color)
-                        .child(presence_dot_in(
+                        .child(presence_dot(
                             format!("presence-adding-{}-{plot}", self.id).into(),
                             color,
+                            true,
                             true,
                         ))
                         .child(trf("presence.adding", &[&agent, &plot]))
@@ -2047,14 +1682,11 @@ impl Dashboard {
         )
     }
 
-    /// Plots an agent's edit took out: one line above the dashboard until the
-    /// person dismisses it.
     fn render_removed(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let removed = self.presence.removed();
         if removed.is_empty() {
             return None;
         }
-        let color = crate::ui::palette::presence(cx);
         let mut lines: Vec<String> = Vec::new();
         for agent in removed.iter().map(|r| r.agent.as_str()) {
             if lines.iter().any(|line| line.starts_with(agent)) {
@@ -2078,7 +1710,7 @@ impl Dashboard {
                 .py_1p5()
                 .border_b_1()
                 .border_color(cx.theme().border)
-                .bg(color.opacity(0.06))
+                .bg(crate::ui::palette::presence(cx).opacity(0.06))
                 .text_sm()
                 .child(
                     div()
@@ -2100,9 +1732,6 @@ impl Dashboard {
         )
     }
 
-    /// Who is at work on the dashboard: one name each in the top corner,
-    /// breathing while it works, steady once done, red while the dashboard
-    /// shows an error. A click opens what it did.
     fn render_presence_names(&self, cx: &App) -> Option<AnyElement> {
         let sessions = self.presence.sessions();
         if sessions.is_empty() {
@@ -2111,44 +1740,21 @@ impl Dashboard {
         let failing =
             self.spec_error.is_some() || self.plots.iter().any(|plot| plot.failure.is_some());
         let waiting = self.waiting_threads();
-        let titles: HashMap<String, String> = self
-            .plots
-            .iter()
-            .map(|plot| {
-                let title = if plot.title.is_empty() {
-                    plot.name.clone()
-                } else {
-                    plot.title.clone()
-                };
-                (plot.name.clone(), title)
-            })
-            .collect();
+        let titles = self.plot_titles();
         let last = sessions.len() - 1;
         let pills = sessions.iter().enumerate().map(|(ix, session)| {
             let working = session.is_working();
-            let color = if failing {
-                cx.theme().danger
+            let (color, state) = if failing {
+                (cx.theme().danger, tr("presence.has_errors"))
             } else if working {
-                crate::ui::palette::presence(cx)
+                (crate::ui::palette::presence(cx), tr("presence.working"))
             } else {
-                cx.theme().success
-            };
-            let state = if failing {
-                tr("presence.has_errors")
-            } else if working {
-                tr("presence.working")
-            } else {
-                tr("presence.done")
+                (cx.theme().success, tr("presence.done"))
             };
             let lines: Vec<(String, String)> = session
                 .log
                 .iter()
-                .map(|entry| {
-                    (
-                        entry.at.format("%H:%M").to_string(),
-                        log_line(&entry.did, &titles),
-                    )
-                })
+                .map(|e| (e.at.format("%H:%M").to_string(), log_line(&e.did, &titles)))
                 .collect();
             let header = trf("presence.session", &[&session.agent]);
             let shows_waiting = ix == last && waiting > 0;
@@ -2168,9 +1774,10 @@ impl Dashboard {
                         cx,
                     ))
                     .child(session.agent.clone())
-                    .child(presence_dot_in(
+                    .child(presence_dot(
                         format!("presence-name-dot-{}-{}-{working}", self.id, session.agent).into(),
                         color,
+                        true,
                         working && !failing,
                     )),
             );
@@ -2246,126 +1853,26 @@ impl Dashboard {
         )
     }
 
-    fn render_spec_failure(&self, error: String, cx: &App) -> AnyElement {
-        v_flex()
-            .size_full()
-            .items_center()
-            .justify_center()
-            .gap_3()
-            .p_6()
-            .child(
-                Icon::new(IconName::CircleX)
-                    .large()
-                    .text_color(cx.theme().danger),
+    fn render_conflict_warning(&self, cx: &App) -> Option<Div> {
+        self.conflict.then(|| {
+            banner(
+                cx.theme().warning.alpha(0.12),
+                tr("dashboard.conflict"),
+                tr("dashboard.conflict.hint"),
+                cx,
             )
-            .child(
-                div()
-                    .font_weight(FontWeight::MEDIUM)
-                    .child(tr("dashboard.spec_failed")),
-            )
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(cx.theme().danger)
-                    .max_w_96()
-                    .text_center()
-                    .child(error),
-            )
-            .into_any_element()
+        })
     }
 
-    fn render_empty(&self, cx: &App) -> AnyElement {
-        v_flex()
-            .size_full()
-            .items_center()
-            .justify_center()
-            .gap_3()
-            .p_6()
-            .child(
-                Icon::new(AssetIcon::ChartNoAxesColumn)
-                    .large()
-                    // Decoration, not data: deliberately faded.
-                    .text_color(cx.theme().muted_foreground.alpha(0.5)),
+    fn render_stale_warning(&self, cx: &App) -> Option<Div> {
+        self.stale_reason.clone().map(|reason| {
+            banner(
+                cx.theme().danger.alpha(0.12),
+                tr("dashboard.not_updated"),
+                reason,
+                cx,
             )
-            .child(
-                div()
-                    .text_sm()
-                    .text_color(cx.theme().muted_foreground)
-                    .child(tr("dashboard.empty")),
-            )
-            .into_any_element()
-    }
-
-    fn render_loading(&self, cx: &App) -> AnyElement {
-        v_flex()
-            .size_full()
-            .items_center()
-            .justify_center()
-            .gap_2()
-            .child(Spinner::new().large().color(cx.theme().muted_foreground))
-            .child(
-                div()
-                    .text_sm()
-                    .text_color(cx.theme().muted_foreground)
-                    .child(tr("results.running")),
-            )
-            .into_any_element()
-    }
-
-    /// The file changed on disk while the buffer holds unsaved edits: said
-    /// out loud, above whichever view is up, until a save resolves it.
-    fn render_conflict_warning(&self, cx: &App) -> Option<impl IntoElement> {
-        if !self.conflict {
-            return None;
-        }
-        Some(
-            v_flex()
-                .flex_none()
-                .gap_1()
-                .px_3()
-                .py_2()
-                .border_b_1()
-                .border_color(cx.theme().border)
-                .bg(cx.theme().warning.alpha(0.12))
-                .child(
-                    div()
-                        .text_sm()
-                        .font_weight(FontWeight::MEDIUM)
-                        .child(tr("dashboard.conflict")),
-                )
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(cx.theme().muted_foreground)
-                        .child(tr("dashboard.conflict.hint")),
-                ),
-        )
-    }
-
-    fn render_stale_warning(&self, cx: &App) -> Option<impl IntoElement> {
-        let reason = self.stale_reason.clone()?;
-        Some(
-            v_flex()
-                .flex_none()
-                .gap_1()
-                .px_3()
-                .py_2()
-                .border_b_1()
-                .border_color(cx.theme().border)
-                .bg(cx.theme().danger.alpha(0.12))
-                .child(
-                    div()
-                        .text_sm()
-                        .font_weight(FontWeight::MEDIUM)
-                        .child(tr("dashboard.not_updated")),
-                )
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(cx.theme().muted_foreground)
-                        .child(reason),
-                ),
-        )
+        })
     }
 }
 
@@ -2373,25 +1880,33 @@ impl Render for Dashboard {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.window_active.set(window.is_window_active());
         let body = if self.showing_source {
-            // The source view stands on its own, spec error or not: the text
-            // of a broken spec is exactly what one opens the source to fix.
             self.render_source(window, cx)
         } else if let Some(error) = self.spec_error.clone() {
-            self.render_spec_failure(error, cx)
+            centered_notice(
+                IconName::CircleX,
+                cx.theme().danger,
+                tr("dashboard.spec_failed"),
+                Some((error.into(), cx.theme().danger)),
+                false,
+                cx,
+            )
         } else if let Some(ix) = self.maximized_ix() {
             self.render_maximized(ix, window, cx)
         } else if self.plots.is_empty() {
-            // The first run has not landed yet: loading, not empty. A spec
-            // that ran and has no plots is the empty state.
             if self.runs.is_running() {
-                self.render_loading(cx)
+                loading_state(tr("results.running"), cx)
             } else {
-                self.render_empty(cx)
+                centered_notice(
+                    AssetIcon::ChartNoAxesColumn,
+                    cx.theme().muted_foreground.alpha(0.5),
+                    tr("dashboard.empty"),
+                    None,
+                    true,
+                    cx,
+                )
             }
         } else {
             let rows = grid_rows(self.plots.iter().map(|plot| plot.width));
-            // Cards side by side share one value size: one shrunk alone left
-            // its number smaller and its label lower than its neighbours'.
             self.card_sizes.clear();
             for row in &rows {
                 let cards: Vec<usize> = row
@@ -2407,11 +1922,10 @@ impl Render for Dashboard {
                     .extend(cards.into_iter().map(|ix| (ix, size)));
             }
             let mut stack = 0.;
-            let panels = rows
+            let panels: Vec<_> = rows
                 .iter()
                 .map(|row| {
                     let all = |kind: &str| row.iter().all(|&ix| self.plots[ix].kind == kind);
-                    // A heading row with a card beside it is a row of cards.
                     let cards = row
                         .iter()
                         .all(|&ix| matches!(self.plots[ix].kind.as_str(), "card" | "text"));
@@ -2421,54 +1935,40 @@ impl Render for Dashboard {
                         let noted = row.iter().any(|&ix| {
                             self.plots[ix].note.is_some() || self.plots[ix].delta.is_some()
                         });
-                        let default = if noted { CARD_NOTED } else { CARD_DEFAULT };
-                        (default, CARD_MIN, CARD_MAX)
+                        (
+                            if noted { CARD_NOTED } else { CARD_DEFAULT },
+                            CARD_MIN,
+                            CARD_MAX,
+                        )
                     } else if let Some(height) = self.table_row_height(row) {
-                        // A row of short tables is as tall as its rows, not
-                        // a chart's height of empty space under them.
                         (height, TABLE_MIN.min(height), PLOT_MAX)
                     } else {
                         (PLOT_DEFAULT, PLOT_MIN, PLOT_MAX)
                     };
-                    stack += default;
-                    // A row short of twelve columns leaves the rest empty,
-                    // so a plot's width means the same on every row. The
-                    // gutter is padding inside each share, not a gap
-                    // between them, so the shares still sum to the row.
+                    stack += default + PAGE_GAP;
                     let text_row = all("text");
-                    let cells = row.iter().map(|&ix| {
-                        let share = self.plots[ix].width as f32 / model::GRID_COLUMNS as f32;
-                        // A text panel heads the page, on the page itself;
-                        // every other plot is a card of its own.
-                        let boxed = self.plots[ix].kind != "text";
-                        div()
-                            .h_full()
-                            .w(relative(share))
-                            .min_w_0()
-                            .relative()
-                            .px(px(PAGE_GAP / 2.))
-                            .child(
-                                div()
-                                    .size_full()
-                                    .relative()
-                                    .overflow_hidden()
-                                    .when(boxed, |this| {
-                                        this.bg(crate::ui::palette::panel(cx))
-                                            .border_1()
-                                            .border_color(cx.theme().border)
-                                            .rounded(px(PANEL_RADIUS))
-                                    })
-                                    .child(self.render_plot(ix, window, cx))
-                                    .children(self.render_plot_presence(ix, cx))
-                                    .children(self.record_card_bounds(ix)),
-                            )
-                            .children(self.render_presence_tag(ix, cx))
-                    });
-                    let cells = cells.collect::<Vec<_>>();
-                    let default = default + PAGE_GAP;
-                    stack += PAGE_GAP;
+                    let cells: Vec<_> = row
+                        .iter()
+                        .map(|&ix| {
+                            let share = self.plots[ix].width as f32 / model::GRID_COLUMNS as f32;
+                            let boxed = self.plots[ix].kind != "text";
+                            div()
+                                .h_full()
+                                .w(relative(share))
+                                .min_w_0()
+                                .relative()
+                                .px(px(PAGE_GAP / 2.))
+                                .child(
+                                    panel_frame(boxed, PANEL_RADIUS, cx)
+                                        .child(self.render_plot(ix, window, cx))
+                                        .children(self.render_plot_presence(ix, cx))
+                                        .children(self.record_card_bounds(ix)),
+                                )
+                                .children(self.render_presence_tag(ix, cx))
+                        })
+                        .collect();
                     resizable_panel()
-                        .size(px(default))
+                        .size(px(default + PAGE_GAP))
                         .size_range(px(min + PAGE_GAP)..px(max + PAGE_GAP))
                         .child(
                             h_flex()
@@ -2479,20 +1979,10 @@ impl Render for Dashboard {
                                 .children(cells),
                         )
                 })
-                .collect::<Vec<_>>();
-            // Every row keeps its default height and the tab scrolls, rather
-            // than a dozen plots squeezed into one screen and the rest clipped
-            // out of reach. Dragging a divider still trades height between
-            // neighbours. A tab taller than the stack is not stretched to fill:
-            // the group scales every row by the same factor, so a row of cards
-            // would grow as much as a chart, all of it empty space. The rest
-            // of the tab stays below the last row, as on a page.
-            let stack = px(stack);
+                .collect();
             let wheel = self.wheel.clone();
             let viewport = self.wheel.viewport();
             let painted = self.painted.clone();
-            // The canvas sits outside the scrolling div, so its bounds are
-            // the viewport's, not the scrolled content's.
             div()
                 .size_full()
                 .relative()
@@ -2506,25 +1996,21 @@ impl Render for Dashboard {
                             v_flex()
                                 .w_full()
                                 .child(
-                                    div().w_full().h(stack).child(
+                                    div().w_full().h(px(stack)).child(
                                         v_resizable(format!("dashboard-{}", self.id))
-                                            // The page gap already parts the rows: a
-                                            // line across it at rest would cut the page
-                                            // in strips. Under the pointer the handle
-                                            // shows itself as everywhere else.
                                             .with_handle_appearance({
                                                 let shown = resize_handle_appearance();
                                                 Rc::new(
-                                            move |handle: &ResizeHandleContext,
-                                                  window: &mut Window,
-                                                  cx: &mut App| {
-                                                if handle.state() == ResizeHandleState::Idle {
-                                                    Some(div().into_any_element())
-                                                } else {
-                                                    shown(handle, window, cx)
-                                                }
-                                            },
-                                        )
+                                                    move |h: &ResizeHandleContext,
+                                                          window: &mut Window,
+                                                          cx: &mut App| {
+                                                        if h.state() == ResizeHandleState::Idle {
+                                                            Some(div().into_any_element())
+                                                        } else {
+                                                            shown(h, window, cx)
+                                                        }
+                                                    },
+                                                )
                                             })
                                             .children(panels),
                                     ),
@@ -2538,9 +2024,7 @@ impl Render for Dashboard {
                         move |_, _, _, _| painted.set(Some(Instant::now())),
                     )
                     .absolute()
-                    .top_0()
-                    .left_0()
-                    .size_full(),
+                    .inset_0(),
                 )
                 .into_any_element()
         };
@@ -2561,9 +2045,7 @@ impl Render for Dashboard {
             .children(self.render_stale_warning(cx))
             .when(!self.showing_source, |this| {
                 this.children(self.render_removed(cx))
-            })
-            .when(!self.showing_source, |this| {
-                this.children(self.render_picks(cx))
+                    .children(self.render_picks(cx))
             })
             .child(body)
             .children(self.render_presence_names(cx))
@@ -2571,21 +2053,14 @@ impl Render for Dashboard {
     }
 }
 
-/// Each plot's definition as text — its block as written and its query's
-/// SQL — so two runs can tell which plots an edit changed. Where a block sits
-/// in the file is no part of it: an edit above it moves it, not changes it.
 fn plot_prints(spec: &Spec, source: &str) -> HashMap<String, String> {
-    // A block runs from its keyword to the next block's: the spans the model
-    // keeps mark only where each starts.
     let mut starts: Vec<usize> = spec
         .sources
         .iter()
-        // A source keeps only its name's place, a word into the block:
-        // near enough to end the block before it.
-        .map(|block| block.name_span.0)
-        .chain(spec.queries.iter().map(|block| block.span.0))
-        .chain(spec.plots.iter().map(|block| block.span.0))
-        .chain(spec.filters.iter().map(|block| block.span.0))
+        .map(|b| b.name_span.0)
+        .chain(spec.queries.iter().map(|b| b.span.0))
+        .chain(spec.plots.iter().map(|b| b.span.0))
+        .chain(spec.filters.iter().map(|b| b.span.0))
         .collect();
     starts.sort_unstable();
     spec.plots
@@ -2601,30 +2076,17 @@ fn plot_prints(spec: &Spec, source: &str) -> HashMap<String, String> {
             let sql = spec
                 .queries
                 .iter()
-                .find(|query| query.name == plot.query)
-                .map(|query| query.sql.as_str())
-                .unwrap_or_default();
-            // Whitespace aside: an editor that rewrites line endings or
-            // re-indents the file has changed no plot.
-            let text = format!("{block}\n{sql}");
-            let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+                .find(|q| q.name == plot.query)
+                .map_or("", |q| q.sql.as_str());
+            let text = format!("{block}\n{sql}")
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ");
             (plot.name.clone(), text)
         })
         .collect()
 }
 
-/// How far a presence name tag rises above its card's top edge, into the
-/// gap between rows.
-const PRESENCE_TAG_RISE: f32 = 8.;
-
-/// How often presence is brought up to date: quiet sessions ended, and the
-/// changed plots' time in view counted.
-const PRESENCE_TICK: std::time::Duration = std::time::Duration::from_millis(250);
-
-/// The height of the place held for a plot an agent is about to add.
-const ADDING_HEIGHT: f32 = 56.;
-
-/// A presence name tag's pill, in the agent colour.
 fn presence_tag(color: Hsla) -> Div {
     h_flex()
         .gap_1()
@@ -2637,12 +2099,11 @@ fn presence_tag(color: Hsla) -> Div {
         .font_weight(FontWeight::MEDIUM)
 }
 
-/// One line of a session's log, plots by their titles.
 fn log_line(did: &presence::Did, titles: &HashMap<String, String>) -> String {
     let named = |plots: &[String]| {
         plots
             .iter()
-            .map(|plot| format!("\u{201c}{}\u{201d}", titles.get(plot).unwrap_or(plot)))
+            .map(|p| format!("\u{201c}{}\u{201d}", titles.get(p).unwrap_or(p)))
             .collect::<Vec<_>>()
             .join(tr("presence.list_separator"))
     };
@@ -2665,7 +2126,6 @@ fn log_line(did: &presence::Did, titles: &HashMap<String, String>) -> String {
             .map(|(key, count)| trf(key, &[&count.to_string()]))
             .collect::<Vec<_>>()
             .join(tr("presence.list_separator"));
-            // The parts read as one sentence, which starts with a capital.
             let mut chars = parts.chars();
             chars
                 .next()
@@ -2675,26 +2135,14 @@ fn log_line(did: &presence::Did, titles: &HashMap<String, String>) -> String {
     }
 }
 
-/// A dot in `color`: breathing while an agent is at work, steady after.
-fn presence_dot_in(id: SharedString, color: Hsla, ongoing: bool) -> impl IntoElement {
+fn presence_dot(id: SharedString, color: Hsla, large: bool, ongoing: bool) -> impl IntoElement {
     div()
-        .size_2()
+        .map(|d| if large { d.size_2() } else { d.size_1p5() })
         .rounded_full()
         .bg(color)
         .with_animation(id, pulse(ongoing), |dot, delta| dot.opacity(delta))
 }
 
-/// A presence mark's dot: breathing while the work goes on, steady once done.
-fn presence_dot(id: SharedString, ongoing: bool) -> impl IntoElement {
-    div()
-        .size_1p5()
-        .rounded_full()
-        .bg(gpui_kit::white())
-        .with_animation(id, pulse(ongoing), |dot, delta| dot.opacity(delta))
-}
-
-/// Opacity between faint and full and back, a breath every 1.2s; or full,
-/// held, for a mark of work already done.
 fn pulse(ongoing: bool) -> Animation {
     if ongoing {
         Animation::new(std::time::Duration::from_millis(1200))
@@ -2705,28 +2153,24 @@ fn pulse(ongoing: bool) -> Animation {
     }
 }
 
-/// Everything one run of a dashboard produces, computed off the UI thread.
 struct Run {
     spec_error: Option<String>,
     spec: Option<Arc<Spec>>,
-    /// Each plot's definition as text (see `plot_prints`).
     prints: HashMap<String, String>,
     plots: Vec<PreparedPlot>,
     results: HashMap<String, Arc<QueryResult>>,
     outcomes: Outcomes,
 }
 
-/// Read, parse, validate, run, prepare. Blocking — call it off the UI thread.
-/// `picks` narrow the queries that read their filters; a query whose SQL
-/// comes out as `reuse` last ran it keeps that outcome instead of running.
+/// Read, parse, validate, run, and prepare a `.dash` file off the UI thread.
 fn load(path: &Path, picks: &HashMap<String, Pick>, reuse: &Outcomes) -> Run {
     let display = path.display().to_string();
-    let spec = (|| -> Result<(Spec, String), String> {
+    let parsed = (|| -> Result<(Spec, String), String> {
         let source = std::fs::read_to_string(path).map_err(|e| format!("{display}: {e}"))?;
         let file =
             model::parse(&source).map_err(|e| format!("{display}:{}: {}", e.line, e.message))?;
-        let spec = model::validate(&file).map_err(|diagnostics| {
-            diagnostics
+        let spec = model::validate(&file).map_err(|diags| {
+            diags
                 .iter()
                 .map(|d| format!("{display}:{}: {}", d.line, d.message))
                 .collect::<Vec<_>>()
@@ -2734,7 +2178,7 @@ fn load(path: &Path, picks: &HashMap<String, Pick>, reuse: &Outcomes) -> Run {
         })?;
         Ok((spec, source))
     })();
-    let (spec, prints) = match spec {
+    let (spec, prints) = match parsed {
         Ok((spec, source)) => {
             let prints = plot_prints(&spec, &source);
             (spec, prints)
@@ -2751,26 +2195,20 @@ fn load(path: &Path, picks: &HashMap<String, Pick>, reuse: &Outcomes) -> Run {
         }
     };
 
-    // Every query runs once, however many plots draw from it, and only after
-    // it has been shown to read and nothing else: opening a file someone sent
-    // must not be what runs its `DROP` or `COPY … TO`.
-    // The check is on the SQL as written; what runs has the sources it names
-    // in front of it, which only read.
-    // Picks go in before the sources, which only read.
     let base = super::source::base_of(path);
     let search_path = super::source::search_path(&base);
     let mut outcomes: Outcomes = HashMap::new();
     for query in &spec.queries {
         let query_picks = picks_for(&spec, query, picks);
-        let sql = super::validate_query_sql(&query.sql).and_then(|()| {
-            let narrowed = super::filter::apply(&query.sql, &query_picks);
-            if !query_picks.is_empty() {
-                // Defense in depth: re-verify the post-substitution SQL is a
-                // single read-only statement before it reaches the live DB.
-                super::validate_readonly_sql(&narrowed)?;
-            }
+        // Validate the post-substitution SQL once (when picks are empty,
+        // `filter::apply` equals `filter::neutral`). Re-run `cli::validate_sql`
+        // only if `source::expand` actually rewrote the SQL.
+        let narrowed = super::filter::apply(&query.sql, &query_picks);
+        let sql = super::validate_readonly_sql(&narrowed).and_then(|()| {
             let expanded = super::source::expand(&narrowed, &spec.sources, &base);
-            crate::cli::validate_sql(&expanded).map_err(|error| error.message().to_string())?;
+            if expanded != narrowed {
+                crate::cli::validate_sql(&expanded).map_err(|error| error.message().to_string())?;
+            }
             Ok(expanded)
         });
         let entry = match sql {
@@ -2792,21 +2230,14 @@ fn load(path: &Path, picks: &HashMap<String, Pick>, reuse: &Outcomes) -> Run {
         outcomes.insert(query.name.clone(), entry);
     }
 
-    // validate() has already said every plot's query exists.
     let plots = spec
         .plots
         .iter()
-        .map(|plot| prepare(plot, outcomes.get(&plot.query).map(|(_, outcome)| outcome)))
+        .map(|plot| prepare(plot, outcomes.get(&plot.query).map(|(_, o)| o)))
         .collect();
-
     let results = outcomes
         .iter()
-        .filter_map(|(name, (_, outcome))| {
-            outcome
-                .as_ref()
-                .ok()
-                .map(|result| (name.clone(), result.clone()))
-        })
+        .filter_map(|(name, (_, o))| o.as_ref().ok().map(|r| (name.clone(), r.clone())))
         .collect();
 
     Run {
@@ -2819,9 +2250,6 @@ fn load(path: &Path, picks: &HashMap<String, Pick>, reuse: &Outcomes) -> Run {
     }
 }
 
-/// The picks a query sees: each filter it reads that has one — except a
-/// filter picked on a plot this very query draws, which would otherwise
-/// narrow the plot down to the one value just clicked.
 fn picks_for(
     spec: &Spec,
     query: &model::Query,
@@ -2832,12 +2260,11 @@ fn picks_for(
         .filter(|filter| {
             spec.plots
                 .iter()
-                .find(|plot| plot.name == filter.plot)
-                .is_none_or(|plot| plot.query != query.name)
+                .find(|p| p.name == filter.plot)
+                .is_none_or(|p| p.query != query.name)
         })
         .filter_map(|filter| {
             let pick = picks.get(&filter.name)?;
-            // The column is the spec's as it stands, not as it was clicked.
             Some((
                 filter.name.clone(),
                 Pick {
@@ -2849,8 +2276,6 @@ fn picks_for(
         .collect()
 }
 
-/// An area chart's value axis in the plot's `format`, each tick on its own;
-/// unformatted, the chart's own labels.
 fn with_value_axis<T: 'static>(
     chart: AreaChart<T, SharedString, f64>,
     format: Option<NumberFormat>,
@@ -2861,21 +2286,13 @@ fn with_value_axis<T: 'static>(
     }
 }
 
-/// One plot's chart element, built from the prepared data on each frame;
-/// cloning the `Arc`s is a refcount bump, not a copy of the row set.
 fn chart_element(plot_ix: usize, plot: &PreparedPlot, cx: &App) -> AnyElement {
     let palette = crate::ui::palette::series(cx);
     let format = plot.format;
     let id = ("dashboard-chart", plot_ix);
-    // The hand-built plots key their hover state and path caches on the
-    // plot's name — unique after validation — which survives reordering the
-    // spec's blocks where the panel index would not.
     let named_id = || (ElementId::from("dashboard-chart"), plot.name.clone());
-    // A label count the axis can fit, not a stride: wide labels (dates) get
-    // few ticks, and the first and last value are always among them.
     let x_labels = x_label_count(&plot.points);
-    let single = plot.series_names.len() <= 1;
-    let name = plot
+    let first_name = plot
         .series_names
         .first()
         .cloned()
@@ -2885,7 +2302,7 @@ fn chart_element(plot_ix: usize, plot: &PreparedPlot, cx: &App) -> AnyElement {
         "pie" => {
             pie_parts(
                 &plot.pie,
-                name.into(),
+                first_name.into(),
                 plot.format,
                 PieLook::default(),
                 named_id(),
@@ -2897,47 +2314,26 @@ fn chart_element(plot_ix: usize, plot: &PreparedPlot, cx: &App) -> AnyElement {
             Some(geo) => GeoPlot::new(named_id(), geo.clone()).into_any_element(),
             None => empty_chart(cx),
         },
-        // Every bar draws on the hand-built chart, one series or several: it
-        // colours by series, and lays a category axis on its side rather than
-        // drop the labels that do not fit.
         "bar" => GroupedBars::new(named_id(), plot).into_any_element(),
-        "area" if single => {
-            let color = palette[0];
-            let chart = AreaChart::new(plot.points.clone())
-                .x(|d: &Arc<PlotPoint>| d.band.clone())
-                .id(id)
-                .y(|d: &Arc<PlotPoint>| d.values[0])
-                .stroke(color)
-                .fill(linear_gradient(
-                    0.,
-                    linear_color_stop(color.opacity(0.4), 1.),
-                    linear_color_stop(color.opacity(0.05), 0.),
-                ))
-                .linear()
-                .name(name)
-                .x_tick_count(x_labels)
-                .tooltip_value(move |_: &Arc<PlotPoint>, _: usize, v: f64| {
-                    full_text(format, v).into()
-                });
-            with_value_axis(chart, format).into_any_element()
-        }
-        // A scatter's points are not connected, and its x is the band axis
-        // `prepare` built — the hand-built plot draws it that way, one series
-        // or many.
         "scatter" => SeriesPlot::scatter(named_id(), plot).into_any_element(),
-        // The catalog's one multi-series chart fills; filling is what `area`
-        // asks for.
         "area" => {
-            let mut chart = AreaChart::new(plot.points.clone())
-                .x(|d: &Arc<PlotPoint>| d.band.clone())
-                .linear()
-                .id(id)
-                .x_tick_count(x_labels)
-                .tooltip_value(move |_: &Arc<PlotPoint>, _: usize, v: f64| {
-                    full_text(format, v).into()
-                });
-            chart = with_value_axis(chart, format);
-            for (s, series_name) in plot.series_names.iter().enumerate() {
+            let mut chart = with_value_axis(
+                AreaChart::new(plot.points.clone())
+                    .x(|d: &Arc<PlotPoint>| d.band.clone())
+                    .linear()
+                    .id(id)
+                    .x_tick_count(x_labels)
+                    .tooltip_value(move |_: &Arc<PlotPoint>, _: usize, v: f64| {
+                        full_text(format, v).into()
+                    }),
+                format,
+            );
+            let names: Vec<String> = if plot.series_names.is_empty() {
+                vec![first_name]
+            } else {
+                plot.series_names.clone()
+            };
+            for (s, series_name) in names.into_iter().enumerate() {
                 let color = palette[s % palette.len()];
                 chart = chart
                     .y(move |d: &Arc<PlotPoint>| d.values[s])
@@ -2947,51 +2343,31 @@ fn chart_element(plot_ix: usize, plot: &PreparedPlot, cx: &App) -> AnyElement {
                         linear_color_stop(color.opacity(0.4), 1.),
                         linear_color_stop(color.opacity(0.05), 0.),
                     ))
-                    .name(series_name.clone());
+                    .name(series_name);
             }
             chart.into_any_element()
         }
-        // A line, one series or several, draws lines and no fill, straight
-        // between points and over a labelled value axis.
         _ => SeriesPlot::lines(named_id(), plot).into_any_element(),
     }
 }
 
-/// Plots in rows of the grid: each row takes plots in order until the next
-/// would not fit in the twelve columns, then a new row starts. Indices into
-/// the plot list, every plot in exactly one row.
 fn grid_rows(widths: impl IntoIterator<Item = u8>) -> Vec<Vec<usize>> {
     let mut rows: Vec<Vec<usize>> = Vec::new();
     let mut used = model::GRID_COLUMNS;
     for (ix, width) in widths.into_iter().enumerate() {
-        if used + width > model::GRID_COLUMNS {
+        if rows.is_empty() || used.saturating_add(width) > model::GRID_COLUMNS {
             rows.push(Vec::new());
             used = 0;
         }
-        used += width;
+        used = used.saturating_add(width);
         rows.last_mut().expect("pushed above").push(ix);
     }
     rows
 }
 
-/// A card: its title over its one value, large. What was dropped to get to
-/// one value — the rows past the first — is said under it, small.
-/// A card's inset from its border, each side.
-const CARD_INSET: f32 = 20.;
-/// What a card's share of the width loses before its value: the inset and
-/// border on both sides, and the page gap around the card.
-const CARD_PADDING: f32 = 2. * (CARD_INSET + 1.) + PAGE_GAP;
-/// A card value's font size: as large as this, and never smaller than the
-/// floor — past that, a value that still does not fit is cut off.
-const CARD_VALUE_MAX: f32 = 32.;
-const CARD_VALUE_MIN: f32 = 14.;
-
-/// The font size at which `value` fits across `room` pixels. Digits and
-/// separators are about 0.6em wide in the UI font; a wide (CJK) character
-/// counts double.
 fn card_value_size(value: &str, room: Option<f32>) -> f32 {
     use unicode_width::UnicodeWidthStr;
-    let Some(room) = room.filter(|room| *room > 0.) else {
+    let Some(room) = room.filter(|r| *r > 0.) else {
         return CARD_VALUE_MAX;
     };
     let ems = value.width().max(1) as f32 * 0.6;
@@ -3011,10 +2387,6 @@ fn render_card(plot: &PreparedPlot, size: f32, cx: &App) -> AnyElement {
         .gap_1()
         .justify_center()
         .overflow_hidden()
-        // A toned card says so across its top, the way a status strip does;
-        // the label underneath says what the colour means. The strip bends
-        // with the card's corners — just inside its 1px border — since the
-        // card clips its content to a rectangle, not to its rounded shape.
         .when_some(tone, |this, (rule, _)| {
             this.border_t_3()
                 .border_color(rule)
@@ -3028,21 +2400,15 @@ fn render_card(plot: &PreparedPlot, size: f32, cx: &App) -> AnyElement {
                 .child(plot.title.clone()),
         )
         .child(
-            // A number is never ellipsized while a smaller size fits it:
-            // `11,439,7…` reads as a different number.
             div()
                 .text_size(px(size))
                 .line_height(px(size * 1.25))
-                // Regular weight: the size already makes it the headline, and
-                // a row of bold numbers shouts over the charts below it.
                 .font_weight(FontWeight::NORMAL)
                 .whitespace_nowrap()
                 .text_ellipsis()
                 .when_some(tone, |this, (_, ink)| this.text_color(ink))
                 .child(value),
         )
-        // The change leads its line, the note after it says against what:
-        // `▲ 12.3%  vs last week`.
         .when(plot.delta.is_some() || plot.note.is_some(), |this| {
             let muted = cx.theme().muted_foreground;
             let delta = plot.delta.clone().map(|delta| {
@@ -3075,24 +2441,14 @@ fn render_card(plot: &PreparedPlot, size: f32, cx: &App) -> AnyElement {
             )
         })
         .when_some(plot.notice.clone(), |this, notice| {
-            this.child(
-                div()
-                    .text_xs()
-                    .text_color(cx.theme().muted_foreground)
-                    .text_ellipsis()
-                    .child(notice),
-            )
+            this.child(muted_xs(notice, cx).text_ellipsis())
         })
         .into_any_element()
 }
 
-/// A `text` panel: a heading and the words under it, left-aligned like the
-/// cards' labels so a dashboard's sections read down one edge.
 fn render_text(plot: &PreparedPlot, cx: &App) -> AnyElement {
     v_flex()
         .size_full()
-        // Inset to the cards' content, so the heading and the card labels
-        // under it start on one edge.
         .px(px(CARD_INSET + 1.))
         .py_3()
         .gap_1()
@@ -3118,30 +2474,17 @@ fn render_text(plot: &PreparedPlot, cx: &App) -> AnyElement {
         .into_any_element()
 }
 
-/// The plot body when nothing parsed: the same medium-over-muted message the
-/// results chart's empty state uses.
 fn empty_chart(cx: &App) -> AnyElement {
-    v_flex()
-        .size_full()
-        .items_center()
-        .justify_center()
-        .p_4()
-        .gap_2()
-        .child(
-            Icon::new(IconName::ChartPie)
-                .large()
-                .text_color(cx.theme().muted_foreground.alpha(0.5)),
-        )
-        .child(
-            div()
-                .font_weight(FontWeight::MEDIUM)
-                .text_center()
-                .child(tr("chart.empty.no_rows")),
-        )
-        .into_any_element()
+    centered_notice(
+        IconName::ChartPie,
+        cx.theme().muted_foreground.alpha(0.5),
+        tr("chart.empty.no_rows"),
+        None,
+        false,
+        cx,
+    )
 }
 
-/// Compact cell padding shared by header and body cells.
 fn cell_paddings() -> Edges<Pixels> {
     Edges {
         top: px(2.),
@@ -3151,21 +2494,11 @@ fn cell_paddings() -> Edges<Pixels> {
     }
 }
 
-/// The table a `table` plot draws: the query's own columns, numeric ones
-/// right-aligned, no row numbers or per-cell actions — the results panel's
-/// table minus everything a dashboard does not need.
 struct SpecTableDelegate {
     columns: Vec<Column>,
     result: Arc<QueryResult>,
-    /// The result's rows in the order shown: `order[shown]` is the row of
-    /// `result`. The query's own order until a header sorts it.
     order: Vec<usize>,
-    /// The order before the last sort, until the view has moved the selected
-    /// row along with it: the table keeps a selection by position, and a
-    /// pick is a row, not a position.
     resorted: Option<Vec<usize>>,
-    /// The column of the cell last right-clicked, for the menu's copies: the
-    /// table tells the menu only the row.
     menu_col: Option<usize>,
 }
 
@@ -3176,7 +2509,6 @@ impl SpecTableDelegate {
             .iter()
             .enumerate()
             .map(|(ix, column)| {
-                // The header also holds the sort arrow beside its name.
                 let width = fit_column_width(&column.name, &result.rows, ix, SORT_ICON_WIDTH);
                 let mut spec = Column::new(format!("c{ix}"), column.name.clone())
                     .width(width)
@@ -3198,7 +2530,6 @@ impl SpecTableDelegate {
         }
     }
 
-    /// The cell at `col` of the row shown at `shown`.
     fn cell(&self, shown: usize, col: usize) -> &str {
         self.result
             .rows
@@ -3207,28 +2538,20 @@ impl SpecTableDelegate {
             .map_or("", String::as_str)
     }
 
-    /// The row shown at `shown`, its cells tab-separated, as a spreadsheet
-    /// pastes a row.
     fn row_text(&self, shown: usize) -> String {
         (0..self.columns.len())
             .map(|col| self.cell(shown, col))
             .collect::<Vec<_>>()
-            .join("	")
+            .join("\t")
     }
 
-    /// Column `col`'s cells in the order shown, one per line, as a
-    /// spreadsheet pastes a column.
     fn column_text(&self, col: usize) -> String {
         (0..self.order.len())
             .map(|shown| self.cell(shown, col))
             .collect::<Vec<_>>()
-            .join(
-                "
-",
-            )
+            .join("\n")
     }
 
-    /// The row of the result shown at `shown`.
     fn source_row(&self, shown: usize) -> usize {
         self.order.get(shown).copied().unwrap_or(shown)
     }
@@ -3261,7 +2584,7 @@ impl TableDelegate for SpecTableDelegate {
     fn context_menu(
         &mut self,
         row_ix: usize,
-        menu: PopupMenu,
+        mut menu: PopupMenu,
         _window: &mut Window,
         _cx: &mut Context<TableState<Self>>,
     ) -> PopupMenu {
@@ -3272,15 +2595,15 @@ impl TableDelegate for SpecTableDelegate {
                     cx.write_to_clipboard(ClipboardItem::new_string(text.clone()))
                 })
         };
-        let mut menu = menu;
-        if let Some(col) = self.menu_col.filter(|&col| col < self.columns.len()) {
+        let col = self.menu_col.filter(|&col| col < self.columns.len());
+        if let Some(col) = col {
             menu = menu.item(copy(
                 "dashboard.table.copy_cell",
                 self.cell(row_ix, col).to_string(),
             ));
         }
         menu = menu.item(copy("dashboard.table.copy_row", self.row_text(row_ix)));
-        if let Some(col) = self.menu_col.filter(|&col| col < self.columns.len()) {
+        if let Some(col) = col {
             menu = menu.item(copy("dashboard.table.copy_column", self.column_text(col)));
         }
         menu
@@ -3295,7 +2618,7 @@ impl TableDelegate for SpecTableDelegate {
         let column = self.column(col_ix, cx);
         h_flex()
             .size_full()
-            .when_some(column.paddings, |this, paddings| this.paddings(paddings))
+            .when_some(column.paddings, |this, p| this.paddings(p))
             .child(
                 Label::new(column.name.clone())
                     .text_align(column.align)
@@ -3318,13 +2641,11 @@ impl TableDelegate for SpecTableDelegate {
         let is_null = text == "NULL";
         h_flex()
             .size_full()
-            // Before the row's own right-click, which opens the menu: the
-            // menu then knows which cell it is for.
             .on_mouse_down(
                 MouseButton::Right,
                 cx.listener(move |table, _, _, _| table.delegate_mut().menu_col = Some(col_ix)),
             )
-            .when_some(column.paddings, |this, paddings| this.paddings(paddings))
+            .when_some(column.paddings, |this, p| this.paddings(p))
             .overflow_hidden()
             .child(
                 Label::new(text)
@@ -3338,16 +2659,8 @@ impl TableDelegate for SpecTableDelegate {
     }
 }
 
-/// Spec completion for the source editor: a thin gpui shell over
-/// [`complete::complete`], wired exactly like the SQL provider — the rope
-/// gives the prefix and the replace range, the pure function gives the
-/// candidates.
 struct SpecCompletionProvider;
 
-/// Don't pop the menu up before an identifier character or a `.` exists.
-const MAX_PREFIX_SCAN: usize = 64;
-
-/// Convert a 0-based UTF-16 LSP column on `line` to a 0-based character column.
 fn utf16_col_to_char_col(line: &str, utf16: u32) -> usize {
     let mut units = 0u32;
     for (index, ch) in line.chars().enumerate() {
@@ -3365,10 +2678,6 @@ fn spec_completions(text: &Rope, offset: usize) -> Vec<CompletionItem> {
     while safe_offset > 0 && !source.is_char_boundary(safe_offset) {
         safe_offset -= 1;
     }
-
-    // Identifier prefix immediately before the cursor, walking valid UTF-8
-    // char boundaries so offset 0 never underflows and non-ASCII/CJK
-    // identifiers work cleanly.
     let mut start = safe_offset;
     for (ix, ch) in source[..safe_offset]
         .char_indices()
@@ -3382,9 +2691,6 @@ fn spec_completions(text: &Rope, offset: usize) -> Vec<CompletionItem> {
         }
     }
     let prefix_lower = source[start..safe_offset].to_lowercase();
-
-    // Convert the rope's UTF-16 LSP column to a 1-based character column for
-    // `complete::complete`.
     let position = text.offset_to_position(safe_offset);
     let line_text = source
         .split('\n')
@@ -3393,30 +2699,29 @@ fn spec_completions(text: &Rope, offset: usize) -> Vec<CompletionItem> {
         .trim_end_matches('\r');
     let char_col = utf16_col_to_char_col(line_text, position.character);
     let candidates = complete::complete(&source, position.line as usize + 1, char_col + 1);
-
     let replace_range = lsp_types::Range {
         start: text.offset_to_position(start),
         end: position,
     };
     candidates
         .into_iter()
-        .filter(|candidate| starts_with_ignore_case(&candidate.label, &prefix_lower))
+        .filter(|c| starts_with_ignore_case(&c.label, &prefix_lower))
         .enumerate()
-        .map(|(index, candidate)| {
-            let kind = match candidate.kind {
+        .map(|(index, c)| {
+            let kind = match c.kind {
                 CompletionKind::Block => CompletionItemKind::KEYWORD,
                 CompletionKind::Attribute => CompletionItemKind::PROPERTY,
                 CompletionKind::Value => CompletionItemKind::ENUM_MEMBER,
                 CompletionKind::Reference => CompletionItemKind::REFERENCE,
             };
             CompletionItem {
-                label: candidate.label,
+                label: c.label,
                 kind: Some(kind),
-                detail: candidate.detail,
+                detail: c.detail,
                 sort_text: Some(format!("{index:02}")),
                 text_edit: Some(CompletionTextEdit::Edit(TextEdit {
                     range: replace_range,
-                    new_text: candidate.insert_text,
+                    new_text: c.insert_text,
                 })),
                 ..Default::default()
             }
@@ -3442,8 +2747,7 @@ impl CompletionProvider for SpecCompletionProvider {
         new_text
             .chars()
             .last()
-            .map(|c| c.is_alphanumeric() || c == '_' || c == '.')
-            .unwrap_or(false)
+            .is_some_and(|c| c.is_alphanumeric() || c == '_' || c == '.')
     }
 }
 
@@ -3702,7 +3006,9 @@ filter "f" { plot = plot.picker }
         assert_eq!(run.results["escape_attack"].rows[0][0], "' $f ");
         assert_eq!(run.results["comment_attack"].rows[0][0], "1");
         let count: i64 = crate::db::with_connection(|conn| {
-            Ok(conn.query_row("SELECT count(*) FROM victim", [], |row| row.get::<_, i64>(0))?)
+            Ok(conn.query_row("SELECT count(*) FROM victim", [], |row| {
+                row.get::<_, i64>(0)
+            })?)
         })
         .unwrap();
         assert_eq!(count, 1);
@@ -3729,7 +3035,8 @@ filter "f" { plot = plot.picker }
         assert_eq!(bare_labels, vec!["query", "plot", "source", "filter"]);
 
         // CJK identifier prefix scans across UTF-8 character boundaries cleanly.
-        let cjk = "query \"销售汇总\" { sql = \"SELECT 1\" }\nplot \"p\" {\n  query = query.销售\n}\n";
+        let cjk =
+            "query \"销售汇总\" { sql = \"SELECT 1\" }\nplot \"p\" {\n  query = query.销售\n}\n";
         let cjk_rope = Rope::from(cjk);
         let cursor = cjk.find("销售\n").unwrap() + "销售".len();
         let cjk_items = spec_completions(&cjk_rope, cursor);

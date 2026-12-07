@@ -1,5 +1,4 @@
-//! Shared application state entity: connection status, catalog, history,
-//! and status-bar data. Views subscribe to this entity for cross-panel refresh.
+//! Shared application state entity (connection, catalog, history, status bar).
 
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -12,38 +11,27 @@ use crate::history::HistoryEntry;
 use crate::i18n::trf;
 use crate::schema::DatabaseInfo;
 
-/// The window moved to another database (or first connected).
-#[derive(Clone, Debug)]
-pub struct ConnectionChanged;
+macro_rules! state_events {
+    ($($name:ident),* $(,)?) => {
+        $(
+            #[derive(Clone, Debug)]
+            pub struct $name;
+            impl EventEmitter<$name> for AppState {}
+        )*
+    };
+}
 
-/// The catalog was re-read: a query or sidebar action may have created,
-/// dropped or altered something. Also emitted alongside `ConnectionChanged`.
-#[derive(Clone, Debug)]
-pub struct CatalogChanged;
-
-#[derive(Clone, Debug)]
-pub struct HistoryChanged;
-
-#[derive(Clone, Debug)]
-pub struct QueryStatsChanged;
-
-#[derive(Clone, Debug)]
-pub struct AttachedFilesChanged;
-
-#[derive(Clone, Debug)]
-pub struct S3ConfigChanged;
-
-#[derive(Clone, Debug)]
-pub struct OpenStateChanged;
-
-/// The sidebar was hidden or shown. The window re-lays itself out, and the
-/// title bar offers the way back.
-#[derive(Clone, Debug)]
-pub struct SidebarToggled;
-
-/// The recent-documents list gained an entry (a dashboard tab opened). The sidebar rebuilds its document groups on this.
-#[derive(Clone, Debug)]
-pub struct RecentsChanged;
+state_events!(
+    ConnectionChanged,
+    CatalogChanged,
+    HistoryChanged,
+    QueryStatsChanged,
+    AttachedFilesChanged,
+    S3ConfigChanged,
+    OpenStateChanged,
+    RecentsChanged,
+    SidebarToggled,
+);
 
 /// Status-bar summary of the most recent query run.
 #[derive(Clone, Debug)]
@@ -53,157 +41,113 @@ pub struct QueryStats {
     pub cols: usize,
 }
 
-/// A registered data file plus its cached row count for the sidebar.
+/// Registered data file plus its cached row count for the sidebar.
 #[derive(Clone, Debug)]
 pub struct AttachedFileView {
     pub id: i64,
     pub path: String,
     pub view_name: String,
-    /// `None` when the count has not been loaded or the query failed.
     pub row_count: Option<i64>,
 }
 
+#[derive(Default)]
 pub struct AppState {
     pub target: Option<DatabaseTarget>,
     pub server: Option<ServerInfo>,
     pub catalog: Vec<DatabaseInfo>,
-    /// Shared so a view can hold the list across a `&mut Context` borrow
-    /// without copying every entry on each frame.
+    /// Shared so views can hold the list across `&mut Context` borrows without cloning.
     pub history: Rc<Vec<HistoryEntry>>,
     pub last_query: Option<QueryStats>,
-    /// Last executed query text, for export actions in the results panel.
     pub last_sql: Option<String>,
-    /// Where unqualified names resolve, as the last Run left it (a `USE` in
-    /// it moves it). `None` until a Run reports it, and after a reconnect,
-    /// which starts a fresh session: generated SQL qualifies fully then.
+    /// Current `USE` search path, cleared on reconnect so generated SQL qualifies fully.
     pub search_path: Option<crate::script::SearchPath>,
     pub attached_files: Vec<AttachedFileView>,
-    /// Session-scoped S3 credentials, if configured. Memory only.
+    /// Session-scoped S3 credentials (memory only).
     pub s3_config: Option<crate::s3::S3Config>,
-    /// Open/attach requests in flight; > 0 while a data source is being opened.
     open_requests: usize,
-    /// Set once startup's open request has landed. Until then the panels have
-    /// no opinion: their emptiness is "not loaded yet", not "nothing here".
+    /// Set once startup's open request has landed so panels distinguish loading from empty.
     is_ready: bool,
-    /// Whether the sidebar is hidden. Remembered between launches.
     sidebar_collapsed: bool,
-    /// Latest desired collapsed state shared with background persistence tasks,
-    /// serialized by `sidebar_write_lock` so rapid toggles never persist out of order.
+    /// Serializes background persistence so rapid toggles never persist out of order.
     sidebar_desired: Arc<AtomicBool>,
     sidebar_write_lock: Arc<Mutex<()>>,
 }
 
-/// The `settings` key the sidebar's collapsed state lives under.
 const SIDEBAR_COLLAPSED: &str = "sidebar_collapsed";
-
-impl EventEmitter<ConnectionChanged> for AppState {}
-impl EventEmitter<CatalogChanged> for AppState {}
-impl EventEmitter<HistoryChanged> for AppState {}
-impl EventEmitter<QueryStatsChanged> for AppState {}
-impl EventEmitter<AttachedFilesChanged> for AppState {}
-impl EventEmitter<S3ConfigChanged> for AppState {}
-impl EventEmitter<OpenStateChanged> for AppState {}
-impl EventEmitter<RecentsChanged> for AppState {}
-impl EventEmitter<SidebarToggled> for AppState {}
 
 impl AppState {
     pub fn new(_cx: &mut Context<Self>) -> Self {
-        // Read once, at construction: the history store is opened before
-        // the window, and a store that cannot be read means "shown".
         let sidebar_collapsed = crate::history::get_setting(SIDEBAR_COLLAPSED)
             .ok()
             .flatten()
-            .is_some_and(|value| value == "true");
+            .is_some_and(|v| v == "true");
         Self {
-            target: None,
-            server: None,
-            catalog: Vec::new(),
-            history: Rc::new(Vec::new()),
-            last_query: None,
-            last_sql: None,
-            search_path: None,
-            attached_files: Vec::new(),
-            s3_config: None,
-            open_requests: 0,
-            is_ready: false,
             sidebar_collapsed,
             sidebar_desired: Arc::new(AtomicBool::new(sidebar_collapsed)),
-            sidebar_write_lock: Arc::new(Mutex::new(())),
+            ..Self::default()
         }
+    }
+
+    fn emit_notify<E: 'static>(event: E, cx: &mut Context<Self>)
+    where
+        Self: EventEmitter<E>,
+    {
+        cx.emit(event);
+        cx.notify();
     }
 
     pub fn is_sidebar_collapsed(&self) -> bool {
         self.sidebar_collapsed
     }
 
-    /// Hide the sidebar if it is shown, show it if it is hidden, and remember
-    /// which off the UI thread without reordering rapid toggles.
+    /// Toggle sidebar visibility and persist off the UI thread without reordering rapid toggles.
     pub fn toggle_sidebar(&mut self, cx: &mut Context<Self>) {
         self.sidebar_collapsed = !self.sidebar_collapsed;
         self.sidebar_desired
             .store(self.sidebar_collapsed, Ordering::SeqCst);
-        let desired = self.sidebar_desired.clone();
-        let write_lock = self.sidebar_write_lock.clone();
+        let (desired, write_lock) = (
+            self.sidebar_desired.clone(),
+            self.sidebar_write_lock.clone(),
+        );
         cx.background_executor()
             .spawn(async move {
                 let _guard = write_lock.lock().unwrap_or_else(|e| e.into_inner());
-                let value = if desired.load(Ordering::SeqCst) {
-                    "true"
-                } else {
-                    "false"
-                };
-                if let Err(e) = crate::history::set_setting(SIDEBAR_COLLAPSED, value) {
+                let value = desired.load(Ordering::SeqCst).to_string();
+                if let Err(e) = crate::history::set_setting(SIDEBAR_COLLAPSED, &value) {
                     tracing::warn!("Failed to persist the sidebar state: {e}");
                 }
             })
             .detach();
-        cx.emit(SidebarToggled);
-        cx.notify();
+        Self::emit_notify(SidebarToggled, cx);
     }
 
-    /// Whether startup's open request has landed. A view that renders "there
-    /// is nothing here" has to wait for it, or it shows that state while the
-    /// data is still being attached.
     pub fn is_ready(&self) -> bool {
         self.is_ready
     }
 
-    /// Whether anything is open to query: at least one attached file, or a
-    /// table or view in the current connection. Drives the workspace's
-    /// first-run screen.
     pub fn has_data(&self) -> bool {
         !self.attached_files.is_empty() || self.catalog_has_content()
     }
 
-    /// Whether the catalog shows anything: a table or view anywhere, or a
-    /// database attached beside the open one. The open database is always
-    /// listed, so an empty catalog is never literally empty.
+    /// True if any table/view exists or a secondary database is attached (the main DB is always listed).
     pub fn catalog_has_content(&self) -> bool {
         self.catalog.len() > 1 || self.catalog.iter().any(|db| !db.tables.is_empty())
     }
 
-    /// Whether an open/attach request is in flight.
     pub fn is_opening(&self) -> bool {
         self.open_requests > 0
     }
 
-    /// Mark the start of an open/attach request; paired with `end_open`.
     pub fn begin_open(&mut self, cx: &mut Context<Self>) {
         self.open_requests += 1;
-        cx.emit(OpenStateChanged);
-        cx.notify();
+        Self::emit_notify(OpenStateChanged, cx);
     }
 
-    /// Mark the end of an open/attach request started with `begin_open`.
     pub fn end_open(&mut self, cx: &mut Context<Self>) {
         self.open_requests = self.open_requests.saturating_sub(1);
-        cx.emit(OpenStateChanged);
-        cx.notify();
+        Self::emit_notify(OpenStateChanged, cx);
     }
 
-    /// Refresh catalog + history from the blocking DB layer.
-    /// Call inside `smol::unblock`-spawned tasks' completion on the UI thread
-    /// after the blocking load has landed.
     pub fn set_connection(
         &mut self,
         target: DatabaseTarget,
@@ -215,21 +159,17 @@ impl AppState {
         self.server = Some(server);
         self.catalog = catalog;
         self.search_path = None;
-        // Session-scoped S3 secrets live in the connection, so a new
-        // connection starts unconfigured.
+        // Session-scoped S3 secrets live on the connection.
         self.s3_config = None;
         self.is_ready = true;
-        // Catalog first: ConnectionChanged then re-runs every dashboard and
-        // clears the marks CatalogChanged left on the background ones.
+        // Emit CatalogChanged first so ConnectionChanged re-runs dashboards and clears stale marks.
         cx.emit(CatalogChanged);
-        cx.emit(ConnectionChanged);
-        cx.notify();
+        Self::emit_notify(ConnectionChanged, cx);
     }
 
     pub fn set_attached_files(&mut self, files: Vec<AttachedFileView>, cx: &mut Context<Self>) {
         self.attached_files = files;
-        cx.emit(AttachedFilesChanged);
-        cx.notify();
+        Self::emit_notify(AttachedFilesChanged, cx);
     }
 
     pub fn set_s3_configured(
@@ -238,25 +178,19 @@ impl AppState {
         cx: &mut Context<Self>,
     ) {
         self.s3_config = config;
-        cx.emit(S3ConfigChanged);
-        cx.notify();
+        Self::emit_notify(S3ConfigChanged, cx);
     }
 
-    /// Replace just the catalog (e.g. after a query that may have run DDL).
     pub fn set_catalog(&mut self, catalog: Vec<DatabaseInfo>, cx: &mut Context<Self>) {
         self.catalog = catalog;
-        cx.emit(CatalogChanged);
-        cx.notify();
+        Self::emit_notify(CatalogChanged, cx);
     }
 
     pub fn set_history(&mut self, history: Vec<HistoryEntry>, cx: &mut Context<Self>) {
         self.history = Rc::new(history);
-        cx.emit(HistoryChanged);
-        cx.notify();
+        Self::emit_notify(HistoryChanged, cx);
     }
 
-    /// Record where unqualified names now resolve. The status bar shows it,
-    /// and it rides on the stats event it is always set beside.
     pub fn set_search_path(
         &mut self,
         search_path: Option<crate::script::SearchPath>,
@@ -264,58 +198,49 @@ impl AppState {
     ) {
         if self.search_path != search_path {
             self.search_path = search_path;
-            cx.emit(QueryStatsChanged);
-            cx.notify();
+            Self::emit_notify(QueryStatsChanged, cx);
         }
     }
 
     pub fn set_last_query(&mut self, stats: QueryStats, sql: String, cx: &mut Context<Self>) {
         self.last_query = Some(stats);
         self.last_sql = Some(sql);
-        cx.emit(QueryStatsChanged);
-        cx.notify();
+        Self::emit_notify(QueryStatsChanged, cx);
     }
 }
 
-/// Blocking helper: load catalog + history together off the UI thread.
 pub fn load_sidebar_data() -> (Vec<DatabaseInfo>, Vec<HistoryEntry>) {
-    let catalog = crate::schema::load_catalog().unwrap_or_default();
-    let history = crate::history::recent(200).unwrap_or_default();
-    (catalog, history)
+    (
+        crate::schema::load_catalog().unwrap_or_default(),
+        crate::history::recent(200).unwrap_or_default(),
+    )
 }
 
-/// Blocking helper: the three panel data sets, reloaded after anything changed
-/// the connection or the set of attached files.
 pub fn reload_workspace() -> (Vec<DatabaseInfo>, Vec<HistoryEntry>, Vec<AttachedFileView>) {
     let (catalog, history) = load_sidebar_data();
     (catalog, history, load_attached_files())
 }
 
-/// Blocking helper: re-attach every registered data file into the current
-/// connection, each under the view name it was registered with. Files that no
-/// longer exist are skipped (their registration is kept, so they reappear when
-/// the file comes back).
+/// Re-attach registered data files; missing files are skipped without dropping their registration.
 pub fn reattach_registered_files() -> Vec<String> {
     reattach_files(&crate::history::attached_files().unwrap_or_default())
 }
 
-/// Blocking: attach the database at `path` beside the open one, registering
-/// it so every later connection attaches it too. Answers its alias.
+/// Attach a database beside the open one and persist its registration; returns its alias.
 pub fn attach_database(path: &str, read_only: bool) -> anyhow::Result<String> {
     let expanded = crate::db::expand_tilde(path.trim());
-    // A database that does not exist yet is created by the attach, so it has
-    // no canonical path to resolve; it still needs an absolute one, or the
-    // registration would mean another file from another working directory.
+    // Uncreated databases have no canonical path yet; resolve to absolute so registration is cwd-independent.
     let path = crate::sources::canonical_file_path(&expanded)
         .or_else(|_| std::path::absolute(&expanded).map(|p| p.to_string_lossy().into_owned()))?;
     let registered = crate::history::attached_databases().unwrap_or_default();
     let attachment = crate::db::with_connection(|conn| {
-        if let Some(alias) = database_at(conn, &path)? {
+        let open = open_databases(conn)?;
+        if let Some(alias) = database_at(&open, &path) {
             anyhow::bail!(trf("error.database_already_attached", &[&alias]));
         }
-        // Keep the alias it had, so SQL written against it still runs.
+        // Keep a previously registered alias so existing SQL continues to work.
         let alias = match registered.iter().find(|d| d.path == path) {
-            Some(known) if !database_named(conn, &known.alias)? => known.alias.clone(),
+            Some(known) if !database_named(&open, &known.alias) => known.alias.clone(),
             _ => {
                 let reserved: Vec<String> = registered
                     .iter()
@@ -341,28 +266,23 @@ pub fn attach_database(path: &str, read_only: bool) -> anyhow::Result<String> {
     Ok(attachment.alias)
 }
 
-/// Blocking: detach a database and forget its registration, so it does not
-/// come back with the next connection.
 pub fn detach_database(alias: &str) -> anyhow::Result<()> {
     crate::db::with_connection(|conn| crate::db::detach_database_of(conn, alias))?;
     crate::history::remove_attached_database(alias)?;
     Ok(())
 }
 
-/// Blocking: attach every registered database into the current connection.
-/// One whose file is gone is skipped quietly and keeps its registration —
-/// attaching it would create an empty database in its place — and so is one
-/// that is already open, as the main database or otherwise.
+/// Re-attach registered databases; skips missing files (to avoid creating empty DBs) and already-open ones.
 pub fn reattach_registered_databases() -> Vec<String> {
-    let registered = crate::history::attached_databases().unwrap_or_default();
     let mut problems = Vec::new();
-    for database in registered {
+    for database in crate::history::attached_databases().unwrap_or_default() {
         let attached = crate::db::with_connection(|conn| {
             let path = registered_path(&database.path)?;
-            if !std::path::Path::new(&path).exists() || database_at(conn, &path)?.is_some() {
+            let open = open_databases(conn)?;
+            if !std::path::Path::new(&path).exists() || database_at(&open, &path).is_some() {
                 return Ok(());
             }
-            if database_named(conn, &database.alias)? {
+            if database_named(&open, &database.alias) {
                 anyhow::bail!(trf(
                     "error.database_alias_taken",
                     &[&database.path, &database.alias]
@@ -384,33 +304,31 @@ pub fn reattach_registered_databases() -> Vec<String> {
     problems
 }
 
-/// The database already open on the file at `path`, if any.
-fn database_at(conn: &duckdb::Connection, path: &str) -> anyhow::Result<Option<String>> {
+fn open_databases(conn: &duckdb::Connection) -> anyhow::Result<Vec<(String, Option<String>)>> {
+    let mut stmt = conn.prepare("SELECT database_name, path FROM duckdb_databases()")?;
+    Ok(stmt
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .filter_map(Result::ok)
+        .collect())
+}
+
+fn database_at(open: &[(String, Option<String>)], path: &str) -> Option<String> {
     let canonical = crate::sources::canonical_file_path(path).unwrap_or_else(|_| path.into());
-    let mut stmt =
-        conn.prepare("SELECT database_name, path FROM duckdb_databases() WHERE path IS NOT NULL")?;
-    let found = stmt
-        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
-        .filter_map(|row| row.ok())
-        .find(|(_, open)| {
-            crate::sources::canonical_file_path(open).unwrap_or_else(|_| open.clone()) == canonical
+    open.iter()
+        .find(|(_, p)| {
+            p.as_deref().is_some_and(|p| {
+                crate::sources::canonical_file_path(p).unwrap_or_else(|_| p.into()) == canonical
+            })
         })
-        .map(|(name, _)| name);
-    Ok(found)
+        .map(|(name, _)| name.clone())
 }
 
-fn database_named(conn: &duckdb::Connection, alias: &str) -> anyhow::Result<bool> {
-    let count: i64 = conn.query_row(
-        "SELECT count(*) FROM duckdb_databases() WHERE lower(database_name) = lower(?1)",
-        [alias],
-        |r| r.get(0),
-    )?;
-    Ok(count > 0)
+fn database_named(open: &[(String, Option<String>)], alias: &str) -> bool {
+    let lower = alias.to_lowercase();
+    open.iter().any(|(name, _)| name.to_lowercase() == lower)
 }
 
-/// A registration whose path is relative was recorded against a working
-/// directory the current process does not know; re-binding it to today's cwd
-/// would silently attach a different file, so it is reported instead.
+/// Reject legacy relative paths rather than silently binding them to the current cwd.
 fn registered_path(path: &str) -> anyhow::Result<String> {
     let expanded = crate::db::expand_tilde(path);
     anyhow::ensure!(
@@ -420,21 +338,20 @@ fn registered_path(path: &str) -> anyhow::Result<String> {
     Ok(expanded)
 }
 
+fn attach_registered_file(path: &str, file: &crate::history::AttachedFile) -> anyhow::Result<()> {
+    match &file.sheet {
+        Some(sheet) => crate::db::attach_excel_sheet_as(path, Some(sheet), &file.view_name),
+        None => crate::db::attach_data_file_as(path, &file.view_name),
+    }
+}
+
 fn reattach_files(files: &[crate::history::AttachedFile]) -> Vec<String> {
     let mut problems = Vec::new();
     for file in files {
         match registered_path(&file.path) {
             Ok(path) => {
-                let attached = match &file.sheet {
-                    Some(sheet) => {
-                        crate::db::attach_excel_sheet_as(&path, Some(sheet), &file.view_name)
-                    }
-                    None => crate::db::attach_data_file_as(&path, &file.view_name),
-                };
-                // A missing file stays quiet, as documented above; anything
-                // else — a name the open database already uses, above all —
-                // is the user's to hear about.
-                if let Err(e) = attached {
+                // Missing files stay quiet; real errors (e.g. view name collision) are reported.
+                if let Err(e) = attach_registered_file(&path, file) {
                     if std::path::Path::new(&path).exists() {
                         problems.push(e.to_string());
                     }
@@ -446,36 +363,30 @@ fn reattach_files(files: &[crate::history::AttachedFile]) -> Vec<String> {
     problems
 }
 
-/// What one request to open paths produced, for the UI to report and render.
 #[derive(Debug, Default)]
 pub struct RequestReport {
-    /// Paths that could not be resolved, one message each.
     pub problems: Vec<String>,
-    /// Views created, in attachment order.
     pub created: Vec<String>,
-    /// Files that could not be attached, one message each.
     pub failed: Vec<String>,
-    /// Set when the request carried more files than [`crate::sources::MAX_FILES`].
     pub truncated: bool,
 }
 
-/// Blocking helper: attach every path, registering the new ones so they come
-/// back with the next launch. A file that is already registered is attached
-/// under its registered names — a workbook has one registry row per sheet —
-/// and keeps its place in the registry rather than being written again on
-/// every open.
+/// Attach data files, registering new ones and reusing registered names for known files/workbooks.
 pub fn attach_data_files(paths: &[String]) -> RequestReport {
     let registered = crate::history::attached_files().unwrap_or_default();
     let mut report = RequestReport::default();
     let mut seen = std::collections::BTreeSet::new();
+    let push_err = |report: &mut RequestReport, e: &dyn std::fmt::Display| {
+        report
+            .failed
+            .push(trf("notify.attach.failed", &[&e.to_string()]));
+    };
 
     for path in paths {
         let path = match crate::sources::canonical_file_path(path) {
             Ok(path) => path,
             Err(e) => {
-                report
-                    .failed
-                    .push(trf("notify.attach.failed", &[&e.to_string()]));
+                push_err(&mut report, &e);
                 continue;
             }
         };
@@ -487,7 +398,7 @@ pub fn attach_data_files(paths: &[String]) -> RequestReport {
             .filter(|file| {
                 registered_path(&file.path)
                     .ok()
-                    .and_then(|path| crate::sources::canonical_file_path(&path).ok())
+                    .and_then(|p| crate::sources::canonical_file_path(&p).ok())
                     .as_ref()
                     == Some(&path)
             })
@@ -503,25 +414,15 @@ pub fn attach_data_files(paths: &[String]) -> RequestReport {
                         .created
                         .extend(pairs.into_iter().map(|(_, name)| name));
                 }
-                Err(e) => report
-                    .failed
-                    .push(trf("notify.attach.failed", &[&e.to_string()])),
+                Err(e) => push_err(&mut report, &e),
             }
             continue;
         }
 
         for file in known {
-            let attached = match &file.sheet {
-                Some(sheet) => {
-                    crate::db::attach_excel_sheet_as(&path, Some(sheet), &file.view_name)
-                }
-                None => crate::db::attach_data_file_as(&path, &file.view_name),
-            };
-            match attached {
+            match attach_registered_file(&path, file) {
                 Ok(()) => report.created.push(file.view_name.clone()),
-                Err(e) => report
-                    .failed
-                    .push(trf("notify.attach.failed", &[&e.to_string()])),
+                Err(e) => push_err(&mut report, &e),
             }
         }
     }
@@ -529,7 +430,6 @@ pub fn attach_data_files(paths: &[String]) -> RequestReport {
     report
 }
 
-/// The panels' share of a request: everything they redraw, plus its report.
 pub struct AttachOutcome {
     pub report: RequestReport,
     pub catalog: Vec<DatabaseInfo>,
@@ -537,33 +437,20 @@ pub struct AttachOutcome {
     pub attached: Vec<AttachedFileView>,
 }
 
-/// A request that opened a database, replacing the previous connection.
 pub struct ConnectOutcome {
     pub target: DatabaseTarget,
     pub server: ServerInfo,
-    /// Set when the named database could not be opened and the request fell
-    /// back to the in-memory connection.
     pub database_error: Option<String>,
-    /// Where unqualified names resolve in the new session.
     pub search_path: Option<crate::script::SearchPath>,
     pub attach: AttachOutcome,
 }
 
-/// Blocking result of a request to open paths.
 pub enum OpenOutcome {
-    /// A database was opened and the registered files were re-attached into it.
     Connected(ConnectOutcome),
-    /// Data files were added to the connection that was already open.
     Attached(AttachOutcome),
 }
 
-/// Blocking: open whatever `paths` name.
-///
-/// `connect_default` is true at startup, where the request has to end with a
-/// usable connection — with no database among `paths` it opens the in-memory
-/// one. In a running app it is false, so a request carrying only data files
-/// attaches them to the current connection instead of discarding the tables it
-/// already holds.
+/// Open `paths`; when `connect_default` is true (startup), falls back to in-memory if no DB is given or open fails.
 pub fn open_request(paths: &[String], connect_default: bool) -> anyhow::Result<OpenOutcome> {
     open_sources(crate::sources::resolve(paths), connect_default)
 }
@@ -580,13 +467,12 @@ fn open_sources(
         return Ok(OpenOutcome::Attached(attach_outcome(&sources)));
     }
 
-    let mut target = match &sources.database {
-        Some(path) => DatabaseTarget::File(path.clone()),
-        None => DatabaseTarget::Memory,
-    };
-    let opened = match &target {
-        DatabaseTarget::File(path) => crate::db::open_file(path),
-        DatabaseTarget::Memory => crate::db::open_memory(),
+    let (mut target, opened) = match &sources.database {
+        Some(path) => (
+            DatabaseTarget::File(path.clone()),
+            crate::db::open_file(path),
+        ),
+        None => (DatabaseTarget::Memory, crate::db::open_memory()),
     };
     let database_error = match opened {
         Ok(()) => None,
@@ -629,13 +515,7 @@ fn attach_outcome(sources: &crate::sources::Sources) -> AttachOutcome {
     }
 }
 
-/// Blocking helper: registered files with row counts resolved against the
-/// current connection (`None` when the count query fails).
-///
-/// This runs on every startup and after every attach, and a count over a
-/// CSV or JSON view reads the whole file. So a count is kept, keyed by the
-/// file's size and modification time, and only an unchanged file reuses it:
-/// attaching a small file next to three 2 GB CSVs no longer re-scans them.
+/// Registered files with row counts cached by `(size, mtime)` to avoid re-scanning unchanged files.
 pub fn load_attached_files() -> Vec<AttachedFileView> {
     crate::history::attached_files()
         .unwrap_or_default()
@@ -676,13 +556,12 @@ pub fn load_attached_files() -> Vec<AttachedFileView> {
         .collect()
 }
 
-/// Per view, not per path: the sheets of one workbook share a path.
+/// Keyed per view because sheets of one workbook share a path.
 fn count_key(view: &str, path: &str) -> String {
     format!("row_count:{view}:{path}")
 }
 
-/// Size and modification time, or `None` for a path that is not one file
-/// (a glob, a folder): those are counted every time.
+/// File `(size, mtime)` stamp; `None` for non-regular paths (globs/folders), which are always recounted.
 fn file_stamp(path: &str) -> Option<String> {
     let meta = std::fs::metadata(path).ok().filter(|m| m.is_file())?;
     let modified = meta
@@ -700,7 +579,6 @@ fn cached_count(view: &str, path: &str, stamp: &str) -> Option<i64> {
     (stored_stamp == stamp).then(|| count.parse().ok())?
 }
 
-/// Format a duration for compact display: `184 ms` / `1.36 s`.
 pub fn format_duration(ms: i64) -> String {
     if ms < 1000 {
         format!("{ms} ms")
@@ -709,7 +587,6 @@ pub fn format_duration(ms: i64) -> String {
     }
 }
 
-/// Format a row estimate for compact display: `318K` / `2.4M`.
 pub fn format_rows(n: i64) -> String {
     if n >= 1_000_000 {
         format!("{:.1}M", n as f64 / 1_000_000.0)

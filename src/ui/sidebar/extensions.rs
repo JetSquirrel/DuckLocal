@@ -1,9 +1,4 @@
-//! The sidebar's 扩展 page: every extension DuckDB knows of, whether it is
-//! built in, installed or loaded, and buttons to install, load or update it.
-//!
-//! The list is read on demand — when the page is shown, after each action,
-//! and on a new connection while the page is open — never cached past that:
-//! a `LOAD` typed in a query tab changes it too.
+//! Sidebar extensions page: install, load, or update DuckDB extensions.
 
 use std::rc::Rc;
 
@@ -18,7 +13,6 @@ use super::Sidebar;
 use crate::extensions::{ExtensionAction, ExtensionInfo, Origin};
 use crate::i18n::{tr, trf};
 
-/// What the page shows.
 pub(super) enum ExtensionList {
     NotLoaded,
     Loading,
@@ -27,16 +21,12 @@ pub(super) enum ExtensionList {
 }
 
 impl Sidebar {
-    /// Re-read the list from the engine. Uses a monotonic generation counter
-    /// so stale completions from an earlier connection or load are discarded.
     pub(super) fn reload_extensions(&mut self, cx: &mut Context<Self>) {
         if matches!(self.extensions, ExtensionList::Loading) {
             return;
         }
         self.extensions_gen = self.extensions_gen.wrapping_add(1);
         let generation = self.extensions_gen;
-        // Keep showing the old list while the new one loads, so a row's
-        // buttons do not flicker away after every action.
         if !matches!(self.extensions, ExtensionList::Loaded(_)) {
             self.extensions = ExtensionList::Loading;
         }
@@ -96,7 +86,6 @@ impl Sidebar {
                         cx,
                     ),
                 }
-                // A loaded extension can bring tables and functions with it.
                 if action != ExtensionAction::Install {
                     this.refresh_catalog(cx);
                 }
@@ -108,26 +97,11 @@ impl Sidebar {
     }
 
     pub(super) fn render_extensions(&mut self, cx: &mut Context<Self>) -> AnyElement {
-        let message = |text: String, cx: &mut Context<Self>| {
-            v_flex()
-                .size_full()
-                .items_center()
-                .justify_center()
-                .p_4()
-                .child(
-                    div()
-                        .text_sm()
-                        .text_color(cx.theme().muted_foreground)
-                        .text_center()
-                        .child(text),
-                )
-                .into_any_element()
-        };
         let list = match &self.extensions {
             ExtensionList::NotLoaded | ExtensionList::Loading => {
-                return message(tr("sidebar.extensions.loading").to_string(), cx)
+                return crate::ui::empty_state(tr("sidebar.extensions.loading"), cx)
             }
-            ExtensionList::Failed(e) => return message(e.clone(), cx),
+            ExtensionList::Failed(e) => return crate::ui::empty_state(e.clone(), cx),
             ExtensionList::Loaded(list) => list.clone(),
         };
         let busy = self.extension_busy.clone();
@@ -136,8 +110,7 @@ impl Sidebar {
             .size_full()
             .overflow_y_scroll()
             .children(list.iter().enumerate().map(|(ix, ext)| {
-                let is_last = ix + 1 == list.len();
-                self.render_extension(ix, ext, is_last, busy.as_deref(), cx)
+                self.render_extension(ix, ext, ix + 1 == list.len(), busy.as_deref(), cx)
             }))
             .into_any_element()
     }
@@ -167,24 +140,27 @@ impl Sidebar {
             .flatten()
             .collect::<Vec<_>>()
             .join(crate::i18n::sep());
-        let this_busy = busy == Some(ext.name.as_str());
-        let any_busy = busy.is_some();
-
-        let action_button = |id: &'static str,
-                             label: &'static str,
-                             action: ExtensionAction,
-                             cx: &mut Context<Self>| {
-            let name = ext.name.clone();
-            Button::new((id, ix))
-                .outline()
-                .xsmall()
-                .label(tr(label))
-                .loading(this_busy)
-                .disabled(any_busy)
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    this.run_extension_action(name.clone(), action, window, cx);
-                }))
-        };
+        let (this_busy, any_busy) = (busy == Some(ext.name.as_str()), busy.is_some());
+        let actions = [
+            (
+                ext.can_install(),
+                "extension-install",
+                "sidebar.extensions.install",
+                ExtensionAction::Install,
+            ),
+            (
+                ext.can_load(),
+                "extension-load",
+                "sidebar.extensions.load",
+                ExtensionAction::Load,
+            ),
+            (
+                ext.can_update(),
+                "extension-update",
+                "sidebar.extensions.update",
+                ExtensionAction::Update,
+            ),
+        ];
 
         v_flex()
             .id(("extension", ix))
@@ -207,48 +183,29 @@ impl Sidebar {
                     )
                     .child(status.xsmall())
                     .child(div().flex_1())
-                    .when(ext.can_install(), |row| {
-                        row.child(action_button(
-                            "extension-install",
-                            "sidebar.extensions.install",
-                            ExtensionAction::Install,
-                            cx,
-                        ))
-                    })
-                    .when(ext.can_load(), |row| {
-                        row.child(action_button(
-                            "extension-load",
-                            "sidebar.extensions.load",
-                            ExtensionAction::Load,
-                            cx,
-                        ))
-                    })
-                    .when(ext.can_update(), |row| {
-                        row.child(action_button(
-                            "extension-update",
-                            "sidebar.extensions.update",
-                            ExtensionAction::Update,
-                            cx,
-                        ))
-                    }),
+                    .children(actions.into_iter().filter(|(ok, ..)| *ok).map(
+                        |(_, id, label, action)| {
+                            let name = ext.name.clone();
+                            Button::new((id, ix))
+                                .outline()
+                                .xsmall()
+                                .label(tr(label))
+                                .loading(this_busy)
+                                .disabled(any_busy)
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.run_extension_action(name.clone(), action, window, cx);
+                                }))
+                        },
+                    )),
             )
-            .when_some(ext.description.clone(), |this, description| {
-                this.child(
-                    div()
-                        .text_xs()
-                        .text_color(cx.theme().muted_foreground)
-                        .line_clamp(2)
-                        .child(description),
-                )
+            .when_some(ext.description.clone(), |this, desc| {
+                this.child(crate::ui::muted_xs(desc, cx).line_clamp(2))
             })
             .when(!meta.is_empty(), |this| {
                 this.child(
-                    div()
-                        .text_xs()
-                        .text_color(cx.theme().muted_foreground)
+                    crate::ui::muted_xs(meta, cx)
                         .font_family(cx.theme().mono_font_family.clone())
-                        .truncate()
-                        .child(meta),
+                        .truncate(),
                 )
             })
     }

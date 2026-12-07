@@ -238,13 +238,13 @@ impl DashHighlighter {
             .sql
             .iter()
             .map(|range| {
-                let body = source[range.clone()].to_string();
-                match previous.iter().position(|(text, _)| *text == body) {
+                let body = &source[range.clone()];
+                match previous.iter().position(|(text, _)| text == body) {
                     Some(ix) => previous.swap_remove(ix),
                     None => {
                         let mut highlighter = SyntaxHighlighter::new("sql");
-                        highlighter.update(None, &Rope::from(body.as_str()), None);
-                        (body, highlighter)
+                        highlighter.update(None, &Rope::from(body), None);
+                        (body.to_string(), highlighter)
                     }
                 }
             })
@@ -273,10 +273,17 @@ impl InputHighlighter for DashHighlighter {
         range: &Range<usize>,
         resolver: &dyn HighlightStyleResolver,
     ) -> Vec<(Range<usize>, HighlightStyle)> {
-        // Styled pieces inside `range`, in order and disjoint: the scanner's
-        // runs never enter a heredoc body, and a body's own styles stay in it.
+        // `self.scan.runs` and `self.scan.sql` are sorted by start offset and
+        // disjoint, so binary search jumps straight to `range`.
         let mut pieces: Vec<(Range<usize>, HighlightStyle)> = Vec::new();
-        for (run, name) in &self.scan.runs {
+        let run_start = self
+            .scan
+            .runs
+            .partition_point(|(run, _)| run.end <= range.start);
+        for (run, name) in &self.scan.runs[run_start..] {
+            if run.start >= range.end {
+                break;
+            }
             let start = run.start.max(range.start);
             let end = run.end.min(range.end);
             if start < end {
@@ -285,7 +292,18 @@ impl InputHighlighter for DashHighlighter {
                 }
             }
         }
-        for (body, (_, highlighter)) in self.scan.sql.iter().zip(&self.sql) {
+        let dash_pieces = pieces.len();
+        let sql_start = self
+            .scan
+            .sql
+            .partition_point(|body| body.end <= range.start);
+        for (body, (_, highlighter)) in self.scan.sql[sql_start..]
+            .iter()
+            .zip(&self.sql[sql_start..])
+        {
+            if body.start >= range.end {
+                break;
+            }
             let start = body.start.max(range.start);
             let end = body.end.min(range.end);
             if start >= end {
@@ -298,7 +316,9 @@ impl InputHighlighter for DashHighlighter {
                 }
             }
         }
-        pieces.sort_by_key(|(piece, _)| piece.start);
+        if dash_pieces > 0 && pieces.len() > dash_pieces {
+            pieces.sort_by_key(|(piece, _)| piece.start);
+        }
 
         // The editor wants the whole range covered: unstyled text in between.
         let mut runs = Vec::with_capacity(pieces.len() * 2 + 1);

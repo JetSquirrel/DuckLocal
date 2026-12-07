@@ -1,19 +1,7 @@
-//! Completion candidates for `.dash` source, computed from the text alone.
-//!
-//! This is the shared half of spec completion: the GUI wraps it in gpui's
-//! `CompletionProvider` (see `view.rs`), and the language server wraps it in
-//! LSP `CompletionItem`s. Neither dependency is here — a candidate is plain
-//! data, and the caller owns prefix filtering and the replace range.
-//!
-//! Positions follow the rest of the spec crate: `line` and `col` are 1-based,
-//! columns count characters. Candidates come back unfiltered, in the order
-//! they should rank; matching the typed prefix is the caller's job, because
-//! the GUI filters against the editor rope and an LSP client filters itself.
+//! Context-sensitive `.dash` completion candidates computed from source text alone.
 
 use super::model;
 
-/// Every attribute a plot block may hold, in the order completion offers
-/// them: the common ones first, a map's, a card's and a text panel's own after.
 pub(crate) const PLOT_ATTRS: [&str; 21] = [
     "type",
     "query",
@@ -38,52 +26,27 @@ pub(crate) const PLOT_ATTRS: [&str; 21] = [
     "text",
 ];
 
-/// The block kinds, in the order completion offers them at the top level.
 const BLOCKS: [&str; 4] = ["query", "plot", "source", "filter"];
 
-/// One thing that could be inserted at the cursor.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Completion {
-    /// What the menu shows and what prefix matching runs against.
     pub label: String,
     pub kind: CompletionKind,
-    /// A short note beside the label, in the spirit of the SQL provider's
-    /// `schema · database` — static, and intentionally not localized: these
-    /// read as vocabulary, not sentences.
     pub detail: Option<String>,
-    /// What accepting the candidate inserts in place of the typed prefix.
     pub insert_text: String,
 }
 
-/// What a candidate is, so each frontend can pick its own icon: gpui's
-/// `CompletionItemKind` for the GUI, the LSP's for the server.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum CompletionKind {
-    /// `query` / `plot` / `source` at the top level.
     Block,
-    /// An attribute name inside a block.
     Attribute,
-    /// One of the plot types after `type =`.
     Value,
-    /// A query block's name after `query = query.`, or a plot's after
-    /// `plot = plot.`.
     Reference,
 }
 
-/// The candidates the cursor's context allows, unfiltered.
-///
-/// Four contexts, checked in the order a more specific one wins: inside a
-/// heredoc there is nothing to say; after `query = query.` the query names;
-/// after `type =` the plot types; otherwise the attribute names of the
-/// enclosing block, or the block types at the top level.
-///
-/// A file that parses answers from its tree; a file being edited often does
-/// not parse, and completion matters most exactly then — so a syntax error
-/// falls back to scanning lines, and query names to reading `query "name"`
-/// openers out of the raw text.
+/// Return unfiltered candidates allowed at 1-based `(line, col)` in `source`.
 pub(crate) fn complete(source: &str, line: usize, col: usize) -> Vec<Completion> {
     let lines: Vec<&str> = source.lines().collect();
-    // Past the last line the cursor sits at the top level of the file.
     let cursor_line = lines.get(line.saturating_sub(1)).copied().unwrap_or("");
     let before: String = cursor_line.chars().take(col.saturating_sub(1)).collect();
 
@@ -91,30 +54,20 @@ pub(crate) fn complete(source: &str, line: usize, col: usize) -> Vec<Completion>
         return Vec::new();
     }
 
-    if after_query_dot(&before) {
-        return query_names(source)
-            .into_iter()
-            .map(|name| Completion {
-                label: name.clone(),
-                kind: CompletionKind::Reference,
-                detail: Some("query block".to_string()),
-                insert_text: name,
-            })
-            .collect();
-    }
-    if after_ref_dot(&before, "plot") {
-        return block_names(source, "plot")
-            .into_iter()
-            .map(|name| Completion {
-                label: name.clone(),
-                kind: CompletionKind::Reference,
-                detail: Some("plot block".to_string()),
-                insert_text: name,
-            })
-            .collect();
+    for (kind, detail) in [("query", "query block"), ("plot", "plot block")] {
+        if after_ref_dot(&before, kind) {
+            return block_names(source, kind)
+                .into_iter()
+                .map(|name| Completion {
+                    label: name.clone(),
+                    kind: CompletionKind::Reference,
+                    detail: Some(detail.to_string()),
+                    insert_text: name,
+                })
+                .collect();
+        }
     }
 
-    // The attributes whose value is one of a fixed set of strings.
     let choices = [
         ("type", model::PLOT_TYPES, "plot type"),
         ("size_scale", model::SIZE_SCALES, "size scale"),
@@ -122,19 +75,18 @@ pub(crate) fn complete(source: &str, line: usize, col: usize) -> Vec<Completion>
         ("format", super::format::FORMATS, "number format"),
         ("delta_format", super::format::FORMATS, "number format"),
     ];
-    if let Some((quoted, values, detail)) = choices.iter().find_map(|(attr, values, detail)| {
-        after_attr_equals(&before, attr).map(|quoted| (quoted, *values, *detail))
-    }) {
+    if let Some((quoted, values, detail)) = choices
+        .iter()
+        .find_map(|(attr, vals, det)| after_attr_equals(&before, attr).map(|q| (q, *vals, *det)))
+    {
         return values
             .iter()
             .map(|ty| Completion {
-                label: ty.to_string(),
+                label: (*ty).to_string(),
                 kind: CompletionKind::Value,
                 detail: Some(detail.to_string()),
-                // Inside an open quote the bare word; outside one, bring the
-                // quotes — the value is a string either way.
                 insert_text: if quoted {
-                    ty.to_string()
+                    (*ty).to_string()
                 } else {
                     format!("\"{ty}\"")
                 },
@@ -142,17 +94,22 @@ pub(crate) fn complete(source: &str, line: usize, col: usize) -> Vec<Completion>
             .collect();
     }
 
-    match block_at(source, &lines, line, &before) {
-        Some(kind) if kind == "plot" => PLOT_ATTRS
-            .into_iter()
-            .map(|name| attribute(name, "plot"))
-            .collect(),
-        Some(kind) if kind == "query" => vec![attribute("sql", "query")],
-        Some(kind) if kind == "source" => vec![attribute("path", "source")],
-        Some(kind) if kind == "filter" => {
-            vec![attribute("plot", "filter"), attribute("column", "filter")]
-        }
-        // An unknown block kind has no known attributes to offer.
+    let attrs = |names: &[&str], block: &str| {
+        names
+            .iter()
+            .map(|&name| Completion {
+                label: name.to_string(),
+                kind: CompletionKind::Attribute,
+                detail: Some(format!("{block} attribute")),
+                insert_text: format!("{name} = "),
+            })
+            .collect()
+    };
+    match block_at(source, &lines, line, &before).as_deref() {
+        Some("plot") => attrs(&PLOT_ATTRS, "plot"),
+        Some("query") => attrs(&["sql"], "query"),
+        Some("source") => attrs(&["path"], "source"),
+        Some("filter") => attrs(&["plot", "column"], "filter"),
         Some(_) => Vec::new(),
         None => BLOCKS
             .into_iter()
@@ -166,76 +123,46 @@ pub(crate) fn complete(source: &str, line: usize, col: usize) -> Vec<Completion>
     }
 }
 
-fn attribute(name: &str, block: &str) -> Completion {
-    Completion {
-        label: name.to_string(),
-        kind: CompletionKind::Attribute,
-        detail: Some(format!("{block} attribute")),
-        insert_text: format!("{name} = "),
-    }
-}
-
-/// The cursor sits in a heredoc body: between a `<<DELIM` opener and the line
-/// that is exactly `DELIM`.
 fn inside_heredoc(lines: &[&str], line: usize) -> bool {
     let mut delimiter: Option<String> = None;
     for raw in lines.iter().take(line.saturating_sub(1)) {
         if delimiter.as_deref() == Some(raw.trim()) {
             delimiter = None;
         } else if delimiter.is_none() {
-            if let Some(opened) = heredoc_delimiter(raw) {
-                delimiter = Some(opened);
-            }
+            delimiter = heredoc_delimiter(raw);
         }
     }
     delimiter.is_some()
 }
 
-/// The delimiter a `<<SQL`-style opener introduces, if the line has one and
-/// nothing but whitespace follows it (anything else is a syntax error, not an
-/// opener).
 fn heredoc_delimiter(line: &str) -> Option<String> {
-    let start = line.find("<<")? + 2;
-    let rest = &line[start..];
-    let delimiter: String = rest
+    let (_, value) = line.split_once('=')?;
+    if line.trim_start().starts_with(['#', '/']) {
+        return None;
+    }
+    let rest = value.trim_start().strip_prefix("<<")?;
+    let delim: String = rest
         .chars()
         .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
         .collect();
-    if delimiter.is_empty() || !rest[delimiter.len()..].trim().is_empty() {
-        return None;
-    }
-    Some(delimiter)
+    (!delim.is_empty() && rest[delim.len()..].trim().is_empty()).then_some(delim)
 }
 
-/// The cursor follows `query = query.`, possibly part-way into the name.
-fn after_query_dot(before: &str) -> bool {
-    after_ref_dot(before, "query")
-}
-
-/// The cursor follows `kind = kind.` — `plot = plot.` in a filter —
-/// possibly part-way into the name.
 fn after_ref_dot(before: &str, kind: &str) -> bool {
     let before = before.trim_end();
-    let ident_len = trailing_ident_len(before);
-    let head = &before[..before.len() - ident_len];
-    let Some(head) = head.strip_suffix(&format!("{kind}.")) else {
-        return false;
-    };
-    let Some(head) = head.trim_end().strip_suffix('=') else {
-        return false;
-    };
-    head.trim() == kind
+    let head = &before[..before.len() - trailing_ident_len(before)];
+    head.strip_suffix(&format!("{kind}."))
+        .and_then(|h| h.trim_end().strip_suffix('='))
+        .is_some_and(|h| h.trim() == kind)
 }
 
-/// The names of the file's blocks of one kind, when it parses; mid-edit,
-/// the `kind "name"` openers a line scan finds.
 fn block_names(source: &str, kind: &str) -> Vec<String> {
     if let Ok(file) = model::parse(source) {
         return file
             .blocks
             .iter()
-            .filter(|block| block.kind == kind)
-            .map(|block| block.name.clone())
+            .filter(|b| b.kind == kind)
+            .map(|b| b.name.clone())
             .collect();
     }
     let mut names = Vec::new();
@@ -253,23 +180,14 @@ fn block_names(source: &str, kind: &str) -> Vec<String> {
     names
 }
 
-/// The cursor follows `type =`, optionally inside an opened quote. The answer
-/// is whether the quote is there, so the insert text knows to bring its own.
 fn after_attr_equals(before: &str, attr: &str) -> Option<bool> {
     let before = before.trim_end();
-    let ident_len = trailing_ident_len(before);
-    let head = &before[..before.len() - ident_len];
-    let (head, quoted) = match head.strip_suffix('"') {
-        Some(head) => (head, true),
-        None => (head, false),
-    };
+    let head = &before[..before.len() - trailing_ident_len(before)];
+    let (head, quoted) = head.strip_suffix('"').map_or((head, false), |h| (h, true));
     let head = head.trim_end().strip_suffix('=')?;
     (head.trim() == attr).then_some(quoted)
 }
 
-/// Length in bytes of the identifier a line ends in — the partial word being
-/// typed. `trim_end_matches` always slices on a valid UTF-8 boundary, so
-/// non-ASCII/CJK block names work as well as ASCII ones.
 fn trailing_ident_len(text: &str) -> usize {
     text.len()
         - text
@@ -277,31 +195,28 @@ fn trailing_ident_len(text: &str) -> usize {
             .len()
 }
 
-/// The kind of block enclosing `line`, or `None` at the top level. A parsed
-/// file answers exactly, from the blocks' line extents; a broken one falls
-/// back to a forward scan that tracks openers, closers and heredocs up to the
-/// cursor — the states are the same three, only the precision differs.
 fn block_at(source: &str, lines: &[&str], line: usize, before: &str) -> Option<String> {
     if let Ok(file) = model::parse(source) {
         return file
             .blocks
             .iter()
-            .find(|block| block.line <= line && line <= block.end_line)
-            .map(|block| block.kind.clone());
+            .find(|b| {
+                let cursor = (line, before.chars().count() + 1);
+                (b.line, b.col) <= cursor && cursor <= (b.end_line, b.end_col)
+            })
+            .map(|b| b.kind.clone());
     }
-
-    let mut kind: Option<String> = None;
-    let mut delimiter: Option<String> = None;
+    let (mut kind, mut delim) = (None, None);
     for raw in lines.iter().take(line.saturating_sub(1)) {
         let trimmed = raw.trim();
-        if let Some(open) = &delimiter {
+        if let Some(open) = &delim {
             if trimmed == open {
-                delimiter = None;
+                delim = None;
             }
             continue;
         }
         if let Some(opened) = heredoc_delimiter(raw) {
-            delimiter = Some(opened);
+            delim = Some(opened);
         }
         if trimmed.starts_with('}') {
             kind = None;
@@ -310,71 +225,19 @@ fn block_at(source: &str, lines: &[&str], line: usize, before: &str) -> Option<S
             kind = Some(opened);
         }
     }
-    // The cursor's own line up to the cursor: a one-line block opens there.
-    // Whatever follows the line's last `}` is the state that counts.
     let effective = before.rsplit('}').next().unwrap_or(before);
     if let Some(opened) = block_opener(effective.trim_start()) {
         return Some(opened);
     }
-    if before.contains('}') {
-        return None;
-    }
-    kind
+    (!before.contains('}')).then_some(kind).flatten()
 }
 
-/// `query "name"` or `plot "name"` at the start of a trimmed line: the kind,
-/// if a quoted name follows it.
 fn block_opener(trimmed: &str) -> Option<String> {
-    let ident_len = trimmed
+    let len = trimmed
         .chars()
         .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
         .count();
-    if ident_len == 0 {
-        return None;
-    }
-    trimmed[ident_len..]
-        .trim_start()
-        .starts_with('"')
-        .then(|| trimmed[..ident_len].to_string())
-}
-
-/// The query block names the file defines: from the tree when it parses, from
-/// a scan of `query "name"` openers when it does not — mid-edit is exactly
-/// when the reference is being typed.
-fn query_names(source: &str) -> Vec<String> {
-    if let Ok(file) = model::parse(source) {
-        return file
-            .blocks
-            .iter()
-            .filter(|block| block.kind == "query")
-            .map(|block| block.name.clone())
-            .collect();
-    }
-    let mut names = Vec::new();
-    for line in source.lines() {
-        if let Some(name) = scan_query_name(line.trim_start()) {
-            if !names.contains(&name) {
-                names.push(name);
-            }
-        }
-    }
-    names
-}
-
-/// The name of a `query "name"` opener, with a word boundary after `query` so
-/// an attribute like `query = "..."` is not one.
-fn scan_query_name(trimmed: &str) -> Option<String> {
-    let rest = trimmed.strip_prefix("query")?;
-    if rest
-        .chars()
-        .next()
-        .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_')
-    {
-        return None;
-    }
-    let rest = rest.trim_start().strip_prefix('"')?;
-    let end = rest.find('"')?;
-    Some(rest[..end].to_string())
+    (len > 0 && trimmed[len..].trim_start().starts_with('"')).then(|| trimmed[..len].to_string())
 }
 
 #[cfg(test)]

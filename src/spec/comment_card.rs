@@ -1,11 +1,4 @@
-//! The card a plot's comment button opens: the plot quoted at the top, the
-//! threads already on it, and a box to write in — the shape of a comment in
-//! a document editor, floating over the dashboard rather than taking the
-//! plot's place.
-//!
-//! The card holds only what is being written; the threads themselves are the
-//! dashboard's (read from the comments file, see `comments`), so a reply an
-//! agent writes shows up here while the card is open.
+//! Floating review-comment popover card for a dashboard plot.
 
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::{InputEvent, Textarea, TextareaState};
@@ -16,18 +9,15 @@ use gpui_kit::*;
 use crate::i18n::{tr, trf};
 use crate::spec::comments::{Author, Thread};
 use crate::spec::view::Dashboard;
+use crate::ui::muted_xs;
 
-/// How wide the card is: room for a sentence a line, as a margin comment has.
 const CARD_WIDTH: f32 = 340.;
-/// The thread list scrolls past this, so a long discussion never pushes the
-/// box off the screen.
 const THREADS_MAX_HEIGHT: f32 = 300.;
 
 pub struct CommentCard {
     dashboard: WeakEntity<Dashboard>,
     plot: String,
     input: Entity<TextareaState>,
-    /// The thread the box answers; none starts a new one.
     replying: Option<String>,
     _subscription: Subscription,
 }
@@ -44,9 +34,7 @@ impl CommentCard {
                 .auto_grow(3, 8)
                 .placeholder(tr("dashboard.comments.placeholder"))
         });
-        // ⌘↵ / Ctrl+↵ posts; a plain Enter is a new line, as in any
-        // multi-line comment box.
-        let subscription = cx.subscribe_in(&input, window, |this, _, event, window, cx| {
+        let _subscription = cx.subscribe_in(&input, window, |this, _, event, window, cx| {
             if let InputEvent::PressEnter {
                 secondary: true, ..
             } = event
@@ -59,11 +47,10 @@ impl CommentCard {
             plot,
             input,
             replying: None,
-            _subscription: subscription,
+            _subscription,
         }
     }
 
-    /// Put the cursor in the box: the card has just opened.
     pub fn focus(card: &Entity<Self>, window: &mut Window, cx: &mut App) {
         let input = card.read(cx).input.clone();
         input.update(cx, |state, cx| state.focus(window, cx));
@@ -77,40 +64,34 @@ impl CommentCard {
         let (plot, replying) = (self.plot.clone(), self.replying.clone());
         let posted = self
             .dashboard
-            .update(cx, |dashboard, cx| {
-                dashboard.post_comment(&plot, replying.as_deref(), &text, cx)
+            .update(cx, |d, cx| {
+                d.post_comment(&plot, replying.as_deref(), &text, cx)
             })
             .unwrap_or(false);
         if posted {
             self.replying = None;
-            self.input
-                .update(cx, |state, cx| state.set_value("", window, cx));
+            self.input.update(cx, |s, cx| s.set_value("", window, cx));
         }
         cx.notify();
     }
 
     fn close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.replying = None;
-        self.input
-            .update(cx, |state, cx| state.set_value("", window, cx));
-        self.dashboard
-            .update(cx, |dashboard, cx| dashboard.close_comments(cx))
-            .ok();
+        self.input.update(cx, |s, cx| s.set_value("", window, cx));
+        self.dashboard.update(cx, |d, cx| d.close_comments(cx)).ok();
     }
 
     fn render_thread(&self, thread: &Thread, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
-        let muted = theme.muted_foreground;
         let id = thread.id.clone();
         let resolved = thread.resolved;
         let picked = self.replying.as_deref() == Some(id.as_str());
-        let comments = thread
+        let comments: Vec<_> = thread
             .comments
             .iter()
-            .map(|comment| {
-                let agent = comment.author == Author::Agent;
-                // An agent by its own name, when its comment carries one.
-                let agent_name = comment
+            .map(|c| {
+                let agent = c.author == Author::Agent;
+                let agent_name = c
                     .name
                     .clone()
                     .unwrap_or_else(|| tr("dashboard.comments.agent").to_string());
@@ -119,12 +100,7 @@ impl CommentCard {
                 } else {
                     tr("dashboard.comments.you").to_string()
                 };
-                // `2026-10-10T14:03:00+08:00` reads as `10-10 14:03`.
-                let at = comment
-                    .at
-                    .get(5..16)
-                    .unwrap_or(&comment.at)
-                    .replace('T', " ");
+                let at = c.at.get(5..16).unwrap_or(&c.at).replace('T', " ");
                 v_flex()
                     .gap_0p5()
                     .child(
@@ -138,17 +114,15 @@ impl CommentCard {
                                 crate::ui::agent_avatar::person_avatar(px(16.), cx)
                             })
                             .child(div().font_weight(FontWeight::SEMIBOLD).child(who))
-                            .child(div().text_color(muted).child(at)),
+                            .child(muted_xs(at, cx)),
                     )
-                    .child(div().pl(px(22.)).text_sm().child(comment.text.clone()))
+                    .child(div().pl(px(22.)).text_sm().child(c.text.clone()))
             })
-            .collect::<Vec<_>>();
-        let reply_id = id.clone();
-        let resolve_id = id.clone();
+            .collect();
+        let (reply_id, resolve_id) = (id.clone(), id.clone());
         v_flex()
             .gap_2()
-            .px_2()
-            .py_2()
+            .p_2()
             .rounded(theme.radius)
             .when(picked, |this| this.bg(theme.accent))
             .when(resolved, |this| this.opacity(0.55))
@@ -157,16 +131,9 @@ impl CommentCard {
                 h_flex()
                     .pl_5()
                     .gap_0p5()
-                    .when(resolved, |this| {
-                        this.child(
-                            div()
-                                .flex_1()
-                                .text_xs()
-                                .text_color(muted)
-                                .child(tr("dashboard.comments.resolved")),
-                        )
-                    })
-                    .when(!resolved, |this| this.child(div().flex_1()))
+                    .child(div().flex_1().when(resolved, |d| {
+                        d.child(muted_xs(tr("dashboard.comments.resolved"), cx))
+                    }))
                     .child(
                         Button::new(SharedString::from(format!("comment-reply-{id}")))
                             .xsmall()
@@ -174,7 +141,7 @@ impl CommentCard {
                             .label(tr("dashboard.comments.reply"))
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 this.replying = Some(reply_id.clone());
-                                this.input.update(cx, |state, cx| state.focus(window, cx));
+                                this.input.update(cx, |s, cx| s.focus(window, cx));
                                 cx.notify();
                             })),
                     )
@@ -183,17 +150,15 @@ impl CommentCard {
                             .xsmall()
                             .ghost()
                             .when(!resolved, |this| this.icon(IconName::Check))
-                            .label(if resolved {
-                                tr("dashboard.comments.reopen")
+                            .label(tr(if resolved {
+                                "dashboard.comments.reopen"
                             } else {
-                                tr("dashboard.comments.resolve")
-                            })
+                                "dashboard.comments.resolve"
+                            }))
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 let id = resolve_id.clone();
                                 this.dashboard
-                                    .update(cx, |dashboard, cx| {
-                                        dashboard.set_resolved(&id, !resolved, cx)
-                                    })
+                                    .update(cx, |d, cx| d.set_resolved(&id, !resolved, cx))
                                     .ok();
                             })),
                     ),
@@ -207,38 +172,36 @@ impl Render for CommentCard {
             return div().into_any_element();
         };
         let (title, threads, error) = {
-            let dashboard = dashboard.read(cx);
+            let d = dashboard.read(cx);
             (
-                dashboard.plot_title(&self.plot),
-                dashboard
-                    .comments()
+                d.plot_title(&self.plot),
+                d.comments()
                     .on_plot(&self.plot)
                     .into_iter()
                     .cloned()
                     .collect::<Vec<_>>(),
-                dashboard.comments_error(),
+                d.comments_error(),
             )
         };
-        // A thread being answered may have been deleted from the file.
-        if let Some(id) = &self.replying {
-            if !threads.iter().any(|t| &t.id == id) {
-                self.replying = None;
-            }
+        if self
+            .replying
+            .as_ref()
+            .is_some_and(|id| !threads.iter().any(|t| &t.id == id))
+        {
+            self.replying = None;
         }
-        let theme = cx.theme();
-        let muted = theme.muted_foreground;
-        let border = theme.border;
-        let warning = theme.warning;
-        let rendered = threads
+        let (muted, border, warning, danger) = {
+            let t = cx.theme();
+            (t.muted_foreground, t.border, t.warning, t.danger)
+        };
+        let rendered: Vec<_> = threads
             .iter()
-            .map(|thread| self.render_thread(thread, cx).into_any_element())
-            .collect::<Vec<_>>();
+            .map(|t| self.render_thread(t, cx).into_any_element())
+            .collect();
         let replying = self.replying.clone();
-        let has_threads = !rendered.is_empty();
         v_flex()
             .w(px(CARD_WIDTH))
             .gap_2p5()
-            // The quoted plot: what the comments are about.
             .child(
                 h_flex()
                     .gap_2()
@@ -253,7 +216,7 @@ impl Render for CommentCard {
                             .child(title),
                     ),
             )
-            .when(has_threads, |this| {
+            .when(!rendered.is_empty(), |this| {
                 this.child(
                     div()
                         .id("comment-threads")
@@ -264,8 +227,8 @@ impl Render for CommentCard {
                 )
                 .child(div().h(px(1.)).bg(border))
             })
-            .when_some(error, |this, error| {
-                this.child(div().text_xs().text_color(cx.theme().danger).child(error))
+            .when_some(error, |this, err| {
+                this.child(div().text_xs().text_color(danger).child(err))
             })
             .when_some(replying.clone(), |this, id| {
                 this.child(
@@ -287,8 +250,6 @@ impl Render for CommentCard {
                 )
             })
             .child(Textarea::new(&self.input).small())
-            // Just the two buttons: the shortcut is on the send button's
-            // tooltip, so the card is the quote, the box and its answer.
             .child(
                 h_flex()
                     .gap_2()
@@ -299,19 +260,19 @@ impl Render for CommentCard {
                             .small()
                             .ghost()
                             .label(tr("dashboard.comments.cancel"))
-                            .on_click(cx.listener(|this, _, window, cx| this.close(window, cx))),
+                            .on_click(cx.listener(|this, _, w, cx| this.close(w, cx))),
                     )
                     .child(
                         Button::new("comment-post")
                             .small()
                             .primary()
-                            .label(if replying.is_some() {
-                                tr("dashboard.comments.reply")
+                            .label(tr(if replying.is_some() {
+                                "dashboard.comments.reply"
                             } else {
-                                tr("dashboard.comments.send")
-                            })
+                                "dashboard.comments.send"
+                            }))
                             .tooltip(tr("dashboard.comments.shortcut"))
-                            .on_click(cx.listener(|this, _, window, cx| this.post(window, cx))),
+                            .on_click(cx.listener(|this, _, w, cx| this.post(w, cx))),
                     ),
             )
             .into_any_element()

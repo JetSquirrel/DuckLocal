@@ -1,17 +1,10 @@
-//! Center workspace: query tabs and dashboard tabs, the toolbar that belongs
-//! to whichever is active, the SQL editor or the dashboard, and the results
-//! panel, split vertically by a resizable handle.
-//!
-//! A tab is either a query — an editor and the results of running it — or a
-//! dashboard, a `.dash` spec rendered as a stack of resizable plots. They are
-//! peers: the tab strip mixes them, closing one is closing a tab, and
-//! renaming works on both. What differs is the region and the toolbar
-//! behind the strip, which is why every path that reaches for "the active
-//! editor" goes through `as_query` rather than assuming one.
+//! Center workspace: query and dashboard tabs, active toolbar, editor/dashboard region, and results.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
+use gpui_kit::assets::IconName as AssetIcon;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::dialog::DialogFooter;
 use gpui_kit::component::input::{
@@ -36,46 +29,29 @@ use crate::state::{AppState, CatalogChanged, ConnectionChanged, QueryStats};
 use crate::ui::completion;
 use crate::ui::results::ResultsPanel;
 use crate::ui::{pick_paths, PickerTarget, RunQuery, SaveSpec, StopQuery, WORKSPACE_KEY_CONTEXT};
-use gpui_kit::assets::IconName as AssetIcon;
 
 const RESULTS_PANEL_DEFAULT: f32 = 320.;
 const RESULTS_PANEL_MIN: f32 = 160.;
 const RESULTS_PANEL_MAX: f32 = 640.;
-
-/// Line length the first-run description wraps at. Wide enough for the
-/// sentence to read as one thought, narrow enough that the eye does not have
-/// to travel the whole window.
 const FIRST_RUN_TEXT_WIDTH: f32 = 400.;
 
 pub struct QueryTab {
     pub id: u64,
     pub title: SharedString,
     pub editor: Entity<EditorState>,
-    /// Where the last failed run's error landed, underlined in the editor.
-    /// The collections live on the tab rather than inside the run so a new
-    /// run clears them before it starts, without the editor in scope; the
-    /// ranges themselves follow edits and never enter undo history.
     pub error_squiggles: TextDecorationCollection,
-    /// The quiet fill behind the same span.
     pub error_fill: RangeDecorationCollection,
-    /// This tab's own results. One panel shared by every tab showed tab A's
-    /// rows under tab B's editor — and exported them with A's SQL.
     pub results: Entity<ResultsPanel>,
-    /// Editor change and secondary-enter subscription; dropped when the tab closes.
     _subscription: Subscription,
 }
 
-/// A `.dash` spec, open as a tab.
 pub struct DashboardTab {
     pub id: u64,
     pub title: SharedString,
     pub path: PathBuf,
     pub host: Entity<Dashboard>,
-    /// The catalog changed while this tab was in the background; it re-runs
-    /// when it is next shown rather than competing with the query that
-    /// changed it.
+    /// Catalog changed while backgrounded; reloads when next activated.
     pub stale: bool,
-    /// What the dashboard asks of the workspace; dropped with the tab.
     _events: Subscription,
 }
 
@@ -84,12 +60,6 @@ pub enum WorkspaceTab {
     Dashboard(DashboardTab),
 }
 
-/// Which kind a tab is, without borrowing it.
-///
-/// The editor commands are decided from a list of these rather than from the
-/// tabs themselves, so the decision is testable without a window: a dashboard
-/// is not an editor, and the arithmetic of what stays active after a
-/// close does not depend on what the tabs hold.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TabKind {
     Query,
@@ -97,8 +67,6 @@ pub enum TabKind {
 }
 
 impl TabKind {
-    /// The one glyph a kind of tab wears — on the tab, in the `+` menu, and
-    /// for dashboards in the sidebar too — so a kind reads the same everywhere.
     pub fn glyph(self) -> AssetIcon {
         match self {
             TabKind::Query => AssetIcon::SquareTerminal,
@@ -107,19 +75,20 @@ impl TabKind {
     }
 }
 
-/// Where content aimed at "the active editor" lands.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum EditorTarget {
-    /// The active tab is a query: write into it.
     Active,
-    /// Write into the query tab at this index.
     Switch(usize),
-    /// No query tab is open, so the content needs a new one.
     New,
 }
 
-/// A tab on its way along the strip, drawn under the pointer the way the
-/// tab itself looks.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum QueryMode {
+    Run,
+    Explain,
+    Profile,
+}
+
 #[derive(Clone)]
 struct DraggedTab {
     id: u64,
@@ -145,9 +114,6 @@ impl Render for DraggedTab {
     }
 }
 
-/// A tab's right-click menu: close it, the others, or the ones after it.
-/// Each acts through the workspace, so closing asks about unsaved edits the
-/// way the × does.
 fn tab_menu(
     view: WeakEntity<Workspace>,
     tab_id: u64,
@@ -164,7 +130,7 @@ fn tab_menu(
         menu.item(
             PopupMenuItem::new(tr("menu.close_tab"))
                 .disabled(tab_count < 2)
-                .on_click(act(|this, id, window, cx| this.close_tab(id, window, cx))),
+                .on_click(act(Workspace::close_tab)),
         )
         .item(
             PopupMenuItem::new(tr("workspace.close.others"))
@@ -183,7 +149,17 @@ fn tab_menu(
     }
 }
 
-/// `n` when `title` is the default "Query n" in the current language.
+fn toolbar(cx: &App) -> Div {
+    h_flex()
+        .w_full()
+        .px_3()
+        .py_2()
+        .gap_2()
+        .items_center()
+        .border_b_1()
+        .border_color(cx.theme().border)
+}
+
 fn default_title_number(title: &str) -> Option<u64> {
     let (before, after) = tr("workspace.tab.default_title").split_once("{}")?;
     title
@@ -193,12 +169,10 @@ fn default_title_number(title: &str) -> Option<u64> {
         .ok()
 }
 
-/// The tab index left active after the tab at `closed` is removed.
 fn active_after_close(active: usize, closed: usize, remaining: usize) -> usize {
     if remaining == 0 {
-        return 0;
-    }
-    if active >= remaining {
+        0
+    } else if active >= remaining {
         remaining - 1
     } else if active > closed {
         active - 1
@@ -207,12 +181,7 @@ fn active_after_close(active: usize, closed: usize, remaining: usize) -> usize {
     }
 }
 
-/// Where a request for the active editor's content goes.
-///
-/// A dashboard's editor holds `.dash` spec rather than SQL, so the request is answered by the nearest query tab
-/// — the last one open — or by a new one. Sending it nowhere would make the
-/// action look broken, and writing into a hidden editor would be the same
-/// thing with extra steps.
+/// Route SQL aimed at "the active editor" to the active query tab, the last query tab, or a new one.
 fn editor_target(kinds: &[TabKind], active: usize) -> EditorTarget {
     if kinds.get(active) == Some(&TabKind::Query) {
         return EditorTarget::Active;
@@ -223,26 +192,17 @@ fn editor_target(kinds: &[TabKind], active: usize) -> EditorTarget {
     }
 }
 
-/// The titles that more than one tab carries. Two `dashboard.dash` files from
-/// different folders both default to `dashboard`, and a strip of identical
-/// labels gives no way to tell which tab is which.
+/// Titles appearing more than once, in order of first repetition.
 pub(crate) fn duplicate_titles<'a>(titles: impl IntoIterator<Item = &'a str>) -> Vec<&'a str> {
-    let mut seen = Vec::new();
-    let mut duplicates = Vec::new();
+    let (mut seen, mut added, mut duplicates) = (HashSet::new(), HashSet::new(), Vec::new());
     for title in titles {
-        if seen.contains(&title) {
-            if !duplicates.contains(&title) {
-                duplicates.push(title);
-            }
-        } else {
-            seen.push(title);
+        if !seen.insert(title) && added.insert(title) {
+            duplicates.push(title);
         }
     }
     duplicates
 }
 
-/// The name of the folder `path` sits in: what tells two same-titled
-/// documents apart.
 pub(crate) fn parent_name(path: &Path) -> Option<String> {
     path.parent()?
         .file_name()
@@ -264,17 +224,10 @@ impl WorkspaceTab {
         }
     }
 
-    /// What to show after a title another tab shares: the folder a document
-    /// came from. A query tab is only ever named by the user, so it has none.
     fn disambiguator(&self) -> Option<String> {
-        match self {
-            WorkspaceTab::Query(_) => None,
-            WorkspaceTab::Dashboard(tab) => parent_name(&tab.path),
-        }
+        self.as_dashboard().and_then(|tab| parent_name(&tab.path))
     }
 
-    /// The tab as a query, which is the only kind whose editor takes SQL and
-    /// has a toolbar of SQL commands and a result set to run into.
     pub fn as_query(&self) -> Option<&QueryTab> {
         match self {
             WorkspaceTab::Query(tab) => Some(tab),
@@ -296,8 +249,11 @@ impl WorkspaceTab {
         }
     }
 
-    /// The tab's focusable text editor: a query's SQL editor, or a
-    /// dashboard's source editor once its source view has been opened.
+    fn is_dirty_dashboard(&self, cx: &App) -> bool {
+        self.as_dashboard()
+            .is_some_and(|d| d.host.read(cx).is_dirty(cx))
+    }
+
     pub fn editor(&self, cx: &App) -> Option<Entity<EditorState>> {
         match self {
             WorkspaceTab::Query(tab) => Some(tab.editor.clone()),
@@ -306,9 +262,7 @@ impl WorkspaceTab {
     }
 }
 
-/// One run's delivery target: the SQL as run, where its outcome is shown,
-/// and the editor decorations an error is marked with. Captured before the
-/// run starts so a late answer still lands in the tab that asked.
+/// Delivery target captured when a run starts so late answers land in the originating tab.
 struct ActiveQuery {
     sql: String,
     squiggles: TextDecorationCollection,
@@ -321,28 +275,14 @@ pub struct Workspace {
     tabs: Vec<WorkspaceTab>,
     active: usize,
     next_tab_id: u64,
-    running: bool,
-    explaining: bool,
-    profiling: bool,
-    /// Set once the user asks for the editor on a connection with no data yet,
-    /// which is otherwise the first-run screen's job to keep out of the way.
+    mode: Option<QueryMode>,
     editor_shown: bool,
-    /// The tab whose title is being edited in place (double-click on it),
-    /// with the editor standing in for its label.
     renaming: Option<(u64, Entity<InputState>)>,
     _rename_subscription: Option<Subscription>,
-    /// Set once the remembered query tabs are back. Until then nothing is
-    /// written, or the welcome tab would overwrite them.
     query_tabs_restored: bool,
-    /// Set once the remembered dashboards are open again. Until then the
-    /// list is not rewritten: each reopening would write a partial list, and
-    /// a tab closed before the restore landed would write none.
     dashboards_restored: bool,
-    /// Latest open dashboards snapshot waiting to be written off the UI thread,
-    /// serialized by `dashboards_write_lock` so rapid opens/closes stay ordered.
     dashboards_pending: Arc<Mutex<Option<Vec<OpenDocument>>>>,
     dashboards_write_lock: Arc<Mutex<()>>,
-    /// The pending write of the open query tabs; replacing it debounces.
     _remember_query_tabs: Option<Task<()>>,
     _subscriptions: Vec<Subscription>,
 }
@@ -354,9 +294,7 @@ impl Workspace {
             tabs: Vec::new(),
             active: 0,
             next_tab_id: 1,
-            running: false,
-            explaining: false,
-            profiling: false,
+            mode: None,
             editor_shown: false,
             renaming: None,
             _rename_subscription: None,
@@ -367,8 +305,6 @@ impl Workspace {
             _remember_query_tabs: None,
             _subscriptions: vec![
                 cx.subscribe(&state, |this, _, _: &ConnectionChanged, cx| {
-                    // A dashboard queries the window's connection, so a switch
-                    // of database re-runs it.
                     for tab in &mut this.tabs {
                         if let WorkspaceTab::Dashboard(tab) = tab {
                             tab.stale = false;
@@ -378,10 +314,6 @@ impl Workspace {
                     cx.notify()
                 }),
                 cx.subscribe(&state, |this, _, _: &CatalogChanged, cx| {
-                    // A table a dashboard reads may have changed: re-run the
-                    // one on screen, and the rest when they are next shown.
-                    // Re-running every open dashboard after each DDL would
-                    // compete with the user's next query.
                     for tab in &mut this.tabs {
                         if let WorkspaceTab::Dashboard(tab) = tab {
                             tab.stale = true;
@@ -392,13 +324,10 @@ impl Workspace {
             ],
         };
         let tab = this.new_tab_editor(window, cx);
-        // No "press ⌘↵" comment: the empty results panel under it says so.
         tab.editor.update(cx, |editor, cx| {
             editor.set_value(tr("workspace.welcome_sql"), window, cx);
         });
         this.tabs.push(WorkspaceTab::Query(tab));
-        // The last moment of typing, which the debounced write may not have
-        // reached yet.
         let on_quit = cx.on_app_quit(|this, cx| {
             let tabs = this.query_tabs_restored.then(|| this.query_tabs_state(cx));
             let dashboards = this
@@ -417,9 +346,38 @@ impl Workspace {
         this
     }
 
+    fn next_id(&mut self) -> u64 {
+        loop {
+            let id = self.next_tab_id;
+            self.next_tab_id = id.checked_add(1).unwrap_or(1);
+            if self.tab_index(id).is_none() {
+                return id;
+            }
+        }
+    }
+
+    fn active_tab(&self) -> Option<&WorkspaceTab> {
+        self.tabs.get(self.active)
+    }
+
+    fn active_query(&self) -> Option<&QueryTab> {
+        self.active_tab().and_then(WorkspaceTab::as_query)
+    }
+
+    fn active_dashboard(&self) -> Option<&DashboardTab> {
+        self.active_tab().and_then(WorkspaceTab::as_dashboard)
+    }
+
+    fn tab_index(&self, tab_id: u64) -> Option<usize> {
+        self.tabs.iter().position(|tab| tab.id() == tab_id)
+    }
+
+    fn tab_by_id(&self, tab_id: u64) -> Option<&WorkspaceTab> {
+        self.tabs.iter().find(|tab| tab.id() == tab_id)
+    }
+
     fn new_tab_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) -> QueryTab {
-        let id = self.next_tab_id;
-        self.next_tab_id += 1;
+        let id = self.next_id();
         let editor = cx.new(|cx| {
             EditorState::new(window, cx)
                 .language("sql")
@@ -438,11 +396,7 @@ impl Workspace {
                 state.create_range_decorations_collection(Vec::new(), cx),
             )
         });
-        // ⌘↵ reaches the editor as `secondary-enter`, which the Input key
-        // context (deeper than the workspace's) binds to "insert newline".
-        // The keybinding in `ui::init` therefore never fires while the editor
-        // is focused; the PressEnter event is the only signal left. The
-        // newline is already inserted by then, so undo it before running.
+        // `secondary-enter` inserts a newline in Input before PressEnter fires; undo it and run.
         let subscription = cx.subscribe_in(&editor, window, |this, editor, event, window, cx| {
             if matches!(event, InputEvent::Change) {
                 this.remember_query_tabs(cx);
@@ -469,13 +423,16 @@ impl Workspace {
         }
     }
 
-    /// Open a `.dash` spec as a dashboard tab. The same file twice is the
-    /// same tab brought forward, and the open set is remembered
-    /// between launches.
+    fn push_query_tab(&mut self, tab: QueryTab, window: &mut Window, cx: &mut Context<Self>) {
+        self.tabs.push(WorkspaceTab::Query(tab));
+        self.active = self.tabs.len() - 1;
+        self.editor_shown = true;
+        self.remember_query_tabs(cx);
+        cx.notify();
+        self.focus_active_editor(window, cx);
+    }
+
     pub fn open_dashboard(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
-        // Absolute before anything keeps it: `ducklocal report.dash` names a
-        // file in the shell's folder, and the remembered tabs and the recent
-        // list are read back by a launch from anywhere.
         let path = std::path::absolute(&path).unwrap_or(path);
         let existing = self.tabs.iter().position(|tab| {
             tab.as_dashboard()
@@ -488,8 +445,7 @@ impl Workspace {
             return;
         }
 
-        let id = self.next_tab_id;
-        self.next_tab_id += 1;
+        let id = self.next_id();
         let title = crate::spec::tabs::title_for(&path);
         let host = cx.new(|cx| Dashboard::new(id, path.clone(), cx));
         let events = cx.subscribe_in(&host, window, |this, _, event, window, cx| match event {
@@ -511,11 +467,9 @@ impl Workspace {
         cx.notify();
     }
 
-    /// Note an opening in the sidebar's recent-documents list off the UI thread,
-    /// and let the sidebar know its document groups changed.
     fn note_recent(
         &self,
-        path: &std::path::Path,
+        path: &Path,
         kind: crate::recents::RecentKind,
         title: &str,
         cx: &mut Context<Self>,
@@ -533,14 +487,11 @@ impl Workspace {
         .detach();
     }
 
-    /// Startup has reopened the remembered dashboards: from here on the
-    /// open set is written whenever it changes, starting now.
     pub fn dashboards_restored(&mut self, cx: &mut Context<Self>) {
         self.dashboards_restored = true;
         self.remember_dashboards(cx);
     }
 
-    /// The open query tabs as the next launch should get them back.
     fn query_tabs_state(&self, cx: &App) -> crate::query_tabs::QueryTabs {
         let mut state = crate::query_tabs::QueryTabs::default();
         for (index, tab) in self.tabs.iter().enumerate() {
@@ -557,9 +508,6 @@ impl Workspace {
         state
     }
 
-    /// Write the open query tabs down a moment from now, off the UI thread.
-    /// Each call replaces the last one's pending write, so a burst of typing
-    /// is one write.
     fn remember_query_tabs(&mut self, cx: &mut Context<Self>) {
         if !self.query_tabs_restored {
             return;
@@ -573,11 +521,6 @@ impl Workspace {
         }));
     }
 
-    /// Put back the query tabs the last run left open, in place of the
-    /// welcome tab — unless something was typed into it already, when they
-    /// go after it. Answers the index of the tab that was in front, when a
-    /// query tab was, for the caller to bring forward once the remembered
-    /// dashboards are open too.
     pub fn restore_query_tabs(
         &mut self,
         saved: crate::query_tabs::QueryTabs,
@@ -599,27 +542,28 @@ impl Workspace {
         let start = self.tabs.len();
         for saved_tab in saved.tabs {
             let mut tab = self.new_tab_editor(window, cx);
-            // A title like "Query 7" must not come round again on a new tab.
-            if let Some(number) = default_title_number(&saved_tab.title) {
-                self.next_tab_id = self.next_tab_id.max(number + 1);
+            if let Some(next) =
+                default_title_number(&saved_tab.title).and_then(|n| n.checked_add(1))
+            {
+                self.next_tab_id = self.next_tab_id.max(next);
             }
             tab.title = saved_tab.title.into();
             tab.editor
                 .update(cx, |editor, cx| editor.set_value(saved_tab.sql, window, cx));
             self.tabs.push(WorkspaceTab::Query(tab));
         }
-        let front = saved.active.map(|index| start + index);
+        let front = saved
+            .active
+            .and_then(|index| start.checked_add(index))
+            .filter(|&ix| ix < self.tabs.len());
         self.active = front.unwrap_or(start).min(self.tabs.len() - 1);
         cx.notify();
         front
     }
 
-    /// Put the editor up in place of the first-run screen, as its "New query"
-    /// button does, with a query tab in front: what the guide's editor and
-    /// results steps point at.
     pub fn show_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.editor_shown = true;
-        if self.active_tab().and_then(WorkspaceTab::as_query).is_none() {
+        if self.active_query().is_none() {
             match self.tabs.iter().position(|tab| tab.as_query().is_some()) {
                 Some(index) => self.activate(index, window, cx),
                 None => self.add_query_tab(window, cx),
@@ -628,8 +572,6 @@ impl Workspace {
         cx.notify();
     }
 
-    /// An agent's command said what it is doing to a dashboard: the tab that
-    /// has that spec open shows it. A spec not open here is no one's to show.
     pub fn apply_presence(
         &mut self,
         update: &crate::spec::presence::Update,
@@ -658,8 +600,6 @@ impl Workspace {
             .collect()
     }
 
-    /// Write the open dashboards down off the UI thread, so the next launch
-    /// can put them back without blocking UI events on `history.duckdb`.
     fn remember_dashboards(&self, cx: &mut Context<Self>) {
         if !self.dashboards_restored {
             return;
@@ -683,54 +623,40 @@ impl Workspace {
     }
 
     pub fn focus_active_editor(&self, window: &mut Window, cx: &mut App) {
-        if let Some(editor) = self.tabs.get(self.active).and_then(|tab| tab.editor(cx)) {
+        if let Some(editor) = self.active_tab().and_then(|tab| tab.editor(cx)) {
             editor.read(cx).focus_handle(cx).focus(window, cx);
         }
     }
 
-    /// Replace the active editor's content with a history entry.
-    ///
-    /// A dashboard's editor holds `.dash` spec rather than SQL, so the SQL goes to the query tab the reader would
-    /// expect it in: the last one open, or a new one. Sending it nowhere
-    /// would make the action look broken, and sending it to a hidden editor
-    /// would be the same thing with extra steps.
     pub fn fill_active_editor(&mut self, sql: String, window: &mut Window, cx: &mut Context<Self>) {
         let kinds: Vec<TabKind> = self.tabs.iter().map(WorkspaceTab::kind).collect();
         self.active = match editor_target(&kinds, self.active) {
             EditorTarget::Active => self.active,
             EditorTarget::Switch(index) => index,
             EditorTarget::New => {
-                let tab = self.new_tab_editor(window, cx);
-                self.tabs.push(WorkspaceTab::Query(tab));
-                self.tabs.len() - 1
+                self.open_query_tab(sql, None, window, cx);
+                return;
             }
         };
-        if let Some(tab) = self.tabs.get(self.active).and_then(WorkspaceTab::as_query) {
-            tab.editor.update(cx, |editor, cx| {
-                editor.set_value(sql, window, cx);
-            });
+        if let Some(tab) = self.active_query() {
+            tab.editor
+                .update(cx, |editor, cx| editor.set_value(sql, window, cx));
         }
         self.editor_shown = true;
         cx.notify();
         self.focus_active_editor(window, cx);
     }
 
-    /// Put `sql` in the editor, run it, and show its column overview rather
-    /// than its rows.
     pub fn run_for_overview(&mut self, sql: String, window: &mut Window, cx: &mut Context<Self>) {
         self.fill_active_editor(sql, window, cx);
-        if let Some(tab) = self.tabs.get(self.active).and_then(WorkspaceTab::as_query) {
+        if let Some(tab) = self.active_query() {
             tab.results
                 .update(cx, |results, cx| results.expect_overview(cx));
         }
         self.run_active(window, cx);
     }
 
-    /// The editor inserts `"\n" + indent` before emitting `PressEnter`; the
-    /// cursor then sits right after the insertion. Delete exactly that
-    /// insertion — walk back over the indent, then require a newline, and do
-    /// nothing if the text before the cursor does not match that shape.
-    /// With multiple cursors only the active one is repaired.
+    /// Delete the `"\n" + indent` inserted by the editor right before `PressEnter` fired.
     fn remove_secondary_enter_newline(
         editor: &Entity<EditorState>,
         window: &mut Window,
@@ -742,16 +668,11 @@ impl Workspace {
             let mut start = cursor;
             let mut chars = text.chars_at(cursor);
             let mut prev = chars.prev();
-            // The inserted indent is plain spaces/tabs (ASCII), so byte
-            // arithmetic on `start` stays on char boundaries.
             while matches!(prev, Some(' ' | '\t')) {
                 start -= 1;
                 prev = chars.prev();
             }
-            if prev != Some('\n') {
-                return None;
-            }
-            Some(start - 1..cursor)
+            (prev == Some('\n')).then(|| start - 1..cursor)
         });
         if let Some(range) = range {
             editor.update(cx, |editor, cx| {
@@ -761,7 +682,6 @@ impl Workspace {
         }
     }
 
-    /// Every tab as `ducklocal open --state` reports it, and which is in front.
     pub fn snapshot(&self, cx: &App) -> serde_json::Value {
         use serde_json::json;
         let tabs = self
@@ -793,10 +713,6 @@ impl Workspace {
         json!({"active_tab": self.active, "tabs": tabs})
     }
 
-    fn active_tab(&self) -> Option<&WorkspaceTab> {
-        self.tabs.get(self.active)
-    }
-
     fn activate(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         if index >= self.tabs.len() {
             return;
@@ -808,14 +724,11 @@ impl Workspace {
         self.focus_active_editor(window, cx);
     }
 
-    /// ⌘1–⌘9: tab `index`, or the last one when there are fewer.
     pub fn activate_tab(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         let last = self.tabs.len().saturating_sub(1);
         self.activate(index.min(last), window, cx);
     }
 
-    /// Ctrl-Tab and Ctrl-Shift-Tab: the tab after the one in front, or
-    /// before it, wrapping around either end.
     pub fn cycle_tab(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
         let len = self.tabs.len();
         if len < 2 {
@@ -829,11 +742,8 @@ impl Workspace {
         self.activate(next, window, cx);
     }
 
-    /// Re-run the active tab's dashboard if the catalog changed since it last
-    /// ran (see `DashboardTab::stale`).
     fn refresh_stale_dashboard(&mut self, cx: &mut Context<Self>) {
-        let active = self.active;
-        if let Some(WorkspaceTab::Dashboard(tab)) = self.tabs.get_mut(active) {
+        if let Some(WorkspaceTab::Dashboard(tab)) = self.tabs.get_mut(self.active) {
             if std::mem::take(&mut tab.stale) {
                 tab.host.update(cx, |dashboard, cx| dashboard.reload(cx));
             }
@@ -842,18 +752,9 @@ impl Workspace {
 
     pub fn add_query_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let tab = self.new_tab_editor(window, cx);
-        self.tabs.push(WorkspaceTab::Query(tab));
-        self.active = self.tabs.len() - 1;
-        self.editor_shown = true;
-        self.remember_query_tabs(cx);
-        cx.notify();
-        self.focus_active_editor(window, cx);
+        self.push_query_tab(tab, window, cx);
     }
 
-    /// A new query tab holding `sql`, in front — what `ducklocal open --sql`
-    /// asks for. Returns the new tab's ID so callers can target it explicitly.
-    /// The SQL is the tab's own, not a history refill, so it never overwrites
-    /// a tab someone is writing in.
     pub fn open_query_tab(
         &mut self,
         sql: String,
@@ -863,30 +764,23 @@ impl Workspace {
     ) -> u64 {
         let mut tab = self.new_tab_editor(window, cx);
         let id = tab.id;
-        if let Some(title) = title.filter(|title| !title.trim().is_empty()) {
+        if let Some(title) = title.filter(|t| !t.trim().is_empty()) {
             tab.title = title.into();
         }
         tab.editor
             .update(cx, |editor, cx| editor.set_value(sql, window, cx));
-        self.tabs.push(WorkspaceTab::Query(tab));
-        self.active = self.tabs.len() - 1;
-        self.editor_shown = true;
-        self.remember_query_tabs(cx);
-        cx.notify();
-        self.focus_active_editor(window, cx);
+        self.push_query_tab(tab, window, cx);
         id
     }
 
     pub(crate) fn has_tab(&self, tab_id: u64) -> bool {
-        self.tabs.iter().any(|tab| tab.id() == tab_id)
+        self.tab_index(tab_id).is_some()
     }
 
     pub(crate) fn is_busy(&self) -> bool {
-        self.busy()
+        self.mode.is_some()
     }
 
-    /// The `+` menu's "Open dashboard…": a `.dash` file, from the system
-    /// picker. Anything else is refused with a note, not opened as data.
     fn pick_dashboard_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let rx = cx.prompt_for_paths(PathPromptOptions {
             files: true,
@@ -916,10 +810,8 @@ impl Workspace {
         .detach();
     }
 
-    /// ⌘W and the File menu: the tab in front, asking first if it holds
-    /// unsaved edits, the way the tab's own close button does.
     pub fn close_active_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(tab) = self.tabs.get(self.active) {
+        if let Some(tab) = self.active_tab() {
             self.close_tab(tab.id(), window, cx);
         }
     }
@@ -928,39 +820,36 @@ impl Workspace {
         if self.tabs.len() <= 1 {
             return;
         }
-        let Some(ix) = self.tabs.iter().position(|tab| tab.id() == tab_id) else {
+        let Some(ix) = self.tab_index(tab_id) else {
             return;
         };
-        // A dashboard with unsaved edits asks first; everything else closes.
-        if let Some(dashboard) = self.tabs[ix].as_dashboard() {
-            if dashboard.host.read(cx).is_dirty(cx) {
-                self.confirm_close_dashboard(tab_id, window, cx);
-                return;
-            }
+        if self.tabs[ix].is_dirty_dashboard(cx) {
+            self.confirm_close_dashboard(tab_id, window, cx);
+            return;
         }
         self.close_tab_confirmed(tab_id, window, cx);
+    }
+
+    fn persist_tabs(&mut self, cx: &mut Context<Self>) {
+        self.remember_dashboards(cx);
+        self.remember_query_tabs(cx);
+        cx.notify();
     }
 
     fn close_tab_confirmed(&mut self, tab_id: u64, window: &mut Window, cx: &mut Context<Self>) {
         if self.tabs.len() <= 1 {
             return;
         }
-        let Some(ix) = self.tabs.iter().position(|tab| tab.id() == tab_id) else {
+        let Some(ix) = self.tab_index(tab_id) else {
             return;
         };
         self.tabs.remove(ix);
         self.active = active_after_close(self.active, ix, self.tabs.len());
         self.refresh_stale_dashboard(cx);
-        self.remember_dashboards(cx);
-        self.remember_query_tabs(cx);
-        cx.notify();
+        self.persist_tabs(cx);
         self.focus_active_editor(window, cx);
     }
 
-    /// The tab menu's "Close others" and "Close tabs to the right": every tab
-    /// `which` picks, apart from dashboards holding unsaved edits, which stay
-    /// open rather than ask once each. The tab the menu was opened on ends
-    /// up in front.
     fn close_tabs_except(
         &mut self,
         keep: u64,
@@ -968,7 +857,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(anchor) = self.tabs.iter().position(|tab| tab.id() == keep) else {
+        let Some(anchor) = self.tab_index(keep) else {
             return;
         };
         let mut kept_dirty = 0;
@@ -978,10 +867,7 @@ impl Workspace {
             .enumerate()
             .filter(|&(index, _)| index != anchor && which(index, anchor))
             .filter_map(|(_, tab)| {
-                let dirty = tab
-                    .as_dashboard()
-                    .is_some_and(|dashboard| dashboard.host.read(cx).is_dirty(cx));
-                if dirty {
+                if tab.is_dirty_dashboard(cx) {
                     kept_dirty += 1;
                     None
                 } else {
@@ -992,7 +878,7 @@ impl Workspace {
         for tab_id in doomed {
             self.close_tab_confirmed(tab_id, window, cx);
         }
-        if let Some(index) = self.tabs.iter().position(|tab| tab.id() == keep) {
+        if let Some(index) = self.tab_index(keep) {
             self.activate(index, window, cx);
         }
         if kept_dirty > 0 {
@@ -1003,10 +889,8 @@ impl Workspace {
         }
     }
 
-    /// Move the tab `tab_id` to where the tab at `to` is, as a drag along the
-    /// strip does; the tab in front stays in front.
     fn move_tab(&mut self, tab_id: u64, to: usize, cx: &mut Context<Self>) {
-        let Some(from) = self.tabs.iter().position(|tab| tab.id() == tab_id) else {
+        let Some(from) = self.tab_index(tab_id) else {
             return;
         };
         let to = to.min(self.tabs.len() - 1);
@@ -1016,34 +900,28 @@ impl Workspace {
         let active = self.tabs[self.active].id();
         let tab = self.tabs.remove(from);
         self.tabs.insert(to, tab);
-        self.active = self
-            .tabs
-            .iter()
-            .position(|tab| tab.id() == active)
-            .unwrap_or(to);
-        self.remember_dashboards(cx);
-        self.remember_query_tabs(cx);
-        cx.notify();
+        self.active = self.tab_index(active).unwrap_or(to);
+        self.persist_tabs(cx);
     }
 
-    /// Closing a dashboard whose source holds unsaved edits: save and close,
-    /// close without saving, or stay.
     fn confirm_close_dashboard(
         &mut self,
         tab_id: u64,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(title) = self
-            .tabs
-            .iter()
-            .find(|tab| tab.id() == tab_id)
-            .map(|tab| tab.title().to_string())
-        else {
+        let Some(title) = self.tab_by_id(tab_id).map(|t| t.title().to_string()) else {
             return;
         };
         let view = cx.entity().downgrade();
         window.open_dialog(cx, move |dialog, _, _| {
+            let act = |f: fn(&mut Workspace, u64, &mut Window, &mut Context<Workspace>)| {
+                let view = view.clone();
+                move |_: &ClickEvent, window: &mut Window, cx: &mut App| {
+                    window.close_dialog(cx);
+                    view.update(cx, |this, cx| f(this, tab_id, window, cx)).ok();
+                }
+            };
             dialog
                 .title(tr("dashboard.close_unsaved.title"))
                 .w(crate::ui::scale::design(420.))
@@ -1055,62 +933,31 @@ impl Workspace {
                 .footer(
                     DialogFooter::new()
                         .gap_2()
-                        .child(
-                            Button::new("cancel")
-                                .outline()
-                                .label(tr("common.cancel"))
-                                .on_click(|_, window, cx| window.close_dialog(cx)),
-                        )
+                        .child(super::dialog_cancel_button())
                         .child(
                             Button::new("discard")
                                 .danger()
                                 .label(tr("dashboard.close_unsaved.discard"))
-                                .on_click({
-                                    let view = view.clone();
-                                    move |_: &ClickEvent, window: &mut Window, cx: &mut App| {
-                                        window.close_dialog(cx);
-                                        if let Some(view) = view.upgrade() {
-                                            view.update(cx, |this, cx| {
-                                                this.close_tab_confirmed(tab_id, window, cx);
-                                            });
-                                        }
-                                    }
-                                }),
+                                .on_click(act(Workspace::close_tab_confirmed)),
                         )
                         .child(
                             Button::new("save-and-close")
                                 .primary()
                                 .label(tr("dashboard.close_unsaved.save_close"))
-                                .on_click({
-                                    let view = view.clone();
-                                    move |_: &ClickEvent, window: &mut Window, cx: &mut App| {
-                                        window.close_dialog(cx);
-                                        if let Some(view) = view.upgrade() {
-                                            view.update(cx, |this, cx| {
-                                                // A failed save keeps the tab:
-                                                // closing now would lose the
-                                                // edits the dialog promised to
-                                                // keep.
-                                                if this.save_dashboard(tab_id, window, cx) {
-                                                    this.close_tab_confirmed(tab_id, window, cx);
-                                                }
-                                            });
-                                        }
+                                .on_click(act(|this, id, window, cx| {
+                                    if this.save_dashboard(id, window, cx) {
+                                        this.close_tab_confirmed(id, window, cx);
                                     }
-                                }),
+                                })),
                         ),
                 )
         });
     }
 
-    /// Save the dashboard tab's source back to its file; `false` — with the
-    /// reason notified — when the write failed.
     fn save_dashboard(&mut self, tab_id: u64, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let Some(host) = self
-            .tabs
-            .iter()
-            .find(|tab| tab.id() == tab_id)
-            .and_then(|tab| tab.as_dashboard())
+            .tab_by_id(tab_id)
+            .and_then(WorkspaceTab::as_dashboard)
             .map(|tab| tab.host.clone())
         else {
             return false;
@@ -1124,40 +971,18 @@ impl Workspace {
         }
     }
 
-    /// ⌘S saves the active dashboard's source; other tabs have nothing to
-    /// save, so the keystroke is theirs to ignore.
     fn save_spec_action(&mut self, _: &SaveSpec, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(tab_id) = self
-            .tabs
-            .get(self.active)
-            .and_then(WorkspaceTab::as_dashboard)
-            .map(|tab| tab.id)
-        else {
-            return;
-        };
-        self.save_dashboard(tab_id, window, cx);
+        if let Some(tab_id) = self.active_dashboard().map(|tab| tab.id) {
+            self.save_dashboard(tab_id, window, cx);
+        }
     }
 
-    /// The active query's SQL, with everything a run delivers into: the
-    /// results panel the outcome lands in, and the decoration collections an
-    /// error is marked with. All of it is captured when the run starts, so a
-    /// result that lands after the user switched tabs still goes to the tab
-    /// that asked.
     fn active_sql(&self, cx: &App) -> Option<ActiveQuery> {
-        let tab = self
-            .tabs
-            .get(self.active)
-            .and_then(WorkspaceTab::as_query)?;
-        Self::query_from_tab(tab, cx)
+        Self::query_from_tab(self.active_query()?, cx)
     }
 
     fn tab_sql(&self, tab_id: u64, cx: &App) -> Option<ActiveQuery> {
-        let tab = self
-            .tabs
-            .iter()
-            .find(|tab| tab.id() == tab_id)
-            .and_then(WorkspaceTab::as_query)?;
-        Self::query_from_tab(tab, cx)
+        Self::query_from_tab(self.tab_by_id(tab_id)?.as_query()?, cx)
     }
 
     fn query_from_tab(tab: &QueryTab, cx: &App) -> Option<ActiveQuery> {
@@ -1170,9 +995,6 @@ impl Workspace {
         })
     }
 
-    /// Put an editor over the title of the tab at `index`, as a double-click
-    /// on it does. Enter or clicking away keeps the new title; Escape keeps
-    /// the old one.
     fn start_rename(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         let Some(tab) = self.tabs.get(index) else {
             return;
@@ -1181,14 +1003,14 @@ impl Workspace {
         let input = cx.new(|cx| InputState::new(window, cx).default_value(tab.title().clone()));
         input.update(cx, |state, cx| state.select_all(window, cx));
         input.read(cx).focus_handle(cx).focus(window, cx);
-        self._rename_subscription = Some(cx.subscribe_in(
-            &input,
-            window,
-            move |this, _, event: &InputEvent, _, cx| match event {
-                InputEvent::PressEnter { .. } | InputEvent::Blur => this.commit_rename(cx),
-                _ => {}
-            },
-        ));
+        self._rename_subscription =
+            Some(
+                cx.subscribe_in(&input, window, move |this, _, event: &InputEvent, _, cx| {
+                    if matches!(event, InputEvent::PressEnter { .. } | InputEvent::Blur) {
+                        this.commit_rename(cx);
+                    }
+                }),
+            );
         self.renaming = Some((tab_id, input));
         cx.notify();
     }
@@ -1199,7 +1021,7 @@ impl Workspace {
         };
         self._rename_subscription = None;
         let title = input.read(cx).value().trim().to_string();
-        if let Some(index) = self.tabs.iter().position(|tab| tab.id() == tab_id) {
+        if let Some(index) = self.tab_index(tab_id) {
             self.rename_tab(index, &title, cx);
         }
         cx.notify();
@@ -1211,29 +1033,24 @@ impl Workspace {
         cx.notify();
     }
 
-    /// Rename the tab at `index`; an empty title falls back to the tab's own
-    /// name.
     fn rename_tab(&mut self, index: usize, title: &str, cx: &mut Context<Self>) {
-        let default_title = self.tabs.get(index).map(|tab| match tab {
-            WorkspaceTab::Query(tab) => trf("workspace.tab.default_title", &[&tab.id.to_string()]),
-            WorkspaceTab::Dashboard(tab) => crate::spec::tabs::title_for(&tab.path),
-        });
         let Some(tab) = self.tabs.get_mut(index) else {
             return;
         };
-        let fallback = default_title.unwrap_or_default();
-        let title = if title.is_empty() {
-            fallback
+        let new_title: SharedString = if title.is_empty() {
+            match tab {
+                WorkspaceTab::Query(t) => trf("workspace.tab.default_title", &[&t.id.to_string()]),
+                WorkspaceTab::Dashboard(t) => crate::spec::tabs::title_for(&t.path),
+            }
+            .into()
         } else {
-            title.to_string()
+            title.to_string().into()
         };
         match tab {
-            WorkspaceTab::Query(tab) => tab.title = title.into(),
-            WorkspaceTab::Dashboard(tab) => tab.title = title.into(),
+            WorkspaceTab::Query(t) => t.title = new_title,
+            WorkspaceTab::Dashboard(t) => t.title = new_title,
         }
-        self.remember_dashboards(cx);
-        self.remember_query_tabs(cx);
-        cx.notify();
+        self.persist_tabs(cx);
     }
 
     fn run_query_action(&mut self, _: &RunQuery, window: &mut Window, cx: &mut Context<Self>) {
@@ -1241,51 +1058,41 @@ impl Workspace {
     }
 
     pub(crate) fn run_active(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.busy() {
-            return;
+        if let Some(query) = (!self.is_busy()).then(|| self.active_sql(cx)).flatten() {
+            self.run_query(query, window, cx);
         }
-        let Some(query) = self.active_sql(cx) else {
-            return;
-        };
-        self.run_query(query, window, cx);
     }
 
-    /// Run a specific query tab by ID, ignoring the request if the tab was
-    /// closed or is not a query tab.
     pub(crate) fn run_tab(&mut self, tab_id: u64, window: &mut Window, cx: &mut Context<Self>) {
-        if self.busy() {
-            return;
+        if let Some(query) = (!self.is_busy())
+            .then(|| self.tab_sql(tab_id, cx))
+            .flatten()
+        {
+            self.run_query(query, window, cx);
         }
-        let Some(query) = self.tab_sql(tab_id, cx) else {
-            return;
-        };
-        self.run_query(query, window, cx);
     }
 
-    fn run_query(&mut self, query: ActiveQuery, window: &mut Window, cx: &mut Context<Self>) {
-        // ⌘↵ on the first-run screen means "I want to write SQL": show the
-        // editor the results belong to instead of running behind it.
-        self.editor_shown = true;
-        self.running = true;
-        // The previous run's mark names a range in SQL that is about to be
-        // judged again; stale red is worse than none.
+    fn begin_query(&mut self, mode: QueryMode, query: &ActiveQuery, cx: &mut Context<Self>) {
+        self.mode = Some(mode);
         query.squiggles.clear(cx);
         query.fill.clear(cx);
         query
             .results
             .update(cx, |results, cx| results.set_running(cx));
         cx.notify();
+    }
+
+    fn run_query(&mut self, query: ActiveQuery, window: &mut Window, cx: &mut Context<Self>) {
+        self.editor_shown = true;
+        self.begin_query(QueryMode::Run, &query, cx);
 
         let sql = query.sql.clone();
         let state = self.state.clone();
         cx.spawn_in(window, async move |this, cx| {
             let run_sql = sql.clone();
             let (script, history, catalog) = smol::unblock(move || {
-                // Decided before `run_sql` is handed to the history entry.
                 let reload_catalog = crate::query::may_change_catalog(&run_sql);
                 let script = crate::script::run(&run_sql);
-                // A script is one history entry: its total time, the row
-                // count of the result it shows, and its first error.
                 let (duration_ms, row_count, ok, error) = match &script {
                     Ok(script) => {
                         let mut duration_ms = 0i64;
@@ -1317,8 +1124,6 @@ impl Workspace {
                 })
                 .ok();
                 let history = crate::history::recent(200).unwrap_or_default();
-                // A plain read leaves the sidebar valid, so skip the reload
-                // instead of paying for it on the way back from every query.
                 let catalog =
                     reload_catalog.then(|| crate::schema::load_catalog().unwrap_or_default());
                 (script, history, catalog)
@@ -1326,10 +1131,8 @@ impl Workspace {
             .await;
 
             this.update_in(cx, move |this, window, cx| {
-                this.running = false;
+                this.mode = None;
                 let script = script.unwrap_or_else(|e| crate::script::ScriptOutcome {
-                    // The connection itself was unavailable: one failure for
-                    // the whole script, as a single statement's would be.
                     steps: Vec::from([crate::script::Step {
                         piece: crate::script::Piece {
                             kind: crate::script::PieceKind::Sql,
@@ -1358,8 +1161,7 @@ impl Workspace {
                     Some((_, Err(_))) | None => None,
                 };
                 if let Some((ix, Err(error))) = primary {
-                    let range = script.steps[ix].piece.range.clone();
-                    Self::mark_sql_error(&query, range, error, cx);
+                    Self::mark_sql_error(&query, script.steps[ix].piece.range.clone(), error, cx);
                 }
                 let search_path = script.search_path;
                 query.results.update(cx, |results, cx| {
@@ -1384,8 +1186,8 @@ impl Workspace {
         .detach();
     }
 
-    fn format_active(&mut self, _: &ClickEvent, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(tab) = self.tabs.get(self.active).and_then(WorkspaceTab::as_query) else {
+    fn format_active(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(tab) = self.active_query() else {
             return;
         };
         tab.editor.update(cx, |editor, cx| {
@@ -1405,12 +1207,6 @@ impl Workspace {
         });
     }
 
-    /// Underline the span a failed run's error named, if it named one: a wavy
-    /// underline on the token and a quiet fill behind it, both in the theme's
-    /// danger color. The collections follow edits and sit outside undo
-    /// history, so nothing here is replayed by ⌘Z.
-    /// `piece` is the byte range of the statement that failed: DuckDB's
-    /// position is relative to that statement, not to the whole script.
     fn mark_sql_error(
         query: &ActiveQuery,
         piece: std::ops::Range<usize>,
@@ -1447,76 +1243,33 @@ impl Workspace {
         );
     }
 
-    fn explain_active(&mut self, _: &ClickEvent, window: &mut Window, cx: &mut Context<Self>) {
-        if self.busy() {
+    fn run_analysis<T: Send + 'static>(
+        &mut self,
+        mode: QueryMode,
+        run: fn(&duckdb::Connection, &str) -> anyhow::Result<T>,
+        apply: fn(&mut ResultsPanel, anyhow::Result<T>, &mut Window, &mut Context<ResultsPanel>),
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.is_busy() {
             return;
         }
         let Some(query) = self.active_sql(cx) else {
             return;
         };
-        self.explaining = true;
-        query.squiggles.clear(cx);
-        query.fill.clear(cx);
-        query
-            .results
-            .update(cx, |results, cx| results.set_running(cx));
-        cx.notify();
-
+        self.begin_query(mode, &query, cx);
         cx.spawn_in(window, async move |this, cx| {
-            let explain_sql = query.sql.clone();
-            let result = smol::unblock(move || {
-                crate::db::with_connection(|conn| crate::query::explain_of(conn, &explain_sql))
-            })
-            .await;
+            let sql = query.sql.clone();
+            let result =
+                smol::unblock(move || crate::db::with_connection(|conn| run(conn, &sql))).await;
             this.update_in(cx, move |this, window, cx| {
-                this.explaining = false;
+                this.mode = None;
                 if let Err(error) = &result {
                     Self::mark_sql_error(&query, 0..query.sql.len(), error, cx);
                 }
-                query.results.update(cx, |results, cx| {
-                    results.set_explain(result, window, cx);
-                });
-                cx.notify();
-            })
-            .ok();
-        })
-        .detach();
-    }
-
-    /// Whether the window connection is already running something of ours.
-    fn busy(&self) -> bool {
-        self.running || self.explaining || self.profiling
-    }
-
-    fn profile_active(&mut self, _: &ClickEvent, window: &mut Window, cx: &mut Context<Self>) {
-        if self.busy() {
-            return;
-        }
-        let Some(query) = self.active_sql(cx) else {
-            return;
-        };
-        self.profiling = true;
-        query.squiggles.clear(cx);
-        query.fill.clear(cx);
-        query
-            .results
-            .update(cx, |results, cx| results.set_running(cx));
-        cx.notify();
-
-        cx.spawn_in(window, async move |this, cx| {
-            let profile_sql = query.sql.clone();
-            let result = smol::unblock(move || {
-                crate::db::with_connection(|conn| crate::query::profile_of(conn, &profile_sql))
-            })
-            .await;
-            this.update_in(cx, move |this, window, cx| {
-                this.profiling = false;
-                if let Err(error) = &result {
-                    Self::mark_sql_error(&query, 0..query.sql.len(), error, cx);
-                }
-                query.results.update(cx, |results, cx| {
-                    results.set_profile(result, window, cx);
-                });
+                query
+                    .results
+                    .update(cx, |results, cx| apply(results, result, window, cx));
                 cx.notify();
             })
             .ok();
@@ -1529,12 +1282,11 @@ impl Workspace {
         let closable = tab_count > 1;
         let renaming = self.renaming.clone();
         let duplicates = duplicate_titles(self.tabs.iter().map(|tab| tab.title().as_ref()));
+        let dot = |color: Hsla| div().size_1p5().rounded_full().bg(color);
         TabBar::new("query-tabs")
             .small()
             .selected_index(self.active)
-            .on_click(cx.listener(|this, ix, window, cx| {
-                this.activate(*ix, window, cx);
-            }))
+            .on_click(cx.listener(|this, ix, window, cx| this.activate(*ix, window, cx)))
             .children(self.tabs.iter().enumerate().map(|(index, tab)| {
                 let tab_id = tab.id();
                 let title = tab.title().clone();
@@ -1542,27 +1294,15 @@ impl Workspace {
                     .as_ref()
                     .filter(|(id, _)| *id == tab_id)
                     .map(|(_, input)| input.clone());
-                // Same-titled tabs say which folder they came from, muted,
-                // so the label still reads as the title first.
                 let hint = duplicates
                     .contains(&title.as_ref())
                     .then(|| tab.disambiguator())
                     .flatten();
-                // The glyph and the label share the tab's padded content.
-                // `prefix` would sit outside that padding — flush against the
-                // previous tab's close button, and a gap away from its own
-                // label — so the glyph reads as the wrong tab's.
                 let glyph = tab.kind().glyph();
-                // A dashboard shows a dot while its source buffer holds edits
-                // the file does not.
-                let dirty = tab
-                    .as_dashboard()
-                    .is_some_and(|dashboard| dashboard.host.read(cx).is_dirty(cx));
-                // An agent at work on a dashboard in another tab shows on
-                // that tab, so the person knows where to look.
-                let agent_here = tab
-                    .as_dashboard()
-                    .is_some_and(|dashboard| dashboard.host.read(cx).has_presence());
+                let (dirty, agent_here) = tab.as_dashboard().map_or((false, false), |d| {
+                    let host = d.host.read(cx);
+                    (host.is_dirty(cx), host.has_presence())
+                });
                 let dragged = DraggedTab {
                     id: tab_id,
                     title: title.clone(),
@@ -1570,15 +1310,11 @@ impl Workspace {
                 };
                 Tab::new()
                     .aria_label(title.clone())
-                    // Drag a tab along the strip to move it. The drop lands
-                    // it where the tab it is dropped on was.
                     .on_drag(dragged, |dragged, _, _, cx| cx.new(|_| dragged.clone()))
                     .drag_over::<DraggedTab>(|style, _, _, cx| style.bg(cx.theme().drop_target))
                     .on_drop(cx.listener(move |this, dragged: &DraggedTab, _, cx| {
                         this.move_tab(dragged.id, index, cx);
                     }))
-                    // A middle click closes the tab, as in a browser; it asks
-                    // first about unsaved edits, like the × does.
                     .when(closable, |this| {
                         this.on_mouse_down(
                             MouseButton::Middle,
@@ -1594,8 +1330,6 @@ impl Workspace {
                             .items_center()
                             .child(Icon::new(glyph).small())
                             .map(|this| match editor {
-                                // The editor takes the label's place, sized
-                                // like it, so the strip does not jump.
                                 Some(input) => this.child(
                                     div()
                                         .w(crate::ui::scale::design(rename_width(&input, cx)))
@@ -1615,12 +1349,7 @@ impl Workspace {
                                     div()
                                         .id(("tab-title", tab_id as usize))
                                         .child(title)
-                                        .tooltip(|window, cx| {
-                                            gpui_kit::component::tooltip::Tooltip::new(tr(
-                                                "workspace.rename.tooltip",
-                                            ))
-                                            .build(window, cx)
-                                        })
+                                        .tooltip(super::tooltip(tr("workspace.rename.tooltip")))
                                         .on_click(cx.listener(
                                             move |this, event: &ClickEvent, window, cx| {
                                                 if event.click_count() == 2 {
@@ -1630,14 +1359,7 @@ impl Workspace {
                                         )),
                                 ),
                             })
-                            .when_some(hint, |this, hint| {
-                                this.child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(cx.theme().muted_foreground)
-                                        .child(hint),
-                                )
-                            })
+                            .when_some(hint, |this, hint| this.child(super::muted_xs(hint, cx)))
                             .context_menu(tab_menu(
                                 cx.entity().downgrade(),
                                 tab_id,
@@ -1652,18 +1374,9 @@ impl Workspace {
                                 .pr_1()
                                 .items_center()
                                 .when(agent_here, |this| {
-                                    this.child(
-                                        div()
-                                            .size_1p5()
-                                            .rounded_full()
-                                            .bg(crate::ui::palette::presence(cx)),
-                                    )
+                                    this.child(dot(crate::ui::palette::presence(cx)))
                                 })
-                                .when(dirty, |this| {
-                                    this.child(
-                                        div().size_1p5().rounded_full().bg(cx.theme().warning),
-                                    )
-                                })
+                                .when(dirty, |this| this.child(dot(cx.theme().warning)))
                                 .when(closable, |this| {
                                     this.child(
                                         Button::new(("close-tab", tab_id as usize))
@@ -1686,29 +1399,22 @@ impl Workspace {
                     .xsmall()
                     .icon(IconName::Plus)
                     .tooltip(tr("workspace.add_tab.tooltip"))
-                    .dropdown_menu(move |menu, _window, _cx| {
-                        let new_query = view.clone();
-                        let open_dashboard = view.clone();
-                        // Each entry wears the glyph its tab will wear.
+                    .dropdown_menu(move |menu, _, _| {
+                        let act = |f: fn(&mut Workspace, &mut Window, &mut Context<Workspace>)| {
+                            let view = view.clone();
+                            move |_: &ClickEvent, window: &mut Window, cx: &mut App| {
+                                view.update(cx, |this, cx| f(this, window, cx)).ok();
+                            }
+                        };
                         menu.item(
                             PopupMenuItem::new(tr("workspace.new_query"))
                                 .icon(TabKind::Query.glyph())
-                                .on_click(move |_, window, cx| {
-                                    if let Some(view) = new_query.upgrade() {
-                                        view.update(cx, |this, cx| this.add_query_tab(window, cx));
-                                    }
-                                }),
+                                .on_click(act(Workspace::add_query_tab)),
                         )
                         .item(
                             PopupMenuItem::new(tr("workspace.open_dashboard"))
                                 .icon(TabKind::Dashboard.glyph())
-                                .on_click(move |_, window, cx| {
-                                    if let Some(view) = open_dashboard.upgrade() {
-                                        view.update(cx, |this, cx| {
-                                            this.pick_dashboard_file(window, cx)
-                                        });
-                                    }
-                                }),
+                                .on_click(act(Workspace::pick_dashboard_file)),
                         )
                     })
             })
@@ -1724,14 +1430,9 @@ impl Workspace {
     }
 
     fn render_query_toolbar(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
-        h_flex()
-            .w_full()
-            .px_3()
-            .py_2()
-            .gap_2()
-            .items_center()
-            .border_b_1()
-            .border_color(cx.theme().border)
+        let mode = self.mode;
+        let tool_btn = |id, icon, tip| Button::new(id).ghost().small().icon(icon).tooltip(tr(tip));
+        toolbar(cx)
             .child(
                 div()
                     .relative()
@@ -1741,9 +1442,7 @@ impl Workspace {
                             .small()
                             .icon(IconName::Play)
                             .label(tr("workspace.run"))
-                            .loading(self.running)
-                            // The shortcut lives in the tooltip, where the
-                            // other buttons keep theirs.
+                            .loading(mode == Some(QueryMode::Run))
                             .tooltip_with_action(
                                 tr("workspace.run.tooltip"),
                                 &RunQuery,
@@ -1755,70 +1454,91 @@ impl Workspace {
                     )
                     .child(crate::ui::tour::anchor(crate::ui::tour::Target::Run)),
             )
-            // An accidental cross join can run for minutes; this ends it
-            // rather than leaving the only way out to quit the app.
-            .when(self.running || self.profiling, |this| {
-                this.child(
-                    Button::new("stop-query")
-                        .outline()
-                        .small()
-                        .icon(AssetIcon::CircleStop)
-                        .label(tr("workspace.stop"))
-                        .tooltip_with_action(tr("workspace.stop.tooltip"), &StopQuery, None)
-                        .on_click(|_, _, _| crate::db::interrupt()),
+            .when(
+                matches!(mode, Some(QueryMode::Run | QueryMode::Profile)),
+                |this| {
+                    this.child(
+                        Button::new("stop-query")
+                            .outline()
+                            .small()
+                            .icon(AssetIcon::CircleStop)
+                            .label(tr("workspace.stop"))
+                            .tooltip_with_action(tr("workspace.stop.tooltip"), &StopQuery, None)
+                            .on_click(|_, _, _| crate::db::interrupt()),
+                    )
+                },
+            )
+            .child(
+                tool_btn(
+                    "format-sql",
+                    AssetIcon::WandSparkles,
+                    "workspace.format.tooltip",
                 )
-            })
-            .child(
-                Button::new("format-sql")
-                    .ghost()
-                    .small()
-                    .icon(AssetIcon::WandSparkles)
-                    .tooltip(tr("workspace.format.tooltip"))
-                    .on_click(cx.listener(Self::format_active)),
+                .on_click(cx.listener(|this, _, window, cx| this.format_active(window, cx))),
             )
             .child(
-                Button::new("explain-sql")
-                    .ghost()
-                    .small()
-                    .icon(AssetIcon::ListTree)
-                    .loading(self.explaining)
-                    .tooltip(tr("workspace.explain.tooltip"))
-                    .on_click(cx.listener(Self::explain_active)),
+                tool_btn(
+                    "explain-sql",
+                    AssetIcon::ListTree,
+                    "workspace.explain.tooltip",
+                )
+                .loading(mode == Some(QueryMode::Explain))
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.run_analysis(
+                        QueryMode::Explain,
+                        crate::query::explain_of,
+                        ResultsPanel::set_explain,
+                        window,
+                        cx,
+                    );
+                })),
             )
             .child(
-                Button::new("profile-sql")
-                    .ghost()
-                    .small()
-                    .icon(AssetIcon::Gauge)
-                    .loading(self.profiling)
-                    .tooltip(tr("workspace.profile.tooltip"))
-                    .on_click(cx.listener(Self::profile_active)),
+                tool_btn("profile-sql", AssetIcon::Gauge, "workspace.profile.tooltip")
+                    .loading(mode == Some(QueryMode::Profile))
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.run_analysis(
+                            QueryMode::Profile,
+                            crate::query::profile_of,
+                            ResultsPanel::set_profile,
+                            window,
+                            cx,
+                        );
+                    })),
             )
     }
 
-    /// What a dashboard tab's toolbar says instead: which spec this is, a
-    /// toggle between the rendered dashboard and the spec's source, and a
-    /// reload that re-reads it and re-runs its queries.
     fn render_dashboard_toolbar(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
-        let (path, host, running, showing_source, dirty) = match self.active_tab() {
-            Some(WorkspaceTab::Dashboard(tab)) => (
-                Some(tab.path.clone()),
-                Some(tab.host.clone()),
-                tab.host.read(cx).is_running(),
-                tab.host.read(cx).is_showing_source(),
-                tab.host.read(cx).is_dirty(cx),
-            ),
-            _ => (None, None, false, false, false),
+        let (path, host, running, showing_source, dirty) = match self.active_dashboard() {
+            Some(tab) => {
+                let d = tab.host.read(cx);
+                (
+                    Some(tab.path.clone()),
+                    Some(tab.host.clone()),
+                    d.is_running(),
+                    d.is_showing_source(),
+                    d.is_dirty(cx),
+                )
+            }
+            None => (None, None, false, false, false),
+        };
+        let host_btn = |id: &'static str,
+                        icon: Icon,
+                        tip: &'static str,
+                        loading: bool,
+                        f: fn(&mut Dashboard, &mut Context<Dashboard>)| {
+            Button::new(id)
+                .outline()
+                .small()
+                .icon(icon)
+                .loading(loading)
+                .tooltip(tr(tip))
+                .when_some(host.clone(), |this, host| {
+                    this.on_click(cx.listener(move |_, _, _, cx| host.update(cx, f)))
+                })
         };
 
-        h_flex()
-            .w_full()
-            .px_3()
-            .py_2()
-            .gap_2()
-            .items_center()
-            .border_b_1()
-            .border_color(cx.theme().border)
+        toolbar(cx)
             .child(
                 Icon::new(AssetIcon::ChartNoAxesColumn)
                     .small()
@@ -1845,78 +1565,33 @@ impl Workspace {
                     )
                     .disabled(!dirty)
                     .on_click(cx.listener(|this, _, window, cx| {
-                        if let Some(tab_id) = this
-                            .tabs
-                            .get(this.active)
-                            .and_then(WorkspaceTab::as_dashboard)
-                            .map(|tab| tab.id)
-                        {
-                            this.save_dashboard(tab_id, window, cx);
-                        }
+                        this.save_spec_action(&SaveSpec, window, cx);
                     })),
             )
-            .child(
-                Button::new("dashboard-source")
-                    .outline()
-                    .small()
-                    .icon(if showing_source {
-                        AssetIcon::ChartNoAxesColumn
-                    } else {
-                        AssetIcon::Code
-                    })
-                    // The icon is the button's only word: the tooltip says
-                    // which way it goes.
-                    .tooltip(if showing_source {
-                        tr("dashboard.source.back")
-                    } else {
-                        tr("dashboard.source.tooltip")
-                    })
-                    .when_some(host.clone(), |this, host| {
-                        this.on_click(cx.listener(move |_, _, _, cx| {
-                            host.update(cx, |dashboard, cx| dashboard.toggle_source(cx));
-                        }))
-                    }),
-            )
-            .child(
-                Button::new("dashboard-reload")
-                    .outline()
-                    .small()
-                    .icon(IconName::RotateCw)
-                    .loading(running)
-                    .tooltip(tr("dashboard.reload.tooltip"))
-                    .when_some(host, |this, host| {
-                        this.on_click(cx.listener(move |_, _, _, cx| {
-                            host.update(cx, |dashboard, cx| dashboard.reload(cx));
-                        }))
-                    }),
-            )
+            .child(host_btn(
+                "dashboard-source",
+                Icon::new(if showing_source {
+                    AssetIcon::ChartNoAxesColumn
+                } else {
+                    AssetIcon::Code
+                }),
+                if showing_source {
+                    "dashboard.source.back"
+                } else {
+                    "dashboard.source.tooltip"
+                },
+                false,
+                Dashboard::toggle_source,
+            ))
+            .child(host_btn(
+                "dashboard-reload",
+                Icon::new(IconName::RotateCw),
+                "dashboard.reload.tooltip",
+                running,
+                Dashboard::reload,
+            ))
     }
-}
 
-impl Render for Workspace {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let first_run = self.is_first_run(cx);
-
-        v_flex()
-            .id("workspace")
-            .size_full()
-            .min_w_0()
-            .key_context(WORKSPACE_KEY_CONTEXT)
-            .on_action(cx.listener(Self::run_query_action))
-            .on_action(cx.listener(Self::save_spec_action))
-            .when(first_run, |this| this.child(self.render_first_run(cx)))
-            .when(!first_run, |this| {
-                let region = self.render_region();
-                this.child(self.render_tab_bar(cx))
-                    .child(self.render_toolbar(cx))
-                    .child(region)
-            })
-    }
-}
-
-impl Workspace {
-    /// The tab's own region: a query is an editor over its results, and a
-    /// dashboard is the view itself, with nothing split off below it.
     fn render_region(&mut self) -> AnyElement {
         match self.active_tab() {
             Some(WorkspaceTab::Dashboard(tab)) => div()
@@ -1925,7 +1600,7 @@ impl Workspace {
                 .child(tab.host.clone())
                 .into_any_element(),
             _ => {
-                let query = self.tabs.get(self.active).and_then(WorkspaceTab::as_query);
+                let query = self.active_query();
                 let editor = query.map(|tab| tab.editor.clone());
                 let results = query.map(|tab| tab.results.clone());
                 div()
@@ -1951,10 +1626,6 @@ impl Workspace {
         }
     }
 
-    /// The first-run screen stands where the editor would be: only once
-    /// startup has landed, only while there is nothing to query, and only
-    /// until the user asks for the editor instead. A dashboard tab is
-    /// something to look at, so it takes the screen over the invitation.
     fn is_first_run(&self, cx: &App) -> bool {
         let state = self.state.read(cx);
         !self.editor_shown
@@ -1963,12 +1634,19 @@ impl Workspace {
             && !state.has_data()
     }
 
-    /// What the app opens onto before any data is around: the drop zone. The
-    /// window accepts drops anywhere, so this is the invitation rather than the
-    /// only target.
     fn render_first_run(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
-        let state = self.state.clone();
-        let picker_state = state.clone();
+        let pick_btn = |id: &'static str, target, label, prompt, primary: bool| {
+            let state = self.state.clone();
+            let btn = Button::new(id).label(tr(label));
+            let btn = if primary {
+                btn.primary()
+            } else {
+                btn.outline()
+            };
+            btn.on_click(move |_, window, cx| {
+                pick_paths(state.clone(), target, tr(prompt), window, cx);
+            })
+        };
 
         v_flex()
             .size_full()
@@ -1976,11 +1654,8 @@ impl Workspace {
             .justify_center()
             .gap_3()
             .child(
-                // Drawn from the bundle the app ships: the wider Lucide
-                // catalog names icons whose SVGs are not embedded.
                 Icon::new(IconName::FolderOpen)
                     .large()
-                    // Deliberately faded: the icon is decoration, not data.
                     .text_color(cx.theme().muted_foreground.alpha(0.5)),
             )
             .child(
@@ -1999,34 +1674,20 @@ impl Workspace {
             .child(
                 h_flex()
                     .gap_2()
-                    .child(
-                        Button::new("first-run-open-files")
-                            .primary()
-                            .label(tr("workspace.empty.open_files"))
-                            .on_click(move |_: &ClickEvent, window: &mut Window, cx: &mut App| {
-                                pick_paths(
-                                    state.clone(),
-                                    PickerTarget::Files,
-                                    tr("workspace.empty.files_prompt"),
-                                    window,
-                                    cx,
-                                );
-                            }),
-                    )
-                    .child(
-                        Button::new("first-run-open-folder")
-                            .outline()
-                            .label(tr("workspace.empty.open_folder"))
-                            .on_click(move |_: &ClickEvent, window: &mut Window, cx: &mut App| {
-                                pick_paths(
-                                    picker_state.clone(),
-                                    PickerTarget::Folder,
-                                    tr("workspace.empty.folder_prompt"),
-                                    window,
-                                    cx,
-                                );
-                            }),
-                    )
+                    .child(pick_btn(
+                        "first-run-open-files",
+                        PickerTarget::Files,
+                        "workspace.empty.open_files",
+                        "workspace.empty.files_prompt",
+                        true,
+                    ))
+                    .child(pick_btn(
+                        "first-run-open-folder",
+                        PickerTarget::Folder,
+                        "workspace.empty.open_folder",
+                        "workspace.empty.folder_prompt",
+                        false,
+                    ))
                     .child(
                         Button::new("first-run-new-query")
                             .ghost()
@@ -2038,23 +1699,35 @@ impl Workspace {
                             })),
                     ),
             )
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(cx.theme().muted_foreground)
-                    .child(tr("workspace.empty.cli_hint")),
-            )
+            .child(super::muted_xs(tr("workspace.empty.cli_hint"), cx))
     }
 }
 
-/// The in-place title editor's width: the title's, give or take, so the tab
-/// barely changes size when it turns editable.
+impl Render for Workspace {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let first_run = self.is_first_run(cx);
+        v_flex()
+            .id("workspace")
+            .size_full()
+            .min_w_0()
+            .key_context(WORKSPACE_KEY_CONTEXT)
+            .on_action(cx.listener(Self::run_query_action))
+            .on_action(cx.listener(Self::save_spec_action))
+            .when(first_run, |this| this.child(self.render_first_run(cx)))
+            .when(!first_run, |this| {
+                let region = self.render_region();
+                this.child(self.render_tab_bar(cx))
+                    .child(self.render_toolbar(cx))
+                    .child(region)
+            })
+    }
+}
+
 fn rename_width(input: &Entity<InputState>, cx: &App) -> f32 {
     let chars = input.read(cx).value().chars().count() as f32;
     (chars * 8. + 24.).clamp(64., 240.)
 }
 
-/// How long a statement took.
 fn outcome_elapsed(outcome: &QueryOutcome) -> u128 {
     match outcome {
         QueryOutcome::Rows(result) => result.elapsed_ms,
@@ -2062,7 +1735,6 @@ fn outcome_elapsed(outcome: &QueryOutcome) -> u128 {
     }
 }
 
-/// The rows a statement returned, or the rows it changed.
 fn outcome_count(outcome: &QueryOutcome) -> i64 {
     match outcome {
         QueryOutcome::Rows(result) => result.row_count() as i64,

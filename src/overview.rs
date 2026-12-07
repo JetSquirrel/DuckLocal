@@ -1,28 +1,13 @@
-//! A column overview: for every column of a table, a file or a query, how
-//! full it is, how many values it takes, its range, and what its values look
-//! like — a histogram for numbers and times, the most common values for the
-//! rest.
-//!
-//! Two scans, whatever the width: DuckDB's `SUMMARIZE` for the statistics,
-//! then one `SELECT` that computes every column's distribution side by side.
-//! The second needs the first — a histogram's bins come from the column's
-//! range — which is why it is not one.
-//!
-//! Blocking functions; call via `smol::unblock` from UI code.
+//! Two-scan column overview: `SUMMARIZE` for stats, then one `SELECT` for all distributions.
 
 use std::time::Instant;
 
 use anyhow::{anyhow, Result};
 use duckdb::Connection;
 
-/// How many bars a histogram gets. Few enough to read as a shape at a glance
-/// in a narrow cell.
 const BINS: usize = 12;
-/// How many common values a text column lists.
 const TOP_VALUES: usize = 5;
-/// Up to this many distinct values, a column's common values are counted
-/// exactly. Above it the counting map would grow with the column, so the
-/// values are only estimated (`approx_top_k`) and carry no count.
+/// Above this cardinality, fall back to `approx_top_k` without counts to bound memory.
 const EXACT_TOP_LIMIT: i64 = 10_000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -31,17 +16,13 @@ pub enum Shape {
     Temporal,
     Boolean,
     Text,
-    /// `LIST`, `STRUCT`, `MAP`, `UNION`: counted, not charted.
     Nested,
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Distribution {
     None,
-    /// Equal-width bins in column order, each `(upper bound, rows)`.
     Bins(Vec<(String, u64)>),
-    /// The most common values, most common first. Counts are `None` when the
-    /// column has too many distinct values to count them exactly.
     Top(Vec<(String, Option<u64>)>),
 }
 
@@ -50,32 +31,26 @@ pub struct ColumnOverview {
     pub name: String,
     pub data_type: String,
     pub shape: Shape,
-    /// Share of rows that are NULL, 0–1.
     pub null_fraction: f64,
-    /// DuckDB's estimate of the distinct values.
     pub approx_unique: i64,
     pub min: Option<String>,
     pub max: Option<String>,
-    /// The median, for numbers and times.
     pub median: Option<String>,
     pub distribution: Distribution,
 }
 
 #[derive(Clone, Debug)]
 pub struct Overview {
-    /// What was summarized, as the panel names it.
     pub label: String,
     pub row_count: i64,
     pub columns: Vec<ColumnOverview>,
     pub elapsed_ms: u128,
 }
 
-/// `relation` is anything a `FROM` takes: a quoted table name, a reader call,
-/// or a parenthesized query.
 pub fn overview_of(conn: &Connection, relation: &str, label: &str) -> Result<Overview> {
     let started = Instant::now();
     let mut stmt = conn.prepare(&format!("SUMMARIZE SELECT * FROM {relation}"))?;
-    let mut columns: Vec<ColumnOverview> = Vec::new();
+    let mut columns = Vec::new();
     let mut row_count = 0;
     let mut rows = stmt.query([])?;
     while let Some(row) = rows.next()? {
@@ -86,14 +61,17 @@ pub fn overview_of(conn: &Connection, relation: &str, label: &str) -> Result<Ove
             .get::<_, Option<duckdb::types::Value>>("null_percentage")?
             .and_then(|v| crate::query::value_to_string(&v).parse().ok());
         let shape = shape_of(&data_type);
-        let has_median = matches!(shape, Shape::Numeric | Shape::Temporal);
         columns.push(ColumnOverview {
             shape,
             null_fraction: null_percentage.unwrap_or(0.0) / 100.0,
             approx_unique: row.get::<_, Option<i64>>("approx_unique")?.unwrap_or(0),
             min: row.get("min")?,
             max: row.get("max")?,
-            median: if has_median { row.get("q50")? } else { None },
+            median: if matches!(shape, Shape::Numeric | Shape::Temporal) {
+                row.get("q50")?
+            } else {
+                None
+            },
             name,
             data_type,
             distribution: Distribution::None,
@@ -103,28 +81,25 @@ pub fn overview_of(conn: &Connection, relation: &str, label: &str) -> Result<Ove
         return Err(anyhow!("{label} has no columns"));
     }
 
-    let expressions: Vec<Option<DistributionQuery>> =
-        columns.iter().map(distribution_sql).collect();
-    let wanted: Vec<(usize, &DistributionQuery)> = expressions
+    let wanted: Vec<(usize, bool, String)> = columns
         .iter()
         .enumerate()
-        .filter_map(|(ix, query)| query.as_ref().map(|query| (ix, query)))
+        .filter_map(|(ix, col)| distribution_sql(col).map(|(binned, sql)| (ix, binned, sql)))
         .collect();
     if !wanted.is_empty() && row_count > 0 {
         let select = wanted
             .iter()
-            .map(|(_, query)| query.sql())
+            .map(|(_, _, sql)| sql.as_str())
             .collect::<Vec<_>>()
             .join(", ");
         let mut stmt = conn.prepare(&format!("SELECT {select} FROM {relation}"))?;
         let mut rows = stmt.query([])?;
         if let Some(row) = rows.next()? {
-            for (slot, (ix, query)) in wanted.iter().enumerate() {
+            for (slot, (ix, is_binned, _)) in wanted.iter().enumerate() {
                 let json: Option<String> = row.get(slot)?;
-                let column = &mut columns[*ix];
-                column.distribution = json
+                columns[*ix].distribution = json
                     .as_deref()
-                    .map(|json| parse_distribution(query.is_binned(), json))
+                    .map(|j| parse_distribution(*is_binned, j))
                     .unwrap_or(Distribution::None);
             }
         }
@@ -139,21 +114,7 @@ pub fn overview_of(conn: &Connection, relation: &str, label: &str) -> Result<Ove
 }
 
 fn shape_of(data_type: &str) -> Shape {
-    let upper = data_type.to_uppercase();
-    if upper.contains('[')
-        || ["STRUCT", "MAP", "UNION", "LIST"]
-            .iter()
-            .any(|p| upper.starts_with(p))
-    {
-        return Shape::Nested;
-    }
-    if upper == "BOOLEAN" {
-        return Shape::Boolean;
-    }
-    if upper == "DATE" || upper.starts_with("TIMESTAMP") {
-        return Shape::Temporal;
-    }
-    let numeric = [
+    const NUMERIC: &[&str] = &[
         "TINYINT",
         "SMALLINT",
         "INTEGER",
@@ -169,10 +130,22 @@ fn shape_of(data_type: &str) -> Shape {
         "DOUBLE",
         "DECIMAL",
     ];
-    if numeric.iter().any(|t| upper.starts_with(t)) {
-        return Shape::Numeric;
+    let upper = data_type.to_uppercase();
+    if upper.contains('[')
+        || ["STRUCT", "MAP", "UNION", "LIST"]
+            .iter()
+            .any(|p| upper.starts_with(p))
+    {
+        Shape::Nested
+    } else if upper == "BOOLEAN" {
+        Shape::Boolean
+    } else if upper == "DATE" || upper.starts_with("TIMESTAMP") {
+        Shape::Temporal
+    } else if NUMERIC.iter().any(|t| upper.starts_with(t)) {
+        Shape::Numeric
+    } else {
+        Shape::Text
     }
-    Shape::Text
 }
 
 pub(crate) fn quote(name: &str) -> String {
@@ -183,65 +156,57 @@ fn literal(value: &str) -> String {
     format!("'{}'", value.replace('\'', "''"))
 }
 
-enum DistributionQuery {
-    Bins(String),
-    Top(String),
-}
-
-impl DistributionQuery {
-    fn sql(&self) -> &str {
-        match self {
-            DistributionQuery::Bins(sql) | DistributionQuery::Top(sql) => sql,
-        }
-    }
-
-    fn is_binned(&self) -> bool {
-        matches!(self, DistributionQuery::Bins(_))
-    }
-}
-
-fn is_timestamptz(data_type: &str) -> bool {
-    let upper = data_type.trim().to_uppercase();
-    upper == "TIMESTAMPTZ" || upper == "TIMESTAMP WITH TIME ZONE"
-}
-
-fn is_non_finite_temporal(value: &str) -> bool {
-    let trimmed = value.trim();
-    trimmed.eq_ignore_ascii_case("infinity") || trimmed.eq_ignore_ascii_case("-infinity")
-}
-
-/// The SQL that yields one column's distribution as a JSON string, or
-/// `None` when there is nothing to chart.
-fn distribution_sql(column: &ColumnOverview) -> Option<DistributionQuery> {
+/// Returns `(is_binned, sql)` yielding a column's distribution as JSON, or `None` if not charted.
+fn distribution_sql(column: &ColumnOverview) -> Option<(bool, String)> {
     let name = quote(&column.name);
-    // Entries sorted by count, most first, as `[{n, v}, …]`. A struct sorts
-    // by its first field, so the count leads.
-    let ranked = |histogram: String| {
-        format!(
-            "CAST(to_json(list_reverse_sort(list_transform(map_entries({histogram}), \
-             lambda e: {{'n': e.value, 'v': CAST(e.key AS VARCHAR)}}))[1:{TOP_VALUES}]) AS VARCHAR)"
+    // Struct sorts by its first field (`n`), yielding descending count order.
+    let ranked = |hist: String| {
+        (
+            false,
+            format!(
+                "CAST(to_json(list_reverse_sort(list_transform(map_entries({hist}), \
+                 lambda e: {{'n': e.value, 'v': CAST(e.key AS VARCHAR)}}))[1:{TOP_VALUES}]) AS VARCHAR)"
+            ),
         )
     };
     let top_values = || {
         if column.approx_unique <= EXACT_TOP_LIMIT {
             ranked(format!("histogram({name})"))
         } else {
-            format!(
-                "CAST(to_json(list_transform(approx_top_k({name}, {TOP_VALUES}), \
-                 lambda v: {{'v': CAST(v AS VARCHAR)}})) AS VARCHAR)"
+            (
+                false,
+                format!(
+                    "CAST(to_json(list_transform(approx_top_k({name}, {TOP_VALUES}), \
+                     lambda v: {{'v': CAST(v AS VARCHAR)}})) AS VARCHAR)"
+                ),
             )
         }
+    };
+    let binned = |val: String, lo: String, hi: String| {
+        Some((
+            true,
+            format!(
+                "CAST(to_json(list_transform(map_entries(histogram({val}, \
+                 equi_width_bins({lo}, {hi}, {BINS}, true))), \
+                 lambda e: {{'v': CAST(e.key AS VARCHAR), 'n': e.value}})) AS VARCHAR)"
+            ),
+        ))
+    };
+    let cast_binned = |ty: &str, min: &str, max: &str| {
+        binned(
+            format!("CAST({name} AS {ty})"),
+            format!("CAST({} AS {ty})", literal(min)),
+            format!("CAST({} AS {ty})", literal(max)),
+        )
     };
     match column.shape {
         Shape::Nested => None,
         Shape::Numeric => {
             let (min, max) = (column.min.as_deref()?, column.max.as_deref()?);
             if min == max {
-                // One value: a single bar says less than naming it.
-                return Some(DistributionQuery::Top(ranked(format!("histogram({name})"))));
+                return Some(ranked(format!("histogram({name})")));
             }
-            // Guard NaN, ±Inf, overflowed spans, and distinct BIGINT/HUGEINT/DECIMAL
-            // bounds that collapse to the same f64: `equi_width_bins` rejects them.
+            // Guard NaN, ±Inf, overflowed spans, and distinct ints/decimals that collapse in f64.
             let valid_range = min
                 .trim()
                 .parse::<f64>()
@@ -251,53 +216,36 @@ fn distribution_sql(column: &ColumnOverview) -> Option<DistributionQuery> {
                     lo.is_finite() && hi.is_finite() && lo < hi && (hi - lo).is_finite()
                 });
             if !valid_range {
-                return Some(DistributionQuery::Top(top_values()));
+                return Some(top_values());
             }
-            Some(DistributionQuery::Bins(format!(
-                "CAST(to_json(list_transform(map_entries(histogram(CAST({name} AS DOUBLE), \
-                 equi_width_bins(CAST({} AS DOUBLE), CAST({} AS DOUBLE), {BINS}, true))), \
-                 lambda e: {{'v': CAST(e.key AS VARCHAR), 'n': e.value}})) AS VARCHAR)",
-                literal(min),
-                literal(max),
-            )))
+            cast_binned("DOUBLE", min, max)
         }
         Shape::Temporal => {
             let (min, max) = (column.min.as_deref()?, column.max.as_deref()?);
             if min == max {
-                return Some(DistributionQuery::Top(ranked(format!("histogram({name})"))));
+                return Some(ranked(format!("histogram({name})")));
             }
-            if is_non_finite_temporal(min) || is_non_finite_temporal(max) {
-                return Some(DistributionQuery::Top(top_values()));
-            }
-            if is_timestamptz(&column.data_type) {
-                // Bundled DuckDB ships without ICU, so `CAST(TIMESTAMPTZ AS TIMESTAMP)`
-                // fails. Projecting through UTC microseconds avoids ICU entirely.
-                let min_lit = literal(min);
-                let max_lit = literal(max);
-                return Some(DistributionQuery::Bins(format!(
-                    "CAST(to_json(list_transform(map_entries(histogram(\
-                     make_timestamp(epoch_us({name})), \
-                     equi_width_bins(\
-                       make_timestamp(epoch_us(CAST({min_lit} AS TIMESTAMPTZ))), \
-                       make_timestamp(epoch_us(CAST({max_lit} AS TIMESTAMPTZ))), \
-                       {BINS}, true))), \
-                     lambda e: {{'v': CAST(e.key AS VARCHAR), 'n': e.value}})) AS VARCHAR)"
-                )));
-            }
-            let cast = if column.data_type.eq_ignore_ascii_case("DATE") {
-                "DATE"
-            } else {
-                "TIMESTAMP"
+            let is_inf = |v: &str| {
+                let t = v.trim();
+                t.eq_ignore_ascii_case("infinity") || t.eq_ignore_ascii_case("-infinity")
             };
-            Some(DistributionQuery::Bins(format!(
-                "CAST(to_json(list_transform(map_entries(histogram(CAST({name} AS {cast}), \
-                 equi_width_bins(CAST({} AS {cast}), CAST({} AS {cast}), {BINS}, true))), \
-                 lambda e: {{'v': CAST(e.key AS VARCHAR), 'n': e.value}})) AS VARCHAR)",
-                literal(min),
-                literal(max),
-            )))
+            if is_inf(min) || is_inf(max) {
+                return Some(top_values());
+            }
+            let upper = column.data_type.trim().to_uppercase();
+            if upper == "TIMESTAMPTZ" || upper == "TIMESTAMP WITH TIME ZONE" {
+                // Bundled DuckDB ships without ICU, so project via UTC microseconds instead of CAST.
+                let utc = |expr: &str| format!("make_timestamp(epoch_us({expr}))");
+                return binned(
+                    utc(&name),
+                    utc(&format!("CAST({} AS TIMESTAMPTZ)", literal(min))),
+                    utc(&format!("CAST({} AS TIMESTAMPTZ)", literal(max))),
+                );
+            }
+            let cast = if upper == "DATE" { "DATE" } else { "TIMESTAMP" };
+            cast_binned(cast, min, max)
         }
-        Shape::Boolean | Shape::Text => Some(DistributionQuery::Top(top_values())),
+        Shape::Boolean | Shape::Text => Some(top_values()),
     }
 }
 
@@ -320,7 +268,7 @@ fn parse_distribution(binned: bool, json: &str) -> Distribution {
         Distribution::Bins(
             pairs
                 .into_iter()
-                .map(|(bound, n)| (bound, n.unwrap_or(0)))
+                .map(|(b, n)| (b, n.unwrap_or(0)))
                 .collect(),
         )
     } else {

@@ -82,6 +82,81 @@ fn run(args: &[OsString]) -> Result<i32, CliError> {
     serve(database)
 }
 
+/// Open document state: source text, O(log L) byte-offset line index, and the
+/// last valid parsed `Spec` so hover and go-to-definition do not reparse.
+struct Document {
+    source: String,
+    lines: LineIndex,
+    spec: Option<Spec>,
+}
+
+impl Document {
+    fn open(source: String) -> Self {
+        let lines = LineIndex::new(&source);
+        let spec = validate(&source);
+        Self {
+            source,
+            lines,
+            spec,
+        }
+    }
+}
+
+/// Byte offset of each line's start for O(log L) offset -> LSP Position lookup.
+pub(crate) struct LineIndex {
+    starts: Vec<usize>,
+}
+
+impl LineIndex {
+    pub(crate) fn new(source: &str) -> Self {
+        let mut starts = vec![0usize];
+        for (ix, &b) in source.as_bytes().iter().enumerate() {
+            if b == b'\n' {
+                starts.push(ix + 1);
+            }
+        }
+        Self { starts }
+    }
+
+    pub(crate) fn position_of(&self, source: &str, offset: usize) -> Position {
+        let clamped = source.floor_char_boundary(offset.min(source.len()));
+        let line = self
+            .starts
+            .partition_point(|&start| start <= clamped)
+            .saturating_sub(1);
+        let line_start = self.starts[line];
+        let slice =
+            &source[line_start..clamped.min(line_start + self.line_text(source, line).len())];
+        let character = if slice.is_ascii() {
+            slice.len() as u32
+        } else {
+            slice.chars().map(|ch| ch.len_utf16() as u32).sum()
+        };
+        Position::new(line as u32, character)
+    }
+
+    fn span_range(&self, source: &str, span: (usize, usize)) -> Range {
+        Range {
+            start: self.position_of(source, span.0),
+            end: self.position_of(source, span.1),
+        }
+    }
+
+    fn line_text<'a>(&self, source: &'a str, line: usize) -> &'a str {
+        let Some(&start) = self.starts.get(line) else {
+            return "";
+        };
+        let end = self
+            .starts
+            .get(line + 1)
+            .map(|&next| next.saturating_sub(1))
+            .unwrap_or(source.len());
+        source[start..end]
+            .strip_suffix('\r')
+            .unwrap_or(&source[start..end])
+    }
+}
+
 fn serve(database: Option<PathBuf>) -> Result<i32, CliError> {
     // The io threads are never joined: the writer only finishes once every
     // sender drops and the reader only once the client closes stdin, and an
@@ -106,7 +181,7 @@ fn serve(database: Option<PathBuf>) -> Result<i32, CliError> {
             hint: None,
         })?;
 
-    let mut documents: HashMap<Url, String> = HashMap::new();
+    let mut documents: HashMap<Url, Document> = HashMap::new();
     let mut shutdown = false;
     for message in &connection.receiver {
         match message {
@@ -120,19 +195,19 @@ fn serve(database: Option<PathBuf>) -> Result<i32, CliError> {
                     Completion::METHOD => answer::<CompletionParams, _>(
                         id,
                         request.params,
-                        |_uri, position, source| complete_at(source, position),
+                        |_uri, position, doc| complete_at(doc, position),
                         &documents,
                     ),
                     HoverRequest::METHOD => answer::<HoverParams, _>(
                         id,
                         request.params,
-                        |_uri, position, source| hover_at(source, position),
+                        |_uri, position, doc| hover_at(doc, position),
                         &documents,
                     ),
                     GotoDefinition::METHOD => answer::<GotoDefinitionParams, _>(
                         id,
                         request.params,
-                        |uri, position, source| definition_at(source, uri, position),
+                        |uri, position, doc| definition_at(doc, uri, position),
                         &documents,
                     ),
                     method => Response::new_err(
@@ -151,7 +226,7 @@ fn serve(database: Option<PathBuf>) -> Result<i32, CliError> {
                     match serde_json::from_value::<DidOpenTextDocumentParams>(notification.params) {
                         Ok(params) => {
                             let document = params.text_document;
-                            documents.insert(document.uri.clone(), document.text);
+                            documents.insert(document.uri.clone(), Document::open(document.text));
                             publish(&connection, &documents, &document.uri, database.as_deref());
                         }
                         Err(error) => {
@@ -166,7 +241,10 @@ fn serve(database: Option<PathBuf>) -> Result<i32, CliError> {
                             // Full sync: the last change carries the whole
                             // document. An empty change list changes nothing.
                             if let Some(change) = params.content_changes.into_iter().last() {
-                                documents.insert(params.text_document.uri.clone(), change.text);
+                                documents.insert(
+                                    params.text_document.uri.clone(),
+                                    Document::open(change.text),
+                                );
                                 publish(
                                     &connection,
                                     &documents,
@@ -229,14 +307,14 @@ fn send(connection: &Connection, notification: lsp_server::Notification) -> Resu
 /// Publish the document's diagnostics after an open or change.
 fn publish(
     connection: &Connection,
-    documents: &HashMap<Url, String>,
+    documents: &HashMap<Url, Document>,
     uri: &Url,
     database: Option<&std::path::Path>,
 ) {
-    let Some(source) = documents.get(uri) else {
+    let Some(doc) = documents.get(uri) else {
         return;
     };
-    let diagnostics = diagnose(source, database);
+    let diagnostics = diagnose(&doc.source, &doc.lines, database);
     let _ = connection
         .sender
         .send(Message::Notification(lsp_server::Notification::new(
@@ -249,16 +327,19 @@ fn publish(
         )));
 }
 
-/// Every complaint about the document, in the order `check` would list them:
-/// the parse error alone, else every semantic diagnostic, plus each query's
-/// SQL through the real DuckDB parser when a database was named. All
-/// severities are errors: every one of these is a file `check` rejects and
-/// the GUI refuses to draw, not a style note.
-fn diagnose(source: &str, database: Option<&std::path::Path>) -> Vec<lsp_types::Diagnostic> {
+/// Every complaint about the document, in the order `check` would list them.
+pub(crate) fn diagnose(
+    source: &str,
+    lines: &LineIndex,
+    database: Option<&std::path::Path>,
+) -> Vec<lsp_types::Diagnostic> {
     let file = match model::parse(source) {
         Ok(file) => file,
         Err(error) => {
-            return vec![diagnostic(span_range(source, error.span), error.message)];
+            return vec![diagnostic(
+                lines.span_range(source, error.span),
+                error.message,
+            )];
         }
     };
     let spec = match model::validate(&file) {
@@ -266,15 +347,12 @@ fn diagnose(source: &str, database: Option<&std::path::Path>) -> Vec<lsp_types::
         Err(diagnostics) => {
             return diagnostics
                 .into_iter()
-                .map(|d| diagnostic(span_range(source, d.span), d.message))
+                .map(|d| diagnostic(lines.span_range(source, d.span), d.message))
                 .collect();
         }
     };
     let mut out = Vec::new();
     if database.is_some() {
-        // Point at the sql attribute's name: the query's line is `check`'s
-        // contract, but an editor wants a span, and the name is the precise
-        // place a broken statement can be fixed.
         for query in &spec.queries {
             if let Err(message) = super::validate_query_sql(&query.sql) {
                 let span = file
@@ -285,7 +363,7 @@ fn diagnose(source: &str, database: Option<&std::path::Path>) -> Vec<lsp_types::
                     .map(|attr| attr.name_span)
                     .unwrap_or(query.span);
                 out.push(diagnostic(
-                    span_range(source, span),
+                    lines.span_range(source, span),
                     format!("query {:?}: {message}", query.name),
                 ));
             }
@@ -311,8 +389,8 @@ fn diagnostic(range: Range, message: String) -> lsp_types::Diagnostic {
 fn answer<P, R>(
     id: RequestId,
     params: serde_json::Value,
-    compute: impl Fn(&Url, Position, &str) -> Option<R>,
-    documents: &HashMap<Url, String>,
+    compute: impl Fn(&Url, Position, &Document) -> Option<R>,
+    documents: &HashMap<Url, Document>,
 ) -> Response
 where
     P: serde::de::DeserializeOwned + PositionParams,
@@ -327,7 +405,7 @@ where
     let (uri, position) = params.uri_position();
     let result = documents
         .get(uri)
-        .and_then(|source| compute(uri, position, source));
+        .and_then(|doc| compute(uri, position, doc));
     Response::new_ok(id, result)
 }
 
@@ -367,15 +445,16 @@ impl PositionParams for GotoDefinitionParams {
 /// edit that replaces the identifier prefix being typed — the same range
 /// the GUI computes from its rope. Candidates go out unfiltered; the client
 /// filters against its own typed text.
-fn complete_at(source: &str, position: Position) -> Option<CompletionResponse> {
-    let (line, col) = line_col(source, position);
-    let line_text = source.lines().nth(position.line as usize).unwrap_or("");
+fn complete_at(doc: &Document, position: Position) -> Option<CompletionResponse> {
+    let line_text = doc.lines.line_text(&doc.source, position.line as usize);
+    let col = utf16_col_to_char_col(line_text, position.character) + 1;
+    let line = position.line as usize + 1;
     let (_, prefix_units) = ident_prefix(line_text, col.saturating_sub(1));
     let range = Range {
         start: Position::new(position.line, position.character - prefix_units),
         end: position,
     };
-    let candidates = complete::complete(source, line, col);
+    let candidates = complete::complete(&doc.source, line, col);
     let items = candidates
         .into_iter()
         .map(|candidate| CompletionItem {
@@ -400,9 +479,11 @@ fn complete_at(source: &str, position: Position) -> Option<CompletionResponse> {
 /// Hover at a position: what the thing under the cursor is. A file with
 /// errors has no model to locate in, and hovering over half-typed code is
 /// the common case — so a broken file hovers nothing.
-fn hover_at(source: &str, position: Position) -> Option<Hover> {
-    let (line, col) = line_col(source, position);
-    let spec = validate(source)?;
+fn hover_at(doc: &Document, position: Position) -> Option<Hover> {
+    let line_text = doc.lines.line_text(&doc.source, position.line as usize);
+    let line = position.line as usize + 1;
+    let col = utf16_col_to_char_col(line_text, position.character) + 1;
+    let spec = doc.spec.as_ref()?;
     let text = match spec.locate(line, col)? {
         Hit::Attr { name, .. } => attr_doc(&name)?.to_string(),
         Hit::Block { kind, name, .. } => match kind.as_str() {
@@ -445,9 +526,11 @@ fn hover_at(source: &str, position: Position) -> Option<Hover> {
 
 /// Go-to-definition: a `query.name` reference resolves to the query block's
 /// quoted name, in this same file. Anything else has nowhere to go.
-fn definition_at(source: &str, uri: &Url, position: Position) -> Option<GotoDefinitionResponse> {
-    let (line, col) = line_col(source, position);
-    let spec = validate(source)?;
+fn definition_at(doc: &Document, uri: &Url, position: Position) -> Option<GotoDefinitionResponse> {
+    let line_text = doc.lines.line_text(&doc.source, position.line as usize);
+    let line = position.line as usize + 1;
+    let col = utf16_col_to_char_col(line_text, position.character) + 1;
+    let spec = doc.spec.as_ref()?;
     let Hit::Ref { segments, .. } = spec.locate(line, col)? else {
         return None;
     };
@@ -466,7 +549,7 @@ fn definition_at(source: &str, uri: &Url, position: Position) -> Option<GotoDefi
     };
     Some(GotoDefinitionResponse::Scalar(Location {
         uri: uri.clone(),
-        range: span_range(source, target),
+        range: doc.lines.span_range(&doc.source, target),
     }))
 }
 
@@ -531,16 +614,14 @@ fn sql_summary(sql: &str) -> String {
 /// so the completion text edit can replace exactly it. Identifiers are
 /// ASCII by the grammar, but scanning is character-based all the same.
 fn ident_prefix(line: &str, char_col: usize) -> (usize, u32) {
+    let byte_end = line
+        .char_indices()
+        .nth(char_col)
+        .map_or(line.len(), |(ix, _)| ix);
     let mut chars = 0usize;
     let mut units = 0u32;
-    for ch in line
-        .chars()
-        .take(char_col)
-        .collect::<Vec<_>>()
-        .into_iter()
-        .rev()
-    {
-        if ch.is_ascii_alphanumeric() || ch == '_' {
+    for ch in line[..byte_end].chars().rev() {
+        if ch.is_alphanumeric() || ch == '_' {
             chars += 1;
             units += ch.len_utf16() as u32;
         } else {
@@ -550,11 +631,8 @@ fn ident_prefix(line: &str, char_col: usize) -> (usize, u32) {
     (chars, units)
 }
 
-/// An LSP position as the spec crate's 1-based `(line, col)`: the line is a
-/// count either way, the column crosses from UTF-16 units to characters.
-/// A column inside a surrogate pair or past the line's end clamps to the
-/// nearest character boundary rather than failing — the cursor races the
-/// text during edits.
+/// An LSP position as the spec crate's 1-based `(line, col)`.
+#[cfg(test)]
 fn line_col(source: &str, position: Position) -> (usize, usize) {
     let line_text = source.lines().nth(position.line as usize).unwrap_or("");
     (
@@ -565,6 +643,9 @@ fn line_col(source: &str, position: Position) -> (usize, usize) {
 
 /// A 0-based UTF-16 column as a 0-based character index.
 fn utf16_col_to_char_col(line: &str, utf16: u32) -> usize {
+    if line.is_ascii() {
+        return (utf16 as usize).min(line.len());
+    }
     let mut units = 0u32;
     for (index, ch) in line.chars().enumerate() {
         if units >= utf16 {
@@ -575,31 +656,10 @@ fn utf16_col_to_char_col(line: &str, utf16: u32) -> usize {
     line.chars().count()
 }
 
-/// A byte offset in the source as an LSP position: 0-based line, UTF-16
-/// column. Diagnostics and definition targets are byte spans on our side,
-/// so every one of them crosses here twice.
+/// A byte offset in the source as an LSP position: 0-based line, UTF-16 column.
+#[cfg(test)]
 fn position_of(source: &str, offset: usize) -> Position {
-    let mut line = 0u32;
-    let mut character = 0u32;
-    for (index, ch) in source.char_indices() {
-        if index >= offset {
-            break;
-        }
-        if ch == '\n' {
-            line += 1;
-            character = 0;
-        } else {
-            character += ch.len_utf16() as u32;
-        }
-    }
-    Position::new(line, character)
-}
-
-fn span_range(source: &str, span: (usize, usize)) -> Range {
-    Range {
-        start: position_of(source, span.0),
-        end: position_of(source, span.1),
-    }
+    LineIndex::new(source).position_of(source, offset)
 }
 
 #[cfg(test)]

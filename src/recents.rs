@@ -1,24 +1,15 @@
-//! Recently opened documents: `.dash` dashboards.
-//!
-//! The sidebar lists these so a document can be reopened the way a file is —
-//! click, and the tab is back. The list is not the session's open tabs (those
-//! restore separately, and only while open): a document stays here after its
-//! tab closes, until newer documents push it out.
+//! Recently opened `.dash` dashboards persisted in the settings store.
 
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
 const SETTING: &str = "recent_documents";
-
-/// How many documents the list holds. The sidebar shows every entry, so this
-/// is a display budget as much as a storage one.
 const MAX: usize = 20;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum RecentKind {
-    /// A `.dash` file, opened as a dashboard tab.
     Dashboard,
 }
 
@@ -29,22 +20,15 @@ pub struct RecentDocument {
     pub title: String,
 }
 
-/// Whether two paths name the same file. Compared as the file system
-/// resolves them, not as text: on Windows `E:\Proj.dash` and
-/// `E:\proj.dash` are one file, and so are a relative and an absolute
-/// spelling anywhere. A path that does not resolve (the file is gone) falls
-/// back to its text.
+/// Whether two paths resolve to the same file (canonicalized when both exist, else literal equality).
 pub fn same_file(a: &Path, b: &Path) -> bool {
-    if a == b {
-        return true;
-    }
-    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
-        (Ok(a), Ok(b)) => a == b,
-        _ => false,
-    }
+    a == b
+        || matches!(
+            (std::fs::canonicalize(a), std::fs::canonicalize(b)),
+            (Ok(a), Ok(b)) if a == b
+        )
 }
 
-/// Move `document` to the front, dropping any older entry for the same file.
 fn upsert(documents: &mut Vec<RecentDocument>, document: RecentDocument) {
     let path = Path::new(&document.path);
     documents.retain(|d| !same_file(Path::new(&d.path), path));
@@ -52,8 +36,6 @@ fn upsert(documents: &mut Vec<RecentDocument>, document: RecentDocument) {
     documents.truncate(MAX);
 }
 
-/// Record an opening. The title is remembered with the path so the sidebar
-/// can name an entry without re-reading the document.
 pub fn add(path: &Path, kind: RecentKind, title: &str) {
     let mut documents = list();
     upsert(
@@ -64,21 +46,14 @@ pub fn add(path: &Path, kind: RecentKind, title: &str) {
             title: title.to_string(),
         },
     );
-    let json = serde_json::to_string(&documents).unwrap_or_else(|_| "[]".to_string());
-    if let Err(error) = crate::history::set_setting(SETTING, &json) {
-        tracing::warn!("Could not remember the recent document: {error}");
-    }
+    crate::history::set_json_setting(SETTING, &documents, "the recent document");
 }
 
-/// The list, most recent first. A value this build cannot read is an empty
-/// list rather than a sidebar that fails: recents are a convenience.
 pub fn list() -> Vec<RecentDocument> {
     let documents = match crate::history::get_setting(SETTING) {
         Ok(Some(json)) => parse(&json),
         _ => Vec::new(),
     };
-    // A list written before entries were compared as files may name one
-    // file twice; the more recent spelling stays.
     let mut kept: Vec<RecentDocument> = Vec::with_capacity(documents.len());
     for document in documents {
         let path = Path::new(&document.path);
@@ -89,9 +64,7 @@ pub fn list() -> Vec<RecentDocument> {
     kept
 }
 
-/// Read the stored list one entry at a time, so an entry of a kind this build
-/// no longer opens (the old `app` documents) is dropped rather than costing
-/// the whole list.
+/// Parse entry-by-entry so retired kinds (e.g. old `app` entries) are dropped individually.
 fn parse(json: &str) -> Vec<RecentDocument> {
     serde_json::from_str::<Vec<serde_json::Value>>(json)
         .unwrap_or_default()
@@ -100,15 +73,10 @@ fn parse(json: &str) -> Vec<RecentDocument> {
         .collect()
 }
 
-/// Drop one path — the document is gone, so offering it would be a broken
-/// promise.
 pub fn remove(path: &str) {
     let mut documents = list();
     documents.retain(|d| d.path != path);
-    let json = serde_json::to_string(&documents).unwrap_or_else(|_| "[]".to_string());
-    if let Err(error) = crate::history::set_setting(SETTING, &json) {
-        tracing::warn!("Could not drop the recent document: {error}");
-    }
+    crate::history::set_json_setting(SETTING, &documents, "the recent document");
 }
 
 #[cfg(test)]

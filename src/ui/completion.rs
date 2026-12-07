@@ -1,9 +1,6 @@
-//! SQL code completion for the query editor.
-//!
-//! Implements gpui-base's LSP-style `CompletionProvider`: SQL keywords and
-//! DuckDB functions from static lists, table and column names from the live
-//! catalog held by `AppState`.
+//! SQL code completion for the query editor (`CompletionProvider`).
 
+use std::collections::HashSet;
 use std::rc::Rc;
 
 use anyhow::Result;
@@ -17,208 +14,36 @@ use lsp_types::{
 use crate::schema::DatabaseInfo;
 use crate::state::AppState;
 
-/// Catalog names share the menu with the static lists; per-group floors keep
-/// a wide catalog from crowding functions and keywords out entirely.
 const MAX_CATALOG_ITEMS: usize = 35;
 const MAX_FUNCTION_ITEMS: usize = 10;
 const MAX_KEYWORD_ITEMS: usize = 5;
 const MAX_ITEMS: usize = MAX_CATALOG_ITEMS + MAX_FUNCTION_ITEMS + MAX_KEYWORD_ITEMS;
-/// Don't pop the menu up for a single stray keystroke context like spaces;
-/// only complete once at least one identifier character exists.
 const MAX_PREFIX_SCAN: usize = 64;
 
-const KEYWORDS: &[&str] = &[
-    "SELECT",
-    "FROM",
-    "WHERE",
-    "GROUP BY",
-    "ORDER BY",
-    "LIMIT",
-    "OFFSET",
-    "JOIN",
-    "LEFT JOIN",
-    "RIGHT JOIN",
-    "INNER JOIN",
-    "FULL OUTER JOIN",
-    "CROSS JOIN",
-    "ON",
-    "AS",
-    "AND",
-    "OR",
-    "NOT",
-    "NULL",
-    "IN",
-    "IS",
-    "LIKE",
-    "ILIKE",
-    "BETWEEN",
-    "CASE",
-    "WHEN",
-    "THEN",
-    "ELSE",
-    "END",
-    "DISTINCT",
-    "UNION",
-    "UNION ALL",
-    "INSERT INTO",
-    "VALUES",
-    "UPDATE",
-    "SET",
-    "DELETE FROM",
-    "CREATE TABLE",
-    "CREATE VIEW",
-    "CREATE OR REPLACE VIEW",
-    "DROP TABLE",
-    "ALTER TABLE",
-    "HAVING",
-    "EXISTS",
-    "CAST",
-    "ASC",
-    "DESC",
-    "WITH",
-    "COPY",
-    "ATTACH",
-    "DETACH",
-    "USE",
-    "DESCRIBE",
-    "SHOW TABLES",
-    "EXPLAIN",
-    "PRAGMA",
-    "SUMMARIZE",
-    "PIVOT",
-    "UNPIVOT",
-    "QUALIFY",
-    "OVER",
-    "PARTITION BY",
-    "RETURNING",
-    "PRIMARY KEY",
-    "DEFAULT",
-    "BEGIN TRANSACTION",
-    "COMMIT",
-    "ROLLBACK",
-    "INTERVAL",
-    "DATE",
-    "TIMESTAMP",
-    "BOOLEAN",
-    "INTEGER",
-    "BIGINT",
-    "DOUBLE",
-    "DECIMAL",
-    "VARCHAR",
-    "BLOB",
-    "UUID",
-    "JSON",
-];
+const KEYWORDS: &str = "\
+SELECT,FROM,WHERE,GROUP BY,ORDER BY,LIMIT,OFFSET,JOIN,LEFT JOIN,RIGHT JOIN,\
+INNER JOIN,FULL OUTER JOIN,CROSS JOIN,ON,AS,AND,OR,NOT,NULL,IN,IS,LIKE,ILIKE,\
+BETWEEN,CASE,WHEN,THEN,ELSE,END,DISTINCT,UNION,UNION ALL,INSERT INTO,VALUES,\
+UPDATE,SET,DELETE FROM,CREATE TABLE,CREATE VIEW,CREATE OR REPLACE VIEW,\
+DROP TABLE,ALTER TABLE,HAVING,EXISTS,CAST,ASC,DESC,WITH,COPY,ATTACH,DETACH,\
+USE,DESCRIBE,SHOW TABLES,EXPLAIN,PRAGMA,SUMMARIZE,PIVOT,UNPIVOT,QUALIFY,OVER,\
+PARTITION BY,RETURNING,PRIMARY KEY,DEFAULT,BEGIN TRANSACTION,COMMIT,ROLLBACK,\
+INTERVAL,DATE,TIMESTAMP,BOOLEAN,INTEGER,BIGINT,DOUBLE,DECIMAL,VARCHAR,BLOB,\
+UUID,JSON";
 
-const FUNCTIONS: &[&str] = &[
-    "count",
-    "sum",
-    "avg",
-    "min",
-    "max",
-    "round",
-    "abs",
-    "ceil",
-    "floor",
-    "coalesce",
-    "nullif",
-    "ifnull",
-    "upper",
-    "lower",
-    "length",
-    "trim",
-    "replace",
-    "substring",
-    "concat",
-    "concat_ws",
-    "split_part",
-    "regexp_matches",
-    "regexp_replace",
-    "starts_with",
-    "ends_with",
-    "contains",
-    "left",
-    "right",
-    "lpad",
-    "rpad",
-    "repeat",
-    "reverse",
-    "md5",
-    "hash",
-    "now",
-    "current_date",
-    "current_timestamp",
-    "date_trunc",
-    "date_part",
-    "extract",
-    "epoch",
-    "strftime",
-    "strptime",
-    "date_diff",
-    "date_add",
-    "last_day",
-    "monthname",
-    "dayname",
-    "year",
-    "month",
-    "day",
-    "hour",
-    "minute",
-    "second",
-    "string_agg",
-    "list",
-    "bool_and",
-    "bool_or",
-    "median",
-    "quantile",
-    "mode",
-    "stddev",
-    "variance",
-    "first",
-    "last",
-    "arg_max",
-    "arg_min",
-    "approx_count_distinct",
-    "histogram",
-    "row_number",
-    "rank",
-    "dense_rank",
-    "ntile",
-    "lag",
-    "lead",
-    "first_value",
-    "last_value",
-    "cume_dist",
-    "percent_rank",
-    "power",
-    "sqrt",
-    "exp",
-    "ln",
-    "log10",
-    "pi",
-    "random",
-    "greatest",
-    "least",
-    "read_parquet",
-    "read_csv",
-    "read_csv_auto",
-    "read_json",
-    "parquet_scan",
-    "typeof",
-    "try_cast",
-    "version",
-    "gen_random_uuid",
-    "unnest",
-    "range",
-    "generate_series",
-    "struct_pack",
-    "struct_extract",
-    "list_value",
-    "list_extract",
-    "json_extract",
-    "json_extract_string",
-    "map_extract",
-];
+const FUNCTIONS: &str = "\
+count sum avg min max round abs ceil floor coalesce nullif ifnull upper lower \
+length trim replace substring concat concat_ws split_part regexp_matches \
+regexp_replace starts_with ends_with contains left right lpad rpad repeat \
+reverse md5 hash now current_date current_timestamp date_trunc date_part \
+extract epoch strftime strptime date_diff date_add last_day monthname dayname \
+year month day hour minute second string_agg list bool_and bool_or median \
+quantile mode stddev variance first last arg_max arg_min approx_count_distinct \
+histogram row_number rank dense_rank ntile lag lead first_value last_value \
+cume_dist percent_rank power sqrt exp ln log10 pi random greatest least \
+read_parquet read_csv read_csv_auto read_json parquet_scan typeof try_cast \
+version gen_random_uuid unnest range generate_series struct_pack struct_extract \
+list_value list_extract json_extract json_extract_string map_extract";
 
 pub struct SqlCompletionProvider {
     state: Entity<AppState>,
@@ -230,12 +55,8 @@ impl SqlCompletionProvider {
     }
 }
 
-/// A matched candidate name. Where it came from is kept as a tag so the LSP
-/// item — with its `detail` and insert text — is only built for names that
-/// actually made the cut.
 pub struct CandidateName {
     name: String,
-    /// Lowercased once, for dedup and `sort_text`.
     lower: String,
     source: CandidateSource,
 }
@@ -247,12 +68,9 @@ enum CandidateSource {
     Keyword,
 }
 
-/// Candidate names matching `prefix_lower`, capped at `MAX_ITEMS`: catalog
-/// tables and columns first (up to `MAX_CATALOG_ITEMS`), then functions, then
-/// keywords, each static group guaranteed its own floor.
 pub fn collect_candidates(catalog: &[DatabaseInfo], prefix_lower: &str) -> Vec<CandidateName> {
-    let mut names: Vec<CandidateName> = Vec::new();
-    let mut seen = std::collections::HashSet::new();
+    let mut names = Vec::new();
+    let mut seen = HashSet::new();
 
     'catalog: for database in catalog {
         for table in &database.tables {
@@ -286,42 +104,26 @@ pub fn collect_candidates(catalog: &[DatabaseInfo], prefix_lower: &str) -> Vec<C
         }
     }
 
-    // Each static group's cap is relative to the candidates already taken, so
-    // it is a floor when the catalog is wide and grows when it is narrow.
-    let function_cap = names.len() + MAX_FUNCTION_ITEMS;
-    for function in FUNCTIONS {
-        push_match(
-            &mut names,
-            &mut seen,
-            prefix_lower,
-            function_cap,
-            function,
-            || CandidateSource::Function,
-        );
+    let fn_cap = names.len() + MAX_FUNCTION_ITEMS;
+    for func in FUNCTIONS.split_ascii_whitespace() {
+        push_match(&mut names, &mut seen, prefix_lower, fn_cap, func, || {
+            CandidateSource::Function
+        });
     }
-    let keyword_cap = names.len() + MAX_KEYWORD_ITEMS;
-    for keyword in KEYWORDS {
-        push_match(
-            &mut names,
-            &mut seen,
-            prefix_lower,
-            keyword_cap,
-            keyword,
-            || CandidateSource::Keyword,
-        );
+    let kw_cap = names.len() + MAX_KEYWORD_ITEMS;
+    for kw in KEYWORDS.split(',') {
+        push_match(&mut names, &mut seen, prefix_lower, kw_cap, kw, || {
+            CandidateSource::Keyword
+        });
     }
 
     debug_assert!(names.len() <= MAX_ITEMS);
     names
 }
 
-/// Record `name` if it matches the prefix, has not been seen, and `cap` —
-/// the total length `names` may reach for this group — has not been hit.
-/// `source` is only evaluated for a name that is kept, so describing a
-/// candidate costs nothing for the many that do not match.
 fn push_match(
     names: &mut Vec<CandidateName>,
-    seen: &mut std::collections::HashSet<String>,
+    seen: &mut HashSet<String>,
     prefix_lower: &str,
     cap: usize,
     name: &str,
@@ -340,9 +142,6 @@ fn push_match(
     }
 }
 
-/// `starts_with` against an already-lowercased prefix, without lowercasing
-/// the candidate first. The ASCII path covers keywords, functions, and plain
-/// identifiers; anything else falls back so case folding stays correct.
 pub(crate) fn starts_with_ignore_case(name: &str, prefix_lower: &str) -> bool {
     if name.is_ascii() && prefix_lower.is_ascii() {
         name.len() >= prefix_lower.len()
@@ -352,10 +151,6 @@ pub(crate) fn starts_with_ignore_case(name: &str, prefix_lower: &str) -> bool {
     }
 }
 
-/// The shortest quoted name that reaches `database.schema.name` from where
-/// unqualified names resolve: the bare name inside the current schema, the
-/// schema-qualified one elsewhere in the current database, the full path
-/// beyond it — or with the search path unknown.
 pub(crate) fn relative_table_name(
     path: Option<&crate::script::SearchPath>,
     database: &str,
@@ -374,27 +169,19 @@ pub(crate) fn relative_table_name(
     }
 }
 
-/// Insert form for a catalog identifier: bare when it's a plain identifier,
-/// double-quoted otherwise (DuckDB does not accept backticks).
 pub(crate) fn identifier_insert(name: &str) -> String {
-    let bare_safe = !name.is_empty()
-        && name
-            .chars()
-            .next()
-            .map(|c| c.is_ascii_alphabetic() || c == '_')
-            .unwrap_or(false)
-        && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
-    if bare_safe {
+    let bare_safe = name
+        .bytes()
+        .next()
+        .is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
+        && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
+    if bare_safe && !crate::cli::is_reserved_keyword(name) {
         name.to_string()
     } else {
         format!("\"{}\"", name.replace('"', "\"\""))
     }
 }
 
-/// Return `(start, end, prefix)` for the identifier prefix immediately before
-/// UTF-8 byte `offset`, stepping backward by Unicode scalar values up to
-/// `MAX_PREFIX_SCAN` characters. Returns `None` at offset 0 or when no
-/// identifier character precedes the cursor.
 fn identifier_prefix_before(text: &Rope, offset: usize) -> Option<(usize, usize, String)> {
     let mut end = offset.min(text.len());
     while end > 0 && !text.is_char_boundary(end) {
@@ -403,9 +190,7 @@ fn identifier_prefix_before(text: &Rope, offset: usize) -> Option<(usize, usize,
     if end == 0 {
         return None;
     }
-    let mut start = end;
-    let mut scanned = 0usize;
-    let mut chars = text.chars_at(end);
+    let (mut start, mut scanned, mut chars) = (end, 0, text.chars_at(end));
     while scanned < MAX_PREFIX_SCAN {
         match chars.prev() {
             Some(c) if c.is_alphanumeric() || c == '_' => {
@@ -415,10 +200,7 @@ fn identifier_prefix_before(text: &Rope, offset: usize) -> Option<(usize, usize,
             _ => break,
         }
     }
-    if start == end {
-        return None;
-    }
-    Some((start, end, text.slice(start..end).to_string()))
+    (start != end).then(|| (start, end, text.slice(start..end).to_string()))
 }
 
 impl CompletionProvider for SqlCompletionProvider {
@@ -430,69 +212,53 @@ impl CompletionProvider for SqlCompletionProvider {
         _window: &mut Window,
         cx: &mut App,
     ) -> Task<Result<CompletionResponse>> {
-        // Identifier prefix immediately before the cursor.
         let Some((start, end, prefix)) = identifier_prefix_before(text, offset) else {
             return Task::ready(Ok(CompletionResponse::Array(vec![])));
         };
-        let prefix_lower = prefix.to_lowercase();
-
-        // Candidates are matched by name before anything is built for them:
-        // this runs on every keystroke, and a wide catalog offers far more
-        // names than the menu will ever show.
         let state = self.state.read(cx);
-        let names = collect_candidates(&state.catalog, &prefix_lower);
+        let names = collect_candidates(&state.catalog, &prefix.to_lowercase());
         let search_path = state.search_path.clone();
-
-        let start_pos = text.offset_to_position(start);
-        let end_pos = text.offset_to_position(end);
         let replace_range = lsp_types::Range {
-            start: start_pos,
-            end: end_pos,
+            start: text.offset_to_position(start),
+            end: text.offset_to_position(end),
         };
 
-        let items: Vec<CompletionItem> = names
+        let items = names
             .into_iter()
-            .map(|candidate| {
-                let (kind, detail, group, insert) = match &candidate.source {
-                    // A table outside the current schema is inserted with
-                    // the qualifier it needs, or the bare name would not
-                    // resolve; with the search path unknown (no Run yet),
-                    // the bare name is the old, usual behaviour.
+            .map(|c| {
+                let (kind, detail, group, insert) = match &c.source {
                     CandidateSource::Table { schema, database } => (
                         CompletionItemKind::STRUCT,
                         Some(format!("{database}.{schema}")),
                         1,
                         match &search_path {
-                            Some(_) => relative_table_name(
-                                search_path.as_ref(),
-                                database,
-                                schema,
-                                &candidate.name,
-                            ),
-                            None => identifier_insert(&candidate.name),
+                            Some(_) => {
+                                relative_table_name(search_path.as_ref(), database, schema, &c.name)
+                            }
+                            None => identifier_insert(&c.name),
                         },
                     ),
                     CandidateSource::Column { data_type, table } => (
                         CompletionItemKind::FIELD,
                         Some(format!("{data_type}{}{table}", crate::i18n::sep())),
                         2,
-                        identifier_insert(&candidate.name),
+                        identifier_insert(&c.name),
                     ),
                     CandidateSource::Function => (
                         CompletionItemKind::FUNCTION,
                         None,
                         3,
-                        format!("{}(", candidate.name),
+                        format!("{}(", c.name),
                     ),
                     CandidateSource::Keyword => {
-                        (CompletionItemKind::KEYWORD, None, 4, candidate.name.clone())
+                        (CompletionItemKind::KEYWORD, None, 4, c.name.clone())
                     }
                 };
                 CompletionItem {
-                    label: candidate.name,
+                    label: c.name,
                     kind: Some(kind),
                     detail,
-                    sort_text: Some(format!("{}{}", group, candidate.lower)),
+                    sort_text: Some(format!("{group}{}", c.lower)),
                     text_edit: Some(CompletionTextEdit::Edit(TextEdit {
                         range: replace_range,
                         new_text: insert,
@@ -509,8 +275,7 @@ impl CompletionProvider for SqlCompletionProvider {
         new_text
             .chars()
             .last()
-            .map(|c| c.is_alphanumeric() || c == '_')
-            .unwrap_or(false)
+            .is_some_and(|c| c.is_alphanumeric() || c == '_')
     }
 }
 
@@ -680,8 +445,7 @@ mod tests {
         // Long prefix stops at MAX_PREFIX_SCAN characters.
         let long: String = std::iter::repeat_n('数', MAX_PREFIX_SCAN + 5).collect();
         let long_rope = Rope::from(long.as_str());
-        let (start, end, prefix) =
-            identifier_prefix_before(&long_rope, long_rope.len()).unwrap();
+        let (start, end, prefix) = identifier_prefix_before(&long_rope, long_rope.len()).unwrap();
         assert_eq!(end, long_rope.len());
         assert_eq!(prefix.chars().count(), MAX_PREFIX_SCAN);
         assert_eq!(start, 5 * '数'.len_utf8());

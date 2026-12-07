@@ -1,5 +1,4 @@
-//! Title bar: app name + current database path, server status, theme toggle,
-//! and the "打开数据库…" dialog.
+//! Title bar: source open menu, app title + database label, setup/language/size/theme controls.
 
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::checkbox::Checkbox;
@@ -18,40 +17,28 @@ use gpui_kit::*;
 use crate::i18n::{tr, trf, Language};
 use crate::state::AppState;
 
-/// Dialog width at the default interface size; see [`crate::ui::scale::design`].
 const DIALOG_WIDTH: f32 = 440.;
 
 pub struct TitleBarView {
     state: Entity<AppState>,
-    db_path_input: Option<Entity<InputState>>,
-    s3_inputs: Option<S3Inputs>,
     _subscriptions: Vec<Subscription>,
-}
-
-struct S3Inputs {
-    endpoint: Entity<InputState>,
-    region: Entity<InputState>,
-    key_id: Entity<InputState>,
-    secret: Entity<InputState>,
 }
 
 impl TitleBarView {
     pub fn new(state: Entity<AppState>, cx: &mut Context<Self>) -> Self {
         let subscriptions = vec![
             cx.subscribe(&state, |_, _, _: &crate::state::ConnectionChanged, cx| {
-                cx.notify();
+                cx.notify()
             }),
             cx.subscribe(&state, |_, _, _: &crate::state::OpenStateChanged, cx| {
-                cx.notify();
+                cx.notify()
             }),
             cx.subscribe(&state, |_, _, _: &crate::state::SidebarToggled, cx| {
-                cx.notify();
+                cx.notify()
             }),
         ];
         Self {
             state,
-            db_path_input: None,
-            s3_inputs: None,
             _subscriptions: subscriptions,
         }
     }
@@ -63,7 +50,6 @@ impl TitleBarView {
             ThemeMode::Dark
         };
         Theme::change(next, Some(window), cx);
-        // Theme::change resets the base size to stock; put the user's back.
         crate::ui::scale::apply(cx);
     }
 
@@ -77,32 +63,25 @@ impl TitleBarView {
         cx.refresh_windows();
     }
 
-    /// The S3 dialog: reached from the Open menu and from the Open data
-    /// dialog, since an S3 bucket is one more place data opens from.
     pub fn open_s3(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let inputs = S3Inputs {
-            endpoint: cx.new(|cx| InputState::new(window, cx).default_value("s3.amazonaws.com")),
-            region: cx.new(|cx| InputState::new(window, cx).default_value("us-east-1")),
-            key_id: cx.new(|cx| InputState::new(window, cx).placeholder("AKIA…")),
-            secret: cx.new(|cx| {
-                InputState::new(window, cx)
-                    .masked(true)
-                    .placeholder("Secret Access Key")
-            }),
-        };
-        let endpoint = inputs.endpoint.clone();
-        let region = inputs.region.clone();
-        let key_id = inputs.key_id.clone();
-        let secret = inputs.secret.clone();
-        self.s3_inputs = Some(inputs);
+        let endpoint = cx.new(|cx| InputState::new(window, cx).default_value("s3.amazonaws.com"));
+        let region = cx.new(|cx| InputState::new(window, cx).default_value("us-east-1"));
+        let key_id = cx.new(|cx| InputState::new(window, cx).placeholder("AKIA…"));
+        let secret = cx.new(|cx| {
+            InputState::new(window, cx)
+                .masked(true)
+                .placeholder("Secret Access Key")
+        });
         let view = cx.entity().downgrade();
 
         window.open_dialog(cx, move |dialog, _, cx| {
-            let confirm_view = view.clone();
-            let endpoint = endpoint.clone();
-            let region = region.clone();
-            let key_id = key_id.clone();
-            let secret = secret.clone();
+            let (confirm_view, endpoint, region, key_id, secret) = (
+                view.clone(),
+                endpoint.clone(),
+                region.clone(),
+                key_id.clone(),
+                secret.clone(),
+            );
             dialog
                 .title(tr("dialog.s3.title"))
                 .w(crate::ui::scale::design(DIALOG_WIDTH))
@@ -119,72 +98,59 @@ impl TitleBarView {
                             v_flex()
                                 .gap_2()
                                 .child(labeled_field(
-                                    tr("dialog.s3.field.endpoint"),
-                                    Input::new(&endpoint).into_any_element(),
+                                    "dialog.s3.field.endpoint",
+                                    Input::new(&endpoint),
                                     cx,
                                 ))
                                 .child(labeled_field(
-                                    tr("dialog.s3.field.region"),
-                                    Input::new(&region).into_any_element(),
+                                    "dialog.s3.field.region",
+                                    Input::new(&region),
                                     cx,
                                 ))
                                 .child(labeled_field(
-                                    tr("dialog.s3.field.access_key_id"),
-                                    Input::new(&key_id).into_any_element(),
+                                    "dialog.s3.field.access_key_id",
+                                    Input::new(&key_id),
                                     cx,
                                 ))
                                 .child(labeled_field(
-                                    tr("dialog.s3.field.secret_access_key"),
+                                    "dialog.s3.field.secret_access_key",
                                     Input::new(&secret)
                                         .content_type(InputContentType::Password)
-                                        .mask_toggle()
-                                        .into_any_element(),
+                                        .mask_toggle(),
                                     cx,
                                 )),
                         ),
                 )
                 .footer(
-                    DialogFooter::new()
-                        .gap_2()
-                        .child(
-                            Button::new("cancel")
-                                .outline()
-                                .label(tr("common.cancel"))
-                                .on_click(|_, window, cx| window.close_dialog(cx)),
-                        )
-                        .child(
-                            Button::new("save-s3")
-                                .primary()
-                                .label(tr("dialog.s3.confirm"))
-                                .on_click(
-                                    move |_: &ClickEvent, window: &mut Window, cx: &mut App| {
-                                        let endpoint = endpoint.read(cx).value().trim().to_string();
-                                        let region = region.read(cx).value().trim().to_string();
-                                        let key_id = key_id.read(cx).value().trim().to_string();
-                                        let secret = secret.read(cx).value().to_string();
-                                        if key_id.is_empty() || secret.is_empty() {
-                                            window.push_notification(
-                                                Notification::error(tr("notify.s3.missing_keys")),
-                                                cx,
-                                            );
-                                            return;
-                                        }
-                                        window.close_dialog(cx);
-                                        if let Some(view) = confirm_view.upgrade() {
-                                            view.update(cx, |this, cx| {
-                                                this.configure_s3(
-                                                    endpoint, region, key_id, secret, window, cx,
-                                                );
-                                            });
-                                        }
-                                    },
-                                ),
-                        ),
+                    crate::ui::dialog_footer(
+                        Button::new("save-s3")
+                            .primary()
+                            .label(tr("dialog.s3.confirm"))
+                            .on_click(move |_: &ClickEvent, window: &mut Window, cx: &mut App| {
+                                let ep = endpoint.read(cx).value().trim().to_string();
+                                let reg = region.read(cx).value().trim().to_string();
+                                let kid = key_id.read(cx).value().trim().to_string();
+                                let sec = secret.read(cx).value().to_string();
+                                if kid.is_empty() || sec.is_empty() {
+                                    window.push_notification(
+                                        Notification::error(tr("notify.s3.missing_keys")),
+                                        cx,
+                                    );
+                                    return;
+                                }
+                                window.close_dialog(cx);
+                                if let Some(view) = confirm_view.upgrade() {
+                                    view.update(cx, |this, cx| {
+                                        this.configure_s3(ep, reg, kid, sec, window, cx);
+                                    });
+                                }
+                            }),
+                    )
+                    .gap_2(),
                 )
         });
     }
 
-    /// Create the session-scoped S3 secret in the current connection.
     fn configure_s3(
         &mut self,
         endpoint: String,
@@ -223,9 +189,7 @@ impl TitleBarView {
 
             this.update_in(cx, move |_, window, cx| match result {
                 Ok(()) => {
-                    state.update(cx, |s, cx| {
-                        s.set_s3_configured(Some(config.clone()), cx);
-                    });
+                    state.update(cx, |s, cx| s.set_s3_configured(Some(config.clone()), cx));
                     window.push_notification(tr("notify.s3.configured"), cx);
                 }
                 Err(e) => window.push_notification(
@@ -238,17 +202,13 @@ impl TitleBarView {
         .detach();
     }
 
-    /// The "Open data…" dialog: the title bar's button, ⌘O and the File menu.
     pub fn open_data(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let input = cx.new(|cx| InputState::new(window, cx).placeholder("~/data/*.parquet"));
-        self.db_path_input = Some(input.clone());
         let state = self.state.clone();
         let view = cx.entity().downgrade();
 
         window.open_dialog(cx, move |dialog, _, cx| {
-            let memory_state = state.clone();
-            let open_state = state.clone();
-            let s3_view = view.clone();
+            let (memory_state, open_state, s3_view) = (state.clone(), state.clone(), view.clone());
             dialog
                 .title(tr("dialog.open_source.title"))
                 .w(crate::ui::scale::design(DIALOG_WIDTH))
@@ -261,78 +221,43 @@ impl TitleBarView {
                                 .text_color(cx.theme().muted_foreground)
                                 .child(tr("dialog.open_source.description")),
                         )
-                        .child(
-                            h_flex()
-                                .w_full()
-                                .gap_2()
-                                .items_center()
-                                .child(div().flex_1().min_w_0().child(Input::new(&input)))
-                                .child(
-                                    Button::new("browse")
-                                        .outline()
-                                        .label(tr("dialog.open_source.browse"))
-                                        .on_click({
-                                            let input = input.clone();
-                                            move |_: &ClickEvent, window: &mut Window, cx: &mut App| {
-                                                let rx = cx.prompt_for_paths(PathPromptOptions {
-                                                    files: true,
-                                                    directories: true,
-                                                    multiple: false,
-                                                    prompt: Some(tr("dialog.open_source.picker_prompt").into()),
-                                                });
-                                                let input = input.clone();
-                                                window
-                                                    .spawn(cx, async move |cx| {
-                                                        if let Ok(Ok(Some(paths))) = rx.await {
-                                                            if let Some(path) = paths.first() {
-                                                                let value = path.to_string_lossy().to_string();
-                                                                input
-                                                                    .update_in(cx, |state, window, cx| {
-                                                                        state.set_value(value, window, cx);
-                                                                    })
-                                                                    .ok();
-                                                            }
-                                                        }
-                                                    })
-                                                    .detach();
-                                            }
-                                        }),
-                                ),
-                        ),
+                        .child(path_browse_row(
+                            &input,
+                            "browse",
+                            true,
+                            "dialog.open_source.picker_prompt",
+                        )),
                 )
                 .footer(
                     DialogFooter::new()
                         .gap_2()
-                        // Other sources sit apart from the dialog's own
-                        // actions, on the left.
                         .child(
                             Button::new("open-s3")
                                 .ghost()
                                 .icon(IconName::Globe)
                                 .label(tr("dialog.open_source.s3"))
                                 .tooltip(tr("title_bar.configure_s3"))
-                                .on_click(move |_: &ClickEvent, window: &mut Window, cx: &mut App| {
-                                    window.close_dialog(cx);
-                                    if let Some(view) = s3_view.upgrade() {
-                                        view.update(cx, |this, cx| this.open_s3(window, cx));
-                                    }
-                                }),
+                                .on_click(
+                                    move |_: &ClickEvent, window: &mut Window, cx: &mut App| {
+                                        window.close_dialog(cx);
+                                        if let Some(view) = s3_view.upgrade() {
+                                            view.update(cx, |this, cx| this.open_s3(window, cx));
+                                        }
+                                    },
+                                ),
                         )
                         .child(div().flex_1())
-                        .child(
-                            Button::new("cancel")
-                                .outline()
-                                .label(tr("common.cancel"))
-                                .on_click(|_, window, cx| window.close_dialog(cx)),
-                        )
+                        .child(crate::ui::dialog_cancel_button())
                         .child(
                             Button::new("memory")
                                 .outline()
                                 .label(tr("dialog.open_source.memory"))
-                                .on_click(move |_: &ClickEvent, window: &mut Window, cx: &mut App| {
-                                    window.close_dialog(cx);
-                                    crate::ui::open_memory(memory_state.clone(), window, cx);
-                                }),
+                                .on_click(
+                                    move |_: &ClickEvent, window: &mut Window, cx: &mut App| {
+                                        window.close_dialog(cx);
+                                        crate::ui::open_memory(memory_state.clone(), window, cx);
+                                    },
+                                ),
                         )
                         .child(
                             Button::new("open-file")
@@ -358,11 +283,7 @@ impl TitleBarView {
                 )
         });
     }
-}
 
-impl TitleBarView {
-    /// The "附加数据库" dialog: a database file to attach beside the open one,
-    /// read-only by default — a snapshot to analyse is not one to change.
     pub fn attach_database(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let input =
             cx.new(|cx| InputState::new(window, cx).placeholder("~/snapshots/2026-10-05.duckdb"));
@@ -370,8 +291,7 @@ impl TitleBarView {
         let state = self.state.clone();
 
         window.open_dialog(cx, move |dialog, _, cx| {
-            let attach_state = state.clone();
-            let toggle = read_only.clone();
+            let (attach_state, toggle) = (state.clone(), read_only.clone());
             dialog
                 .title(tr("dialog.attach_database.title"))
                 .w(crate::ui::scale::design(DIALOG_WIDTH))
@@ -384,48 +304,12 @@ impl TitleBarView {
                                 .text_color(cx.theme().muted_foreground)
                                 .child(tr("dialog.attach_database.description")),
                         )
-                        .child(
-                            h_flex()
-                                .w_full()
-                                .gap_2()
-                                .items_center()
-                                .child(div().flex_1().min_w_0().child(Input::new(&input)))
-                                .child(
-                                    Button::new("attach-browse")
-                                        .outline()
-                                        .label(tr("dialog.open_source.browse"))
-                                        .on_click({
-                                            let input = input.clone();
-                                            move |_: &ClickEvent, window: &mut Window, cx: &mut App| {
-                                                let rx = cx.prompt_for_paths(PathPromptOptions {
-                                                    files: true,
-                                                    directories: false,
-                                                    multiple: false,
-                                                    prompt: Some(
-                                                        tr("dialog.attach_database.picker_prompt")
-                                                            .into(),
-                                                    ),
-                                                });
-                                                let input = input.clone();
-                                                window
-                                                    .spawn(cx, async move |cx| {
-                                                        if let Ok(Ok(Some(paths))) = rx.await {
-                                                            if let Some(path) = paths.first() {
-                                                                let value =
-                                                                    path.to_string_lossy().to_string();
-                                                                input
-                                                                    .update_in(cx, |state, window, cx| {
-                                                                        state.set_value(value, window, cx);
-                                                                    })
-                                                                    .ok();
-                                                            }
-                                                        }
-                                                    })
-                                                    .detach();
-                                            }
-                                        }),
-                                ),
-                        )
+                        .child(path_browse_row(
+                            &input,
+                            "attach-browse",
+                            false,
+                            "dialog.attach_database.picker_prompt",
+                        ))
                         .child(
                             Checkbox::new("attach-read-only")
                                 .label(tr("dialog.attach_database.read_only"))
@@ -437,38 +321,29 @@ impl TitleBarView {
                         ),
                 )
                 .footer(
-                    DialogFooter::new()
-                        .gap_2()
-                        .child(div().flex_1())
-                        .child(
-                            Button::new("cancel")
-                                .outline()
-                                .label(tr("common.cancel"))
-                                .on_click(|_, window, cx| window.close_dialog(cx)),
-                        )
-                        .child(
-                            Button::new("attach-database")
-                                .primary()
-                                .label(tr("dialog.attach_database.attach"))
-                                .on_click({
-                                    let input = input.clone();
-                                    let read_only = read_only.clone();
-                                    move |_: &ClickEvent, window: &mut Window, cx: &mut App| {
-                                        let path = input.read(cx).value().trim().to_string();
-                                        if path.is_empty() {
-                                            return;
-                                        }
-                                        window.close_dialog(cx);
-                                        crate::ui::attach_database(
-                                            attach_state.clone(),
-                                            path,
-                                            read_only.get(),
-                                            window,
-                                            cx,
-                                        );
+                    crate::ui::dialog_footer(
+                        Button::new("attach-database")
+                            .primary()
+                            .label(tr("dialog.attach_database.attach"))
+                            .on_click({
+                                let (input, read_only) = (input.clone(), read_only.clone());
+                                move |_: &ClickEvent, window: &mut Window, cx: &mut App| {
+                                    let path = input.read(cx).value().trim().to_string();
+                                    if path.is_empty() {
+                                        return;
                                     }
-                                }),
-                        ),
+                                    window.close_dialog(cx);
+                                    crate::ui::attach_database(
+                                        attach_state.clone(),
+                                        path,
+                                        read_only.get(),
+                                        window,
+                                        cx,
+                                    );
+                                }
+                            }),
+                    )
+                    .gap_2(),
                 )
         });
     }
@@ -486,63 +361,56 @@ impl TitleBarView {
             .loading(opening)
             .disabled(opening)
             .dropdown_menu(move |menu, _, _| {
-                let (files_state, folder_state, memory_state) =
-                    (state.clone(), state.clone(), state.clone());
-                let (path_view, s3_view, attach_view) = (view.clone(), view.clone(), view.clone());
-                menu.item(
-                    PopupMenuItem::new(tr("title_bar.open.files"))
-                        .icon(IconName::File)
+                let pick = |label, icon: IconName, target, prompt| {
+                    let state = state.clone();
+                    PopupMenuItem::new(tr(label))
+                        .icon(icon)
                         .on_click(move |_, window, cx| {
-                            crate::ui::pick_paths(
-                                files_state.clone(),
-                                crate::ui::PickerTarget::Files,
-                                tr("workspace.empty.files_prompt"),
-                                window,
-                                cx,
-                            );
-                        }),
-                )
-                .item(
-                    PopupMenuItem::new(tr("title_bar.open.folder"))
-                        .icon(IconName::Folder)
-                        .on_click(move |_, window, cx| {
-                            crate::ui::pick_paths(
-                                folder_state.clone(),
-                                crate::ui::PickerTarget::Folder,
-                                tr("workspace.empty.folder_prompt"),
-                                window,
-                                cx,
-                            );
-                        }),
-                )
-                .item(
-                    PopupMenuItem::new(tr("title_bar.open.path"))
-                        .icon(IconName::Search)
-                        .on_click(move |_, window, cx| {
-                            if let Some(view) = path_view.upgrade() {
-                                view.update(cx, |this, cx| this.open_data(window, cx));
-                            }
-                        }),
-                )
-                .item(
-                    PopupMenuItem::new(tr("title_bar.open.attach_database"))
-                        .icon(gpui_kit::assets::IconName::DatabasePlus)
-                        .on_click(move |_, window, cx| {
-                            if let Some(view) = attach_view.upgrade() {
-                                view.update(cx, |this, cx| this.attach_database(window, cx));
-                            }
-                        }),
-                )
+                            crate::ui::pick_paths(state.clone(), target, tr(prompt), window, cx);
+                        })
+                };
+                let view_item =
+                    |label,
+                     icon: gpui_kit::assets::IconName,
+                     f: fn(&mut Self, &mut Window, &mut Context<Self>)| {
+                        let view = view.clone();
+                        PopupMenuItem::new(tr(label))
+                            .icon(icon)
+                            .on_click(move |_, window, cx| {
+                                if let Some(view) = view.upgrade() {
+                                    view.update(cx, |this, cx| f(this, window, cx));
+                                }
+                            })
+                    };
+                let memory_state = state.clone();
+                menu.item(pick(
+                    "title_bar.open.files",
+                    IconName::File,
+                    crate::ui::PickerTarget::Files,
+                    "workspace.empty.files_prompt",
+                ))
+                .item(pick(
+                    "title_bar.open.folder",
+                    IconName::Folder,
+                    crate::ui::PickerTarget::Folder,
+                    "workspace.empty.folder_prompt",
+                ))
+                .item(view_item(
+                    "title_bar.open.path",
+                    IconName::Search.into(),
+                    Self::open_data,
+                ))
+                .item(view_item(
+                    "title_bar.open.attach_database",
+                    gpui_kit::assets::IconName::DatabasePlus,
+                    Self::attach_database,
+                ))
                 .separator()
-                .item(
-                    PopupMenuItem::new(tr("title_bar.open.s3"))
-                        .icon(IconName::Globe)
-                        .on_click(move |_, window, cx| {
-                            if let Some(view) = s3_view.upgrade() {
-                                view.update(cx, |this, cx| this.open_s3(window, cx));
-                            }
-                        }),
-                )
+                .item(view_item(
+                    "title_bar.open.s3",
+                    IconName::Globe.into(),
+                    Self::open_s3,
+                ))
                 .item(
                     PopupMenuItem::new(tr("title_bar.open.memory"))
                         .icon(IconName::HardDrive)
@@ -566,21 +434,14 @@ impl Render for TitleBarView {
         };
         let dark = cx.theme().mode.is_dark();
 
-        // The bar keeps room for the macOS window buttons, which full screen
-        // hides; its own inset is left once they are gone.
         let title_bar = TitleBar::new().when(window.is_fullscreen(), |this| this.pl_0());
         title_bar.child(
-            // One toolbar across the whole bar: it owns roving arrow-key
-            // focus and the compact ghost look of every hosted button.
             Toolbar::new("title-bar-toolbar")
                 .w_full()
                 .xsmall()
                 .child(
                     ToolbarGroup::new("title-bar-sources")
                         .gap_1()
-                        // The sidebar toggle stays in one place whether the
-                        // sidebar is shown or not, so neither it nor the Open
-                        // menu beside it moves when it is clicked.
                         .child(
                             Button::new("toggle-sidebar")
                                 .icon(if sidebar_collapsed {
@@ -597,22 +458,11 @@ impl Render for TitleBarView {
                                     &crate::ui::ToggleSidebar,
                                     None,
                                 )
-                                // The TitleBar marks its whole content
-                                // strip as a native drag area; on Windows
-                                // that answers HTCAPTION for every child
-                                // and swallows its clicks. Occluding keeps
-                                // this button out of the caption hit-test.
                                 .occlude()
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.state.update(cx, |state, cx| state.toggle_sidebar(cx));
                                 })),
                         )
-                        // Every way data comes in, behind one short label: a
-                        // long "Open data…" read as cut off in the compact
-                        // bar, and S3 is a source like the others.
-                        // `dropdown_menu` wraps the Button in a popover that
-                        // is not `Sizable`, so this trigger goes in as content
-                        // and carries the toolbar's ghost/compact look by hand.
                         .content(
                             div()
                                 .relative()
@@ -645,9 +495,6 @@ impl Render for TitleBarView {
                 .child(
                     ToolbarGroup::new("title-bar-window")
                         .gap_1()
-                        // Content rather than a child: the guide's anchor
-                        // rides beside it, so the toolbar's look is set by
-                        // hand, as for "ui-size".
                         .content(
                             div()
                                 .relative()
@@ -658,8 +505,6 @@ impl Render for TitleBarView {
                                         .xsmall()
                                         .icon(IconName::Bot)
                                         .tooltip(tr("setup.title"))
-                                        // Out of the Windows caption
-                                        // hit-test, like "toggle-sidebar".
                                         .occlude()
                                         .on_click(|_, window, cx| {
                                             crate::ui::setup_dialog::open(window, cx)
@@ -673,18 +518,9 @@ impl Render for TitleBarView {
                                     Language::Zh => "EN",
                                     Language::En => "中",
                                 })
-                                // One width for both labels: "EN" runs wider
-                                // than "中", and a button that resized on
-                                // every switch nudged its neighbours over.
                                 .w_6()
                                 .tooltip(tr("title_bar.toggle_language"))
-                                // Windows turns the title bar into an
-                                // HTCAPTION region; a mouse-down that GPUI
-                                // leaves unhandled falls through to
-                                // DefWindowProc, which starts a window move
-                                // and swallows the mouse-up, so the click
-                                // never fires. Consume the press, the same
-                                // way gpui-kit's own AppMenuBar does.
+                                // Consume mouse-down so Windows HTCAPTION doesn't turn it into a drag.
                                 .on_mouse_down(MouseButton::Left, |_, window, cx| {
                                     window.prevent_default();
                                     cx.stop_propagation();
@@ -692,9 +528,6 @@ impl Render for TitleBarView {
                                 })
                                 .on_click(Self::toggle_language),
                         )
-                        // `dropdown_menu` wraps the Button in a popover that is
-                        // not `Sizable`, so this trigger goes in as content and
-                        // carries the toolbar's ghost/compact look by hand.
                         .content(caption_exempt(
                             Button::new("ui-size")
                                 .ghost()
@@ -722,8 +555,6 @@ impl Render for TitleBarView {
                             Button::new("toggle-theme")
                                 .icon(if dark { IconName::Sun } else { IconName::Moon })
                                 .tooltip(tr("title_bar.toggle_theme"))
-                                // Out of the Windows caption hit-test, like
-                                // "toggle-sidebar".
                                 .occlude()
                                 .on_click(Self::toggle_theme),
                         ),
@@ -732,24 +563,56 @@ impl Render for TitleBarView {
     }
 }
 
-/// Keeps a dropdown trigger out of the Windows caption hit-test (see
-/// "toggle-sidebar") without breaking it. The occluding hitbox goes on a
-/// wrapper rather than on the trigger button: on the button it hides the
-/// popover's own trigger area, which sits behind the button and opens the
-/// menu on mouse-down, so the menu never opened.
+/// Occlude wrapper keeping dropdown triggers out of the Windows caption hit-test.
 fn caption_exempt(dropdown: impl IntoElement) -> impl IntoElement {
     div().occlude().child(dropdown)
 }
 
-/// Form row: a muted label above the control.
-fn labeled_field(label: &'static str, control: AnyElement, cx: &App) -> impl IntoElement {
+fn path_browse_row(
+    input: &Entity<InputState>,
+    btn_id: &'static str,
+    directories: bool,
+    prompt: &'static str,
+) -> impl IntoElement {
+    let browse_input = input.clone();
+    h_flex()
+        .w_full()
+        .gap_2()
+        .items_center()
+        .child(div().flex_1().min_w_0().child(Input::new(input)))
+        .child(
+            Button::new(btn_id)
+                .outline()
+                .label(tr("dialog.open_source.browse"))
+                .on_click(move |_: &ClickEvent, window: &mut Window, cx: &mut App| {
+                    let rx = cx.prompt_for_paths(PathPromptOptions {
+                        files: true,
+                        directories,
+                        multiple: false,
+                        prompt: Some(tr(prompt).into()),
+                    });
+                    let input = browse_input.clone();
+                    window
+                        .spawn(cx, async move |cx| {
+                            if let Ok(Ok(Some(paths))) = rx.await {
+                                if let Some(path) = paths.first() {
+                                    let value = path.to_string_lossy().to_string();
+                                    input
+                                        .update_in(cx, |s, window, cx| {
+                                            s.set_value(value, window, cx)
+                                        })
+                                        .ok();
+                                }
+                            }
+                        })
+                        .detach();
+                }),
+        )
+}
+
+fn labeled_field(label_key: &'static str, control: impl IntoElement, cx: &App) -> impl IntoElement {
     v_flex()
         .gap_1()
-        .child(
-            div()
-                .text_xs()
-                .text_color(cx.theme().muted_foreground)
-                .child(label),
-        )
+        .child(crate::ui::muted_xs(tr(label_key), cx))
         .child(control)
 }

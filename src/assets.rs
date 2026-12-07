@@ -1,15 +1,5 @@
-//! The asset source the application registers.
-//!
-//! The component library's default bundle holds only the icons its own
-//! components draw. An icon outside it is still a valid `IconName` — the
-//! enum covers the whole catalog — so it compiles, renders blank and logs
-//! "could not find asset" on every frame. The icons DuckLocal draws beyond
-//! the defaults are embedded here, one by one, rather than the whole catalog
-//! (`AllAssets`): the release build is optimized for size, and a thousand
-//! unused SVGs are not free.
-//!
-//! Adding an icon from outside the default bundle means adding it to
-//! `ExtraIcons` too; `every_icon_the_app_draws_is_served` checks that.
+//! Application asset source: default gpui-kit icons, selectively embedded extra icons,
+//! mascot poses, and agent avatars (`every_icon_the_app_draws_is_served` verifies coverage).
 
 use std::borrow::Cow;
 
@@ -39,33 +29,19 @@ icon_assets!(
     ]
 );
 
-/// The marks drawn as an agent's avatar (see `ui::agent_avatar` and
-/// `assets/agents/README.md`). Served at `agents/<name>.svg`.
-const AGENT_MARKS: &[(&str, &[u8])] = &[
-    (
-        "agents/claude.svg",
-        include_bytes!("../assets/agents/claude.svg"),
-    ),
-    (
-        "agents/openai.svg",
-        include_bytes!("../assets/agents/openai.svg"),
-    ),
-    (
-        "agents/deepseek.svg",
-        include_bytes!("../assets/agents/deepseek.svg"),
-    ),
-    (
-        "agents/gemini.svg",
-        include_bytes!("../assets/agents/gemini.svg"),
-    ),
-    (
-        "agents/cursor.svg",
-        include_bytes!("../assets/agents/cursor.svg"),
-    ),
-];
+macro_rules! agent_marks {
+    ($($name:literal),* $(,)?) => {
+        const AGENT_MARKS: &[(&str, &[u8])] = &[$(
+            (
+                concat!("agents/", $name, ".svg"),
+                include_bytes!(concat!("../assets/agents/", $name, ".svg")),
+            ),
+        )*];
+    };
+}
 
-/// The guide's duck, one pose per step, each with a `-dark` twin carrying a
-/// light halo (see `scripts/make-mascots.py`). Served at `mascot/<name>.png`.
+agent_marks!("claude", "openai", "deepseek", "gemini", "cursor");
+
 macro_rules! mascots {
     ($($name:literal),* $(,)?) => {
         const MASCOTS: &[(&str, &[u8])] = &[$(
@@ -90,17 +66,15 @@ mascots!(
     "duck-celebrate",
 );
 
-/// The default component bundle, plus [`ExtraIcons`], the mascots and the
-/// agent marks.
+fn bundled_assets() -> impl Iterator<Item = &'static (&'static str, &'static [u8])> {
+    MASCOTS.iter().chain(AGENT_MARKS)
+}
+
 pub struct AppAssets;
 
 impl AssetSource for AppAssets {
     fn load(&self, path: &str) -> Result<Option<Cow<'static, [u8]>>> {
-        if let Some((_, bytes)) = MASCOTS
-            .iter()
-            .chain(AGENT_MARKS)
-            .find(|(name, _)| *name == path)
-        {
+        if let Some((_, bytes)) = bundled_assets().find(|(name, _)| *name == path) {
             return Ok(Some(Cow::Borrowed(bytes)));
         }
         match ExtraIcons.load(path)? {
@@ -113,9 +87,7 @@ impl AssetSource for AppAssets {
         let mut paths = Assets.list(path)?;
         paths.extend(ExtraIcons.list(path)?);
         paths.extend(
-            MASCOTS
-                .iter()
-                .chain(AGENT_MARKS)
+            bundled_assets()
                 .filter(|(name, _)| name.starts_with(path))
                 .map(|(name, _)| SharedString::from(*name)),
         );

@@ -1,19 +1,11 @@
-//! Watching a `.dash` file for edits made outside the window.
-//!
-//! A file stamp polled on a GPUI timer, with a debounce so a save that
-//! rewrites the file several times at once is one reload rather than several.
+//! File-stamp polling and debounce for detecting external `.dash` edits.
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
 
-/// How often the file is stamped.
 pub const POLL_INTERVAL: Duration = Duration::from_millis(250);
-
-/// How long the file has to sit still before a change is acted on. An editor
-/// that writes through a rename lands inside one window.
 pub const DEBOUNCE: Duration = Duration::from_millis(200);
 
-/// One file's size and modification time.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FileStamp {
     pub path: PathBuf,
@@ -22,23 +14,17 @@ pub struct FileStamp {
 }
 
 impl FileStamp {
-    /// Stamp one file. A missing or unreadable file stamps as `len` zero and
-    /// no mtime, so it appearing later is a change like any other.
     pub fn capture(path: &Path) -> Self {
-        let metadata = std::fs::metadata(path).ok();
+        let meta = std::fs::metadata(path).ok();
         Self {
             path: path.to_path_buf(),
-            len: metadata.as_ref().map(|data| data.len()).unwrap_or(0),
-            modified: metadata.and_then(|data| data.modified().ok()),
+            len: meta.as_ref().map_or(0, |d| d.len()),
+            modified: meta.and_then(|d| d.modified().ok()),
         }
     }
 }
 
-/// Turns a stream of "did the stamp change" answers into one reload.
-///
-/// Reports `true` once the file has been unchanged for [`DEBOUNCE`] since the
-/// last change, and never twice for one burst: a first change is the burst, so
-/// nothing fires until the stamp comes back the same twice.
+/// Fires `true` once a file has remained unchanged for [`DEBOUNCE`] after a change burst.
 #[derive(Debug, Default)]
 pub struct Debounce {
     changed_at: Option<Instant>,
@@ -49,7 +35,6 @@ impl Debounce {
         Self::default()
     }
 
-    /// `changed` is this poll's answer. `true` means "reload now".
     pub fn observe(&mut self, now: Instant, changed: bool) -> bool {
         if changed {
             self.changed_at = Some(now);

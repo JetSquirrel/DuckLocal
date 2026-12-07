@@ -3,6 +3,7 @@
 //! Parquet export dialog.
 
 use std::rc::Rc;
+use std::sync::Arc;
 
 use gpui_kit::component::alert::Alert;
 use gpui_kit::component::button::{Button, ButtonVariants};
@@ -21,6 +22,9 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
+
+mod inspect;
+use inspect::{CellDetails, ResultOrderChanged};
 
 use crate::i18n::{tr, trf};
 use crate::query::{
@@ -60,7 +64,7 @@ enum Grouped {
 enum ResultView {
     Empty,
     Running,
-    Rows(Rc<QueryResult>),
+    Rows(Arc<QueryResult>),
     Affected {
         count: u64,
         elapsed_ms: u128,
@@ -75,7 +79,7 @@ enum ResultView {
 
 /// What one statement of a run script left to show.
 enum Shown {
-    Rows(Rc<QueryResult>),
+    Rows(Arc<QueryResult>),
     Affected { count: u64, elapsed_ms: u128 },
     Failed(String),
 }
@@ -96,9 +100,6 @@ const STEP_LABEL_CHARS: usize = 36;
 const INDEX_COLUMN_HEADER: &str = "#";
 /// How many leading columns sit in front of the data columns.
 const LEADING_COLUMNS: usize = 1;
-/// Per-cell ElementIds (the hover target and the copy button) are built as `row * MAX_ID_COLUMNS +
-/// col`, so a result set is assumed to never exceed this many columns.
-const MAX_ID_COLUMNS: usize = 10_000;
 /// Room the per-cell copy button takes beside the text; every cell reserves
 /// it, hovered or not, so a fitted column must leave space for it.
 const COPY_BUTTON_WIDTH: f32 = 24.;
@@ -202,37 +203,126 @@ fn filter_row_indices(rows: &[Vec<String>], filter: &str) -> Option<Vec<usize>> 
     if needle.is_empty() {
         return None;
     }
-    let needle_is_ascii = needle.is_ascii();
+    let matcher = FilterMatcher::new(&needle);
     Some(
         rows.iter()
             .enumerate()
-            .filter_map(|(ix, row)| {
-                row.iter()
-                    .any(|cell| cell_matches(cell, &needle, needle_is_ascii))
-                    .then_some(ix)
-            })
+            .filter_map(|(ix, row)| row.iter().any(|cell| matcher.matches(cell)).then_some(ix))
             .collect(),
     )
 }
 
-/// Case-insensitive substring test against an already-lowercased needle.
+/// Pre-analyzed case-insensitive substring matcher against a lowercased needle.
 ///
-/// The ASCII path allocates nothing, which matters because this runs once per
-/// cell of the whole result set every time the filter changes. Unicode
-/// lowercasing of ASCII is plain ASCII lowercasing, so the two paths agree;
-/// anything non-ASCII on either side takes the allocating fallback so that
-/// case folding stays correct.
-fn cell_matches(cell: &str, needle_lower: &str, needle_is_ascii: bool) -> bool {
-    if needle_is_ascii && cell.is_ascii() {
-        let haystack = cell.as_bytes();
-        let needle = needle_lower.as_bytes();
-        haystack.len() >= needle.len()
-            && haystack
-                .windows(needle.len())
-                .any(|window| window.eq_ignore_ascii_case(needle))
-    } else {
-        cell.to_lowercase().contains(needle_lower)
+/// Avoids per-cell `to_lowercase()` allocations for ASCII needles (even on
+/// Unicode cells, except the two non-ASCII code points `İ`/`K` that lowercase
+/// to ASCII `i`/`k`) and for caseless CJK/symbol needles.
+struct FilterMatcher<'a> {
+    needle: &'a str,
+    mode: MatchMode,
+}
+
+enum MatchMode {
+    /// Needle is strictly case-invariant under `to_lowercase()` (digits, ASCII
+    /// punctuation/symbols, or CJK Unified Ideographs): plain substring search.
+    Direct,
+    /// Needle is ASCII with at least one letter. `check_unicode_ik` is true
+    /// iff needle contains `'i'` or `'k'` (the only ASCII letters reachable
+    /// from non-ASCII `char::to_lowercase()` via U+0130 `İ` / U+212A `K`).
+    AsciiCi {
+        first_lo: u8,
+        first_hi: u8,
+        check_unicode_ik: bool,
+    },
+    /// General Unicode fallback for needles with cased non-ASCII letters.
+    UnicodeFallback,
+}
+
+impl<'a> FilterMatcher<'a> {
+    fn new(needle_lower: &'a str) -> Self {
+        let mode = if needle_lower.is_ascii() {
+            let bytes = needle_lower.as_bytes();
+            if !bytes.iter().any(u8::is_ascii_alphabetic) {
+                MatchMode::Direct
+            } else {
+                let first_lo = bytes[0];
+                let first_hi = first_lo.to_ascii_uppercase();
+                let check_unicode_ik = bytes.iter().any(|&b| b == b'i' || b == b'k');
+                MatchMode::AsciiCi {
+                    first_lo,
+                    first_hi,
+                    check_unicode_ik,
+                }
+            }
+        } else if needle_lower.chars().all(|c| {
+            (c.is_ascii() && !c.is_ascii_alphabetic()) || ('\u{4E00}'..='\u{9FFF}').contains(&c)
+        }) {
+            MatchMode::Direct
+        } else {
+            MatchMode::UnicodeFallback
+        };
+        Self {
+            needle: needle_lower,
+            mode,
+        }
     }
+
+    #[inline]
+    fn matches(&self, cell: &str) -> bool {
+        match self.mode {
+            MatchMode::Direct => cell.contains(self.needle),
+            MatchMode::AsciiCi {
+                first_lo,
+                first_hi,
+                check_unicode_ik,
+            } => {
+                let hay = cell.as_bytes();
+                let ndl = self.needle.as_bytes();
+                let nlen = ndl.len();
+                if hay.len() >= nlen {
+                    let last = hay.len() - nlen;
+                    let mut i = 0;
+                    if first_lo == first_hi {
+                        while i <= last {
+                            if hay[i] == first_lo
+                                && hay[i + 1..i + nlen].eq_ignore_ascii_case(&ndl[1..])
+                            {
+                                return true;
+                            }
+                            i += 1;
+                        }
+                    } else {
+                        while i <= last {
+                            let b = hay[i];
+                            if (b == first_lo || b == first_hi)
+                                && hay[i + 1..i + nlen].eq_ignore_ascii_case(&ndl[1..])
+                            {
+                                return true;
+                            }
+                            i += 1;
+                        }
+                    }
+                }
+                if check_unicode_ik
+                    && !cell.is_ascii()
+                    && (cell.contains('\u{0130}') || cell.contains('\u{212A}'))
+                {
+                    return cell.to_lowercase().contains(self.needle);
+                }
+                false
+            }
+            MatchMode::UnicodeFallback => cell.to_lowercase().contains(self.needle),
+        }
+    }
+}
+
+/// Case-insensitive substring test against an already-lowercased needle.
+/// Preserved for `inspect.rs` and other callers.
+fn cell_matches(cell: &str, needle_lower: &str, _needle_is_ascii: bool) -> bool {
+    if needle_lower.is_empty() {
+        return true;
+    }
+    FilterMatcher::new(needle_lower).matches(cell)
 }
 
 /// Test-only accessor for the perf probe harness.
@@ -245,38 +335,139 @@ pub fn filter_row_indices_probe(rows: &[Vec<String>], filter: &str) -> Option<Ve
 /// column, as text otherwise — ISO dates and times sort right as text. NULL
 /// sorts last either way, and equal cells keep the query's order.
 pub(crate) fn sorted_rows(result: &QueryResult, col: usize, sort: ColumnSort) -> Vec<usize> {
-    let mut order: Vec<usize> = (0..result.rows.len()).collect();
     if sort == ColumnSort::Default {
-        return order;
+        return (0..result.rows.len()).collect();
     }
-    let cell = |row: usize| {
-        result
-            .rows
-            .get(row)
-            .and_then(|r| r.get(col))
-            .map(String::as_str)
-            .filter(|cell| *cell != "NULL")
-    };
+    sort_row_indices(
+        result,
+        &(0..result.rows.len()).collect::<Vec<_>>(),
+        col,
+        sort,
+    )
+}
+
+/// Sort `indices` (ascending source row indices) by column `col`, pre-extracting
+/// sort keys once (Schwartzian transform) and separating NULLs to the end.
+fn sort_row_indices(
+    result: &QueryResult,
+    indices: &[usize],
+    col: usize,
+    sort: ColumnSort,
+) -> Vec<usize> {
     let numeric = result
         .columns
         .get(col)
         .is_some_and(|c| c.kind == ColumnKind::Numeric);
-    let compare = |a: &str, b: &str| {
-        if numeric {
-            if let (Some(a), Some(b)) = (parse_number(a), parse_number(b)) {
-                return a.total_cmp(&b);
+    let descending = sort == ColumnSort::Descending;
+    let rows = &result.rows;
+
+    if numeric {
+        let mut valid: Vec<(f64, usize)> = Vec::with_capacity(indices.len());
+        let mut nulls: Vec<usize> = Vec::new();
+        let mut has_non_numeric = false;
+        for &row_ix in indices {
+            match rows
+                .get(row_ix)
+                .and_then(|r| r.get(col))
+                .map(String::as_str)
+                .filter(|c| *c != "NULL")
+            {
+                Some(cell) => match parse_number(cell) {
+                    Some(n) => valid.push((n, row_ix)),
+                    None => {
+                        has_non_numeric = true;
+                        break;
+                    }
+                },
+                None => nulls.push(row_ix),
             }
         }
-        a.cmp(b)
-    };
-    let descending = sort == ColumnSort::Descending;
-    order.sort_by(|&a, &b| match (cell(a), cell(b)) {
-        (Some(a), Some(b)) if descending => compare(b, a),
-        (Some(a), Some(b)) => compare(a, b),
-        (Some(_), None) => std::cmp::Ordering::Less,
-        (None, Some(_)) => std::cmp::Ordering::Greater,
-        (None, None) => std::cmp::Ordering::Equal,
-    });
+        if !has_non_numeric {
+            if descending {
+                valid.sort_unstable_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+            } else {
+                valid.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+            }
+            let mut order = Vec::with_capacity(indices.len());
+            order.extend(valid.into_iter().map(|(_, ix)| ix));
+            order.extend(nulls);
+            return order;
+        }
+        // Mixed numeric + non-numeric (including `±inf`/`NaN`): use a strictly
+        // total order (`Num < Text < NULL`) so driftsort can never panic and
+        // `-inf < finite < +inf < NaN` sorts naturally.
+        let parse_ext = |cell: &str| -> Option<f64> {
+            parse_number(cell).or_else(|| {
+                let trimmed = cell.trim();
+                if trimmed.eq_ignore_ascii_case("-inf") || trimmed.eq_ignore_ascii_case("-infinity")
+                {
+                    Some(f64::NEG_INFINITY)
+                } else if trimmed.eq_ignore_ascii_case("inf")
+                    || trimmed.eq_ignore_ascii_case("+inf")
+                    || trimmed.eq_ignore_ascii_case("infinity")
+                    || trimmed.eq_ignore_ascii_case("+infinity")
+                {
+                    Some(f64::INFINITY)
+                } else if trimmed.eq_ignore_ascii_case("nan") {
+                    Some(f64::NAN)
+                } else {
+                    None
+                }
+            })
+        };
+        let mut keys: Vec<(usize, Option<&str>, Option<f64>)> = indices
+            .iter()
+            .map(|&row_ix| {
+                let cell = rows
+                    .get(row_ix)
+                    .and_then(|r| r.get(col))
+                    .map(String::as_str)
+                    .filter(|c| *c != "NULL");
+                (row_ix, cell, cell.and_then(parse_ext))
+            })
+            .collect();
+        keys.sort_by(|a, b| match (a.1, b.1) {
+            (Some(sa), Some(sb)) => {
+                let ord = match (a.2, b.2) {
+                    (Some(na), Some(nb)) => na.total_cmp(&nb),
+                    (Some(_), None) => std::cmp::Ordering::Less,
+                    (None, Some(_)) => std::cmp::Ordering::Greater,
+                    (None, None) => sa.cmp(sb),
+                };
+                if descending {
+                    ord.reverse()
+                } else {
+                    ord
+                }
+            }
+            (Some(_), None) => std::cmp::Ordering::Less,
+            (None, Some(_)) => std::cmp::Ordering::Greater,
+            (None, None) => std::cmp::Ordering::Equal,
+        });
+        return keys.into_iter().map(|(ix, _, _)| ix).collect();
+    }
+
+    let mut valid: Vec<(&str, usize)> = Vec::with_capacity(indices.len());
+    let mut nulls: Vec<usize> = Vec::new();
+    for &row_ix in indices {
+        match rows
+            .get(row_ix)
+            .and_then(|r| r.get(col))
+            .map(String::as_str)
+            .filter(|c| *c != "NULL")
+        {
+            Some(cell) => valid.push((cell, row_ix)),
+            None => nulls.push(row_ix),
+        }
+    }
+    if descending {
+        valid.sort_unstable_by(|a, b| b.0.cmp(a.0).then_with(|| a.1.cmp(&b.1)));
+    } else {
+        valid.sort_unstable_by(|a, b| a.0.cmp(b.0).then_with(|| a.1.cmp(&b.1)));
+    }
+    let mut order = Vec::with_capacity(indices.len());
+    order.extend(valid.into_iter().map(|(_, ix)| ix));
+    order.extend(nulls);
     order
 }
 
@@ -288,7 +479,7 @@ pub struct ResultTableDelegate {
     columns: Vec<Column>,
     /// The result set, shared with the owning panel rather than copied — a
     /// full row set can be hundreds of megabytes. Filtering never mutates it.
-    result: Option<Rc<QueryResult>>,
+    result: Option<Arc<QueryResult>>,
     filter: String,
     /// Visible row -> source row. `None` = unfiltered (identity mapping).
     filtered: Option<Vec<usize>>,
@@ -300,6 +491,8 @@ pub struct ResultTableDelegate {
     /// The (visible row, column) under the pointer: the one cell that gets a
     /// copy button. See `render_td`.
     hovered: Option<(usize, usize)>,
+    /// Matching (visible row, data column) pairs in display order.
+    hits: Vec<(usize, usize)>,
 }
 
 impl ResultTableDelegate {
@@ -312,6 +505,7 @@ impl ResultTableDelegate {
             sort: None,
             sorted: None,
             hovered: None,
+            hits: Vec::new(),
         }
     }
 
@@ -324,7 +518,7 @@ impl ResultTableDelegate {
         spec
     }
 
-    pub(crate) fn set_result(&mut self, result: Rc<QueryResult>) {
+    pub(crate) fn set_result(&mut self, result: Arc<QueryResult>) {
         let mut columns = Vec::with_capacity(result.columns.len() + LEADING_COLUMNS);
         columns.push(Self::index_column());
         columns.extend(result.columns.iter().enumerate().map(|(ix, column)| {
@@ -360,22 +554,16 @@ impl ResultTableDelegate {
         self.resort();
     }
 
-    /// Lays the visible rows out in the sort's order. The sort runs over every
-    /// row and the filter then keeps its own, so a filter changed under a
-    /// sort needs no second sort.
+    /// Lays the visible rows out in the sort's order. When a filter is active,
+    /// sorts only the kept rows directly (which are already in ascending source
+    /// order, so stable ordering is identical to sorting the full table first).
     fn resort(&mut self) {
+        self.hits.clear();
         self.sorted = match (&self.result, self.sort) {
             (Some(result), Some((col, sort))) if sort != ColumnSort::Default => {
-                let order = sorted_rows(result, col, sort);
                 Some(match &self.filtered {
-                    Some(kept) => {
-                        let mut keep = vec![false; result.rows.len()];
-                        for &row in kept {
-                            keep[row] = true;
-                        }
-                        order.into_iter().filter(|&row| keep[row]).collect()
-                    }
-                    None => order,
+                    Some(kept) => sort_row_indices(result, kept, col, sort),
+                    None => sorted_rows(result, col, sort),
                 })
             }
             _ => None,
@@ -428,10 +616,6 @@ impl ResultTableDelegate {
             .unwrap_or_else(|| self.rows().len())
     }
 
-    fn total_count(&self) -> usize {
-        self.rows().len()
-    }
-
     fn is_filtered(&self) -> bool {
         self.filtered.is_some()
     }
@@ -446,6 +630,23 @@ impl TableDelegate for ResultTableDelegate {
         self.visible_count()
     }
 
+    fn render_empty(
+        &mut self,
+        _: &mut Window,
+        cx: &mut Context<TableState<Self>>,
+    ) -> impl IntoElement {
+        h_flex()
+            .size_full()
+            .justify_center()
+            .text_sm()
+            .text_color(cx.theme().muted_foreground)
+            .child(tr(if self.rows().is_empty() {
+                "results.empty.no_rows"
+            } else {
+                "results.filter.no_matches"
+            }))
+    }
+
     fn column(&self, col_ix: usize, _: &App) -> Column {
         self.columns[col_ix].clone()
     }
@@ -455,7 +656,7 @@ impl TableDelegate for ResultTableDelegate {
         col_ix: usize,
         sort: ColumnSort,
         _window: &mut Window,
-        _cx: &mut Context<TableState<Self>>,
+        cx: &mut Context<TableState<Self>>,
     ) {
         // The columns keep the arrows too: a filter refreshes the table,
         // which reads its columns back from here.
@@ -472,6 +673,7 @@ impl TableDelegate for ResultTableDelegate {
         self.hovered = None;
         self.sort = Some((self.data_col(col_ix), sort));
         self.resort();
+        cx.emit(ResultOrderChanged);
     }
 
     /// The same menu a dashboard table has: the cell under the pointer, its
@@ -568,7 +770,9 @@ impl TableDelegate for ResultTableDelegate {
             .unwrap_or_default()
             .into();
         let is_null = text == "NULL";
-        let id = row_ix * MAX_ID_COLUMNS + col_ix;
+        let id = row_ix
+            .saturating_mul(self.columns.len().max(1))
+            .saturating_add(col_ix);
         let hovered = self.hovered == Some((row_ix, col_ix));
 
         // Only the hovered cell builds its copy button. A Button with its
@@ -577,6 +781,19 @@ impl TableDelegate for ResultTableDelegate {
         // draw, 3.9 ms without). The other cells keep the button's width so
         // nothing reflows when the pointer arrives.
         base.id(("cell", id))
+            // Use the table's normal keyboard selection and scroll behavior. Its
+            // built-in cell mouse mode also consumes right-clicks, preventing
+            // the existing row/cell/column copy menu from opening.
+            .on_click(cx.listener(move |table, _, _, cx| {
+                cx.stop_propagation();
+                table.set_selected_cell(row_ix, col_ix, cx);
+            }))
+            .when(
+                self.hits
+                    .binary_search(&(row_ix, self.data_col(col_ix)))
+                    .is_ok(),
+                |cell| cell.bg(cx.theme().warning.opacity(0.24)),
+            )
             .on_hover(cx.listener(move |table, hovering: &bool, _, cx| {
                 let delegate = table.delegate_mut();
                 if *hovering {
@@ -662,6 +879,10 @@ pub struct ResultsPanel {
     /// duplicate submissions are ignored until it finishes.
     exporting: bool,
     filter_input: Entity<InputState>,
+    details: Option<CellDetails>,
+    find_input: Entity<InputState>,
+    find_open: bool,
+    find_task: Option<Task<()>>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -730,21 +951,35 @@ impl ResultsPanel {
 
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let table = cx.new(|cx| TableState::new(ResultTableDelegate::new(), window, cx));
+        let selection = cx.subscribe_in(&table, window, Self::on_table_selection);
+        let ordering = cx.subscribe_in(
+            &table,
+            window,
+            |this, _, _: &ResultOrderChanged, window, cx| {
+                this.update_details(window, cx);
+                this.search(cx);
+            },
+        );
+        let find_input = cx.new(|cx| InputState::new(window, cx));
+        let find = cx.subscribe(&find_input, |this, _, event, cx| match event {
+            InputEvent::Change => this.search(cx),
+            InputEvent::PressEnter { shift, .. } => this.step_hit(*shift, cx),
+            _ => {}
+        });
         let filter_input =
             cx.new(|cx| InputState::new(window, cx).placeholder(tr("results.filter.placeholder")));
-        let subscription =
-            cx.subscribe_in(&filter_input, window, |this, state, event, window, cx| {
-                match event {
-                    InputEvent::PressEnter { .. } => this.apply_filter(cx),
-                    // The cleanable ✕ emits Change with an empty value — treat
-                    // that as clearing the filter so the button always works.
-                    InputEvent::Change if state.read(cx).value().trim().is_empty() => {
-                        this.apply_filter(cx)
-                    }
-                    _ => {}
+        let subscription = cx.subscribe_in(&filter_input, window, |this, state, event, _, cx| {
+            match event {
+                InputEvent::PressEnter { .. } => this.apply_filter(cx),
+                // The cleanable ✕ emits Change with an empty value — treat
+                // that as clearing the filter so the button always works.
+                InputEvent::Change if state.read(cx).value().trim().is_empty() => {
+                    this.apply_filter(cx)
                 }
-                let _ = window;
-            });
+                InputEvent::Change => cx.notify(),
+                _ => {}
+            }
+        });
         Self {
             view: ResultView::Empty,
             tab: ResultsTab::Table,
@@ -762,21 +997,32 @@ impl ResultsPanel {
             export_input: None,
             exporting: false,
             filter_input,
-            _subscriptions: vec![subscription],
+            details: None,
+            find_input,
+            find_open: false,
+            find_task: None,
+            _subscriptions: vec![subscription, selection, ordering, find],
         }
     }
 
     /// Push the filter text down to the delegate and re-render the table.
     fn apply_filter(&mut self, cx: &mut Context<Self>) {
         let filter = self.filter_input.read(cx).value().to_string();
+        if self.table.read(cx).delegate().filter == filter {
+            return;
+        }
         self.table.update(cx, |table, cx| {
+            table.clear_selection(cx);
             table.delegate_mut().set_filter(filter);
             table.refresh(cx);
         });
+        self.search(cx);
         cx.notify();
     }
 
     pub fn set_running(&mut self, cx: &mut Context<Self>) {
+        self.find_task = None;
+        self.details = None;
         self.view = ResultView::Running;
         self.overview = OverviewState::Idle;
         self.overview_request += 1;
@@ -851,9 +1097,15 @@ impl ResultsPanel {
         self.grouped = Grouped::Idle;
         self.overview = OverviewState::Idle;
         self.overview_request += 1;
+        self.details = None;
+        self.find_task = None;
+        self.find_open = false;
+        self.find_input
+            .update(cx, |input, cx| input.set_value("", window, cx));
         match shown {
             Shown::Rows(result) => {
                 self.table.update(cx, |table, cx| {
+                    table.clear_selection(cx);
                     table.delegate_mut().set_result(result.clone());
                     table.refresh(cx);
                 });
@@ -1294,31 +1546,28 @@ impl ResultsPanel {
         .detach();
     }
 
-    fn rows_count(&self) -> usize {
-        match &self.view {
-            ResultView::Rows(result) => result.row_count(),
-            _ => 0,
-        }
-    }
-
-    fn columns_count(&self) -> usize {
-        match &self.view {
-            ResultView::Rows(result) => result.columns.len(),
-            _ => 0,
-        }
-    }
-
     fn render_header(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
-        let has_rows = matches!(self.view, ResultView::Rows(_));
-        let summary = has_rows.then(|| {
-            trf(
-                "results.summary",
-                &[
-                    &self.rows_count().to_string(),
-                    &self.columns_count().to_string(),
-                ],
-            )
-        });
+        let summary = match &self.view {
+            ResultView::Rows(result) => {
+                let delegate = self.table.read(cx).delegate();
+                let total = format_thousands(result.row_count());
+                Some(if !delegate.is_filtered() {
+                    trf(
+                        "results.summary",
+                        &[&total, &result.columns.len().to_string()],
+                    )
+                } else if self.tab == ResultsTab::Table {
+                    trf(
+                        "results.filter.counts",
+                        &[&format_thousands(delegate.visible_count()), &total],
+                    )
+                } else {
+                    tr("results.filter.table_only").to_owned()
+                })
+            }
+            _ => None,
+        };
+        let has_rows = summary.is_some();
 
         // The tab bar is the whole header, so its own bottom line runs the
         // panel's width and the selected tab's underline sits on it; a border
@@ -1413,6 +1662,10 @@ impl ResultsPanel {
             ResultView::Rows(result) => {
                 let truncated = result.truncated;
                 v_flex()
+                    .key_context("ResultGrid")
+                    .on_action(cx.listener(|this, _: &super::FindResult, window, cx| {
+                        this.open_find(window, cx)
+                    }))
                     .size_full()
                     .when(truncated, |this| {
                         this.child(
@@ -1430,19 +1683,30 @@ impl ResultsPanel {
                         )
                     })
                     .child(
-                        div()
+                        h_flex()
                             .flex_1()
                             .min_h_0()
-                            .relative()
+                            .items_stretch()
                             .child(
-                                DataTable::new(&self.table)
-                                    .small()
-                                    .stripe(true)
-                                    .scrollbar_visible(true, false),
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .relative()
+                                    .child(
+                                        DataTable::new(&self.table)
+                                            .small()
+                                            .stripe(true)
+                                            .scrollbar_visible(true, false),
+                                    )
+                                    .child(horizontal_scrollbar(&self.table, cx)),
                             )
-                            .child(horizontal_scrollbar(&self.table, cx)),
+                            .children(self.render_details(cx)),
                     )
-                    .child(self.render_filter_bar(cx))
+                    .child(if self.find_open {
+                        self.render_find_bar(cx)
+                    } else {
+                        self.render_filter_bar(cx).into_any_element()
+                    })
                     .into_any_element()
             }
             ResultView::Affected { count, elapsed_ms } => v_flex()
@@ -1800,16 +2064,10 @@ impl ResultsPanel {
         ])
     }
 
-    /// Bottom bar of the table page: client-side filter input + match counts.
+    /// Show the apply action only while the draft differs from the displayed filter.
     fn render_filter_bar(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
-        let (visible, total, is_filtered) = {
-            let delegate = self.table.read(cx).delegate();
-            (
-                delegate.visible_count(),
-                delegate.total_count(),
-                delegate.is_filtered(),
-            )
-        };
+        let pending = self.filter_input.read(cx).value().trim()
+            != self.table.read(cx).delegate().filter.trim();
 
         h_flex()
             .w_full()
@@ -1825,22 +2083,53 @@ impl ResultsPanel {
                     .cleanable(true)
                     .small(),
             )
-            .when(is_filtered, |this| {
+            .when(pending, |this| {
                 this.child(
-                    div()
-                        .text_xs()
-                        .text_color(cx.theme().muted_foreground)
-                        .child(trf(
-                            "results.filter.counts",
-                            &[&visible.to_string(), &total.to_string()],
-                        )),
+                    Button::new("apply-table-filter")
+                        .small()
+                        .outline()
+                        .label(tr("results.filter.apply"))
+                        .on_click(cx.listener(|this, _, _, cx| this.apply_filter(cx))),
                 )
             })
+            .child(
+                Button::new("find-in-results")
+                    .small()
+                    .ghost()
+                    .icon(IconName::Search)
+                    .label(tr("results.find"))
+                    .on_click(cx.listener(|this, _, window, cx| this.open_find(window, cx))),
+            )
     }
 }
 
 impl Render for ResultsPanel {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self
+            .find_input
+            .read(cx)
+            .presentation()
+            .placeholder()
+            .as_ref()
+            != tr("results.find")
+        {
+            self.find_input.update(cx, |input, cx| {
+                input.set_placeholder(tr("results.find"), window, cx)
+            });
+        }
+        let placeholder = tr("results.filter.placeholder");
+        if self
+            .filter_input
+            .read(cx)
+            .presentation()
+            .placeholder()
+            .as_ref()
+            != placeholder
+        {
+            self.filter_input.update(cx, |input, cx| {
+                input.set_placeholder(placeholder, window, cx);
+            });
+        }
         v_flex()
             .relative()
             .size_full()
@@ -1859,7 +2148,7 @@ impl Render for ResultsPanel {
 
 fn shown_of(outcome: anyhow::Result<QueryOutcome>) -> Shown {
     match outcome {
-        Ok(QueryOutcome::Rows(result)) => Shown::Rows(Rc::new(result)),
+        Ok(QueryOutcome::Rows(result)) => Shown::Rows(Arc::new(result)),
         Ok(QueryOutcome::Affected { count, elapsed_ms }) => Shown::Affected { count, elapsed_ms },
         Err(e) => Shown::Failed(e.to_string()),
     }
@@ -2387,7 +2676,100 @@ mod tests {
     };
     use crate::query::{ColumnKind, ColumnMeta, QueryResult};
     use gpui_kit::component::table::ColumnSort;
-    use std::rc::Rc;
+    use std::sync::Arc;
+
+    #[test]
+    fn numeric_sort_orders_infinities_and_keeps_nulls_last() {
+        let result = QueryResult {
+            columns: vec![ColumnMeta {
+                name: "n".into(),
+                duck_type: "DOUBLE".into(),
+                kind: ColumnKind::Numeric,
+            }],
+            rows: ["10", "-inf", "NULL", "2", "inf", "-1"]
+                .into_iter()
+                .map(|n| vec![n.into()])
+                .collect(),
+            elapsed_ms: 0,
+            truncated: false,
+        };
+        assert_eq!(
+            super::sorted_rows(&result, 0, ColumnSort::Ascending),
+            [1, 5, 3, 0, 4, 2]
+        );
+        assert_eq!(
+            super::sorted_rows(&result, 0, ColumnSort::Descending),
+            [4, 0, 3, 5, 1, 2]
+        );
+    }
+
+    #[gpui_kit::test]
+    fn table_filter_can_be_applied_by_click_or_enter_and_cleared(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use gpui_kit::component::{Theme, ThemeMode};
+        use gpui_kit::test::TestWindowExt;
+        use gpui_kit::AppContext;
+
+        let (window, panel) = cx.update(|cx| {
+            gpui_kit::init(cx);
+            Theme::change(ThemeMode::Light, None, cx);
+            gpui_kit::open_window(Default::default(), cx, |window, cx| {
+                cx.new(|cx| super::ResultsPanel::new(window, cx))
+            })
+            .unwrap()
+        });
+        let rows = |cx: &gpui_kit::App| panel.read(cx).table.read(cx).delegate().visible_count();
+        cx.update_window(window, |_, window, cx| {
+            let result = QueryResult {
+                columns: vec![ColumnMeta {
+                    name: "channel".into(),
+                    duck_type: "VARCHAR".into(),
+                    kind: ColumnKind::Text,
+                }],
+                rows: vec![vec!["Mobile".into()], vec!["Web".into()]],
+                elapsed_ms: 0,
+                truncated: false,
+            };
+            panel.update(cx, |panel, cx| {
+                panel.show(
+                    &super::Shown::Rows(Arc::new(result)),
+                    "SELECT channel",
+                    window,
+                    cx,
+                );
+                panel
+                    .filter_input
+                    .update(cx, |input, cx| input.focus(window, cx));
+            });
+            window.render_frame(cx);
+            window.input("Web", cx);
+        })
+        .unwrap();
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(rows(cx), 2);
+            window.click("apply-table-filter", cx);
+            assert_eq!(rows(cx), 1);
+            window.render_frame(cx);
+            assert!(window.try_find("apply-table-filter").is_none());
+            panel
+                .read(cx)
+                .filter_input
+                .clone()
+                .update(cx, |input, cx| input.focus(window, cx));
+            window.press("end", cx);
+            window.input("x", cx);
+            window.press("enter", cx);
+        })
+        .unwrap();
+        cx.update_window(window, |_, window, cx| {
+            assert_eq!(rows(cx), 0);
+            window.click("clean", cx);
+        })
+        .unwrap();
+        cx.update(|cx| assert_eq!(rows(cx), 2));
+    }
 
     #[test]
     fn a_sorted_result_keeps_the_filter_and_a_new_result_drops_the_sort() {
@@ -2397,7 +2779,7 @@ mod tests {
             kind,
         };
         let result = || {
-            Rc::new(QueryResult {
+            Arc::new(QueryResult {
                 columns: vec![
                     column("name", ColumnKind::Text),
                     column("n", ColumnKind::Numeric),
@@ -2434,7 +2816,7 @@ mod tests {
             kind,
         };
         let mut table = ResultTableDelegate::new();
-        table.set_result(Rc::new(QueryResult {
+        table.set_result(Arc::new(QueryResult {
             columns: vec![
                 column("name", ColumnKind::Text),
                 column("n", ColumnKind::Numeric),

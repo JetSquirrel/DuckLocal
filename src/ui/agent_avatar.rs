@@ -1,14 +1,9 @@
-//! An agent's avatar: its maker's mark on its brand colour — Claude's on
-//! terracotta, OpenAI's on black — so a comment or a name in a dashboard's
-//! corner says at a glance which AI it was. An agent with no known mark gets
-//! its initial on the agent colour. The person gets a plain figure on a
-//! neutral ground, which no maker's colour can be mistaken for.
+//! Avatars for users and AI agents (brand mark when recognized, initial otherwise).
 
 use gpui_kit::assets::IconName as AssetIcon;
 use gpui_kit::component::{ActiveTheme, Icon};
 use gpui_kit::*;
 
-/// A maker whose mark DuckLocal carries.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Maker {
     Anthropic,
@@ -19,24 +14,22 @@ pub enum Maker {
 }
 
 impl Maker {
-    /// The maker an agent's name gives away — `Claude`, `Sonnet`, `Codex`,
-    /// `gpt-5`, `DeepSeek-V3` — or none.
     pub fn of(agent: &str) -> Option<Self> {
         let name = agent.to_ascii_lowercase();
-        let has = |words: &[&str]| words.iter().any(|word| name.contains(word));
-        if has(&["claude", "anthropic", "opus", "sonnet", "haiku", "fable"]) {
-            Some(Self::Anthropic)
-        } else if has(&["codex", "openai", "gpt", "chatgpt", "oai"]) {
-            Some(Self::OpenAi)
-        } else if has(&["deepseek"]) {
-            Some(Self::DeepSeek)
-        } else if has(&["gemini", "google"]) {
-            Some(Self::Google)
-        } else if has(&["cursor"]) {
-            Some(Self::Cursor)
-        } else {
-            None
-        }
+        const MAKERS: &[(Maker, &[&str])] = &[
+            (
+                Maker::Anthropic,
+                &["claude", "anthropic", "opus", "sonnet", "haiku", "fable"],
+            ),
+            (Maker::OpenAi, &["codex", "openai", "gpt", "chatgpt", "oai"]),
+            (Maker::DeepSeek, &["deepseek"]),
+            (Maker::Google, &["gemini", "google"]),
+            (Maker::Cursor, &["cursor"]),
+        ];
+        MAKERS
+            .iter()
+            .find(|(_, words)| words.iter().any(|w| name.contains(w)))
+            .map(|(maker, _)| *maker)
     }
 
     fn mark(self) -> &'static str {
@@ -49,22 +42,18 @@ impl Maker {
         }
     }
 
-    /// The mark's ground and the mark's own colour.
     fn colors(self, cx: &App) -> (Hsla, Hsla) {
         let white: Hsla = gpui_kit::white();
         match self {
             Self::Anthropic => (rgb(0xd97757).into(), white),
             Self::DeepSeek => (rgb(0x4d6bfe).into(), white),
             Self::Google => (rgb(0x3c7bf2).into(), white),
-            // Black marks, inverted on a dark theme so they never vanish
-            // into it.
             Self::OpenAi | Self::Cursor => (cx.theme().foreground, cx.theme().background),
         }
     }
 }
 
-/// The person's avatar, `size` across.
-pub fn person_avatar(size: Pixels, cx: &App) -> AnyElement {
+fn avatar_circle(size: Pixels) -> Div {
     div()
         .size(size)
         .flex_none()
@@ -72,6 +61,10 @@ pub fn person_avatar(size: Pixels, cx: &App) -> AnyElement {
         .flex()
         .items_center()
         .justify_center()
+}
+
+pub fn person_avatar(size: Pixels, cx: &App) -> AnyElement {
+    avatar_circle(size)
         .bg(cx.theme().muted)
         .border_1()
         .border_color(cx.theme().border)
@@ -83,15 +76,8 @@ pub fn person_avatar(size: Pixels, cx: &App) -> AnyElement {
         .into_any_element()
 }
 
-/// `agent`'s avatar, `size` across.
 pub fn agent_avatar(agent: &str, size: Pixels, cx: &App) -> AnyElement {
-    let circle = div()
-        .size(size)
-        .flex_none()
-        .rounded_full()
-        .flex()
-        .items_center()
-        .justify_center();
+    let circle = avatar_circle(size);
     match Maker::of(agent) {
         Some(maker) => {
             let (ground, ink) = maker.colors(cx);

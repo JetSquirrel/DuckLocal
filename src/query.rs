@@ -169,22 +169,25 @@ fn cli_value(value: ValueRef<'_>, zoned: bool) -> Result<serde_json::Value> {
         // The exact count, and beside it the same moment as ISO 8601 text
         // for a person or a script that only wants to read it.
         ValueRef::Date32(v) => tagged([
-            ("encoding", json!("date")),
-            ("unit", json!("Day")),
-            ("value", json!(v.to_string())),
-            ("iso", json!(format_date(v))),
+            ("encoding", serde_json::Value::String("date".into())),
+            ("unit", serde_json::Value::String("Day".into())),
+            ("value", serde_json::Value::String(format_i64(v as i64))),
+            ("iso", serde_json::Value::String(format_date(v))),
         ]),
         ValueRef::Timestamp(unit, v) => tagged([
-            ("encoding", json!("timestamp")),
-            ("unit", json!(unit_name(unit))),
-            ("value", json!(v.to_string())),
-            ("iso", json!(iso_timestamp(unit, v, zoned))),
+            ("encoding", serde_json::Value::String("timestamp".into())),
+            ("unit", serde_json::Value::String(unit_name(unit).into())),
+            ("value", serde_json::Value::String(format_i64(v))),
+            (
+                "iso",
+                serde_json::Value::String(iso_timestamp(unit, v, zoned)),
+            ),
         ]),
         ValueRef::Time64(unit, v) => tagged([
-            ("encoding", json!("time")),
-            ("unit", json!(unit_name(unit))),
-            ("value", json!(v.to_string())),
-            ("iso", json!(format_precise_time(unit_name(unit), v))),
+            ("encoding", serde_json::Value::String("time".into())),
+            ("unit", serde_json::Value::String(unit_name(unit).into())),
+            ("value", serde_json::Value::String(format_i64(v))),
+            ("iso", serde_json::Value::String(format_time(unit, v))),
         ]),
         ValueRef::Interval {
             months,
@@ -373,40 +376,163 @@ fn time_unit(name: &str) -> Option<TimeUnit> {
     }
 }
 
+/// Convert days since Unix epoch (`1970-01-01` = 0) to proleptic Gregorian
+/// `(year, month, day)` using Howard Hinnant's civil-from-days algorithm.
+#[inline]
+fn civil_from_days(days: i64) -> (i64, u32, u32) {
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let m = (if mp < 10 { mp + 3 } else { mp - 9 }) as u32;
+    (if m <= 2 { y + 1 } else { y }, m, d)
+}
+
+#[inline]
+fn write_u2(buf: &mut [u8], at: usize, v: u32) {
+    buf[at] = b'0' + (v / 10) as u8;
+    buf[at + 1] = b'0' + (v % 10) as u8;
+}
+
+#[inline]
+fn write_u4(buf: &mut [u8], at: usize, v: u32) {
+    buf[at] = b'0' + (v / 1000) as u8;
+    buf[at + 1] = b'0' + ((v / 100) % 10) as u8;
+    buf[at + 2] = b'0' + ((v / 10) % 10) as u8;
+    buf[at + 3] = b'0' + (v % 10) as u8;
+}
+
+/// Append trimmed `.fraction` digits into `buf[at..]` and return new length.
+#[inline]
+fn write_fraction(buf: &mut [u8], at: usize, nanos: u32) -> usize {
+    if nanos == 0 {
+        return at;
+    }
+    buf[at] = b'.';
+    let mut n = nanos;
+    let mut tmp = [0u8; 9];
+    for slot in tmp.iter_mut().rev() {
+        *slot = b'0' + (n % 10) as u8;
+        n /= 10;
+    }
+    let mut end = 9;
+    while end > 0 && tmp[end - 1] == b'0' {
+        end -= 1;
+    }
+    buf[at + 1..at + 1 + end].copy_from_slice(&tmp[..end]);
+    at + 1 + end
+}
+
+/// Format a timestamp into a stack buffer with separator `' '` or `'T'` and
+/// optional trailing `'Z'`. Single allocation for years `0..=9999`.
+fn format_timestamp_sep(unit: TimeUnit, value: i64, sep: u8, zoned: bool) -> String {
+    let (secs, nanos) = split_seconds(unit, value);
+    let days = secs.div_euclid(86_400);
+    // Days covering 0000-01-01..=9999-12-31 (exact match with chrono's range).
+    if (-719_528..=2_932_896).contains(&days) {
+        let (year, month, day) = civil_from_days(days);
+        if (0..=9999).contains(&year) {
+            let sod = secs.rem_euclid(86_400) as u32;
+            let mut buf = [0u8; 32];
+            write_u4(&mut buf, 0, year as u32);
+            buf[4] = b'-';
+            write_u2(&mut buf, 5, month);
+            buf[7] = b'-';
+            write_u2(&mut buf, 8, day);
+            buf[10] = sep;
+            write_u2(&mut buf, 11, sod / 3600);
+            buf[13] = b':';
+            write_u2(&mut buf, 14, (sod / 60) % 60);
+            buf[16] = b':';
+            write_u2(&mut buf, 17, sod % 60);
+            let mut len = write_fraction(&mut buf, 19, nanos);
+            if zoned {
+                buf[len] = b'Z';
+                len += 1;
+            }
+            // SAFETY: every written byte is ASCII.
+            return unsafe { std::str::from_utf8_unchecked(&buf[..len]) }.to_string();
+        }
+    }
+    let Some(moment) = chrono::DateTime::from_timestamp(secs, nanos) else {
+        return format_i64(value);
+    };
+    let pattern = if sep == b'T' {
+        "%Y-%m-%dT%H:%M:%S"
+    } else {
+        "%Y-%m-%d %H:%M:%S"
+    };
+    let mut text = fraction(
+        moment.format(pattern).to_string(),
+        moment.timestamp_subsec_nanos(),
+    );
+    if zoned {
+        text.push('Z');
+    }
+    text
+}
+
+/// Fast zero-`std::fmt` signed integer formatting into a stack buffer.
+#[inline]
+fn format_i64(value: i64) -> String {
+    let mut buf = [0u8; 20];
+    let neg = value < 0;
+    let mut n = value.unsigned_abs();
+    let mut i = buf.len();
+    loop {
+        i -= 1;
+        buf[i] = b'0' + (n % 10) as u8;
+        n /= 10;
+        if n == 0 {
+            break;
+        }
+    }
+    if neg {
+        i -= 1;
+        buf[i] = b'-';
+    }
+    // SAFETY: every written byte is ASCII.
+    unsafe { std::str::from_utf8_unchecked(&buf[i..]) }.to_string()
+}
+
+/// Fast zero-`std::fmt` unsigned integer formatting into a stack buffer.
+#[inline]
+fn format_u64(mut n: u64) -> String {
+    let mut buf = [0u8; 20];
+    let mut i = buf.len();
+    loop {
+        i -= 1;
+        buf[i] = b'0' + (n % 10) as u8;
+        n /= 10;
+        if n == 0 {
+            break;
+        }
+    }
+    // SAFETY: every written byte is ASCII.
+    unsafe { std::str::from_utf8_unchecked(&buf[i..]) }.to_string()
+}
+
 /// Seconds-resolution text with the fraction the value actually carries.
-///
-/// The grid shows whole seconds, because a column is a fixed width there. A
-/// document is not, and dropping the fraction would make two events in the
-/// same second read as one — so the fraction appears only when there is one.
 fn format_precise_timestamp(unit: &str, value: i64) -> String {
     let Some(unit) = time_unit(unit) else {
-        return value.to_string();
+        return format_i64(value);
     };
-    let Some(moment) = moment(unit, value) else {
-        return value.to_string();
-    };
-    let seconds = moment.format("%Y-%m-%d %H:%M:%S").to_string();
-    fraction(seconds, moment.timestamp_subsec_nanos())
+    format_timestamp_sep(unit, value, b' ', false)
 }
 
 /// A timestamp as ISO 8601: `2026-10-20T01:02:03.5`, with `Z` when it is a
 /// UTC instant. Out of chrono's range, the count itself.
 fn iso_timestamp(unit: TimeUnit, value: i64, zoned: bool) -> String {
-    let Some(moment) = moment(unit, value) else {
-        return value.to_string();
-    };
-    let seconds = moment.format("%Y-%m-%dT%H:%M:%S").to_string();
-    let text = fraction(seconds, moment.timestamp_subsec_nanos());
-    if zoned {
-        text + "Z"
-    } else {
-        text
-    }
+    format_timestamp_sep(unit, value, b'T', zoned)
 }
 
 fn format_precise_time(unit: &str, value: i64) -> String {
     let Some(unit) = time_unit(unit) else {
-        return value.to_string();
+        return format_i64(value);
     };
     format_time(unit, value)
 }
@@ -428,26 +554,20 @@ fn split_seconds(unit: TimeUnit, value: i64) -> (i64, u32) {
     )
 }
 
-fn moment(unit: TimeUnit, value: i64) -> Option<chrono::DateTime<chrono::Utc>> {
-    let (seconds, nanos) = split_seconds(unit, value);
-    chrono::DateTime::from_timestamp(seconds, nanos)
-}
-
 /// `.123` for 123 ms, `.123456789` for a nanosecond count: as many digits as
 /// the value has, as DuckDB prints it.
-fn fraction(prefix: String, nanos: u32) -> String {
+fn fraction(mut prefix: String, nanos: u32) -> String {
     if nanos == 0 {
         return prefix;
     }
-    let digits = format!("{nanos:09}");
-    format!("{prefix}.{}", digits.trim_end_matches('0'))
+    let mut buf = [0u8; 10];
+    let len = write_fraction(&mut buf, 0, nanos);
+    // SAFETY: every written byte is ASCII.
+    prefix.push_str(unsafe { std::str::from_utf8_unchecked(&buf[..len]) });
+    prefix
 }
 
 /// The result as a Markdown table — the format for a document stream.
-///
-/// Two things a table cannot say are said under it instead: that the result had
-/// no rows, and that it was cut short. A preview read as a complete answer is
-/// the mistake worth spending a line on.
 #[hotpath::measure]
 pub fn format_markdown(result: &CliResult) -> String {
     use std::fmt::Write as _;
@@ -455,13 +575,15 @@ pub fn format_markdown(result: &CliResult) -> String {
     if result.columns.is_empty() {
         return "_No columns were returned._\n".to_string();
     }
-    let mut out = String::new();
+    let est = result.columns.len() * (result.rows.len() * 14 + 24) + 64;
+    let mut out = String::with_capacity(est);
     for column in &result.columns {
-        let _ = write!(out, "| {} ", markdown_cell(&column.name));
+        out.push_str("| ");
+        write_markdown_str(&mut out, &column.name);
+        out.push(' ');
     }
     out.push_str("|\n");
     for column in &result.columns {
-        // Numbers right-aligned, so digits line up by place when rendered.
         out.push_str(if is_numeric_arrow(&column.arrow_type) {
             "| ---: "
         } else {
@@ -471,7 +593,9 @@ pub fn format_markdown(result: &CliResult) -> String {
     out.push_str("|\n");
     for row in &result.rows {
         for cell in row {
-            let _ = write!(out, "| {} ", markdown_cell(&plain_text(cell)));
+            out.push_str("| ");
+            write_markdown_plain(&mut out, cell);
+            out.push(' ');
         }
         out.push_str("|\n");
     }
@@ -501,24 +625,97 @@ fn is_numeric_arrow(name: &str) -> bool {
         .any(|prefix| name.starts_with(prefix))
 }
 
-/// A cell as one line of a table.
-///
-/// `|` is escaped because an unescaped one ends the cell early and shifts every
-/// column after it. A backslash is escaped only where it would otherwise be
-/// read as escaping the pipe, so `C:\Users` stays as written.
-fn markdown_cell(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut chars = text.chars().peekable();
-    while let Some(ch) = chars.next() {
-        match ch {
-            '\\' if chars.peek() == Some(&'|') => out.push_str("\\\\"),
-            '|' => out.push_str("\\|"),
-            '\n' => out.push_str("<br>"),
-            '\r' => {}
-            _ => out.push(ch),
+/// Write a Markdown-escaped cell directly into `out`, avoiding an intermediate
+/// `String` allocation per cell. Any run of `k` backslashes immediately before
+/// `|` is doubled so `|` stays escaped (`2k + 1` backslashes before `|`), while
+/// backslashes elsewhere (e.g. `C:\Users`) stay unchanged.
+fn write_markdown_str(out: &mut String, text: &str) {
+    let bytes = text.as_bytes();
+    if !bytes
+        .iter()
+        .any(|&b| matches!(b, b'|' | b'\\' | b'\n' | b'\r'))
+    {
+        out.push_str(text);
+        return;
+    }
+    let mut start = 0;
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' => {
+                let run_start = i;
+                while i < bytes.len() && bytes[i] == b'\\' {
+                    i += 1;
+                }
+                if bytes.get(i) == Some(&b'|') {
+                    out.push_str(&text[start..run_start]);
+                    for _ in 0..(i - run_start) * 2 {
+                        out.push('\\');
+                    }
+                    out.push_str("\\|");
+                    i += 1;
+                    start = i;
+                }
+            }
+            b'|' => {
+                out.push_str(&text[start..i]);
+                out.push_str("\\|");
+                i += 1;
+                start = i;
+            }
+            b'\n' => {
+                out.push_str(&text[start..i]);
+                out.push_str("<br>");
+                i += 1;
+                start = i;
+            }
+            b'\r' => {
+                out.push_str(&text[start..i]);
+                i += 1;
+                start = i;
+            }
+            _ => i += 1,
         }
     }
-    out
+    if start < bytes.len() {
+        out.push_str(&text[start..]);
+    }
+}
+
+/// Write a CLI JSON cell directly as Markdown text without allocating
+/// intermediate `plain_text` + `markdown_cell` strings on common scalar types.
+fn write_markdown_plain(out: &mut String, value: &serde_json::Value) {
+    use serde_json::Value as Json;
+    use std::fmt::Write as _;
+    match value {
+        Json::Null => out.push_str("NULL"),
+        Json::Bool(v) => out.push_str(if *v { "true" } else { "false" }),
+        Json::Number(v) => {
+            let _ = write!(out, "{v}");
+        }
+        Json::String(s) => write_markdown_str(out, s),
+        Json::Object(fields) => {
+            let enc = fields
+                .get("encoding")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default();
+            match enc {
+                "integer" | "decimal" | "float" => {
+                    let s = fields
+                        .get("value")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or_default();
+                    write_markdown_str(out, s);
+                }
+                "date" | "timestamp" | "time" => {
+                    // These produce pure ASCII without `|`, `\`, or newlines.
+                    out.push_str(&plain_encoded(fields));
+                }
+                _ => write_markdown_str(out, &plain_encoded(fields)),
+            }
+        }
+        Json::Array(_) => write_markdown_str(out, &plain_text(value)),
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1074,6 +1271,7 @@ fn returns_rows(sql: &str) -> bool {
             | "from"
             | "table"
             | "pivot"
+            | "unpivot"
             | "call"
     )
 }
@@ -1088,19 +1286,39 @@ pub fn is_subquery(sql: &str) -> bool {
     )
 }
 
-/// The statement's leading keyword, lowercased, leading line comments skipped.
+/// The statement's leading keyword, lowercased, skipping whitespace, `--` line
+/// comments, nested `/* ... */` block comments, and leading `(` wrappers.
 fn keyword_of(sql: &str) -> String {
-    let mut rest = sql.trim_start();
-    while let Some(after) = rest.strip_prefix("--") {
-        rest = after
-            .find('\n')
-            .map(|ix| after[ix + 1..].trim_start())
-            .unwrap_or("");
+    let bytes = sql.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i].is_ascii_whitespace() || bytes[i] == b'(' {
+            i += 1;
+        } else if bytes[i] == b'-' && bytes.get(i + 1) == Some(&b'-') {
+            i = sql[i..].find('\n').map_or(bytes.len(), |end| i + end + 1);
+        } else if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*') {
+            let mut depth = 1usize;
+            i += 2;
+            while i < bytes.len() && depth > 0 {
+                if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*') {
+                    depth += 1;
+                    i += 2;
+                } else if bytes[i] == b'*' && bytes.get(i + 1) == Some(&b'/') {
+                    depth -= 1;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+        } else {
+            break;
+        }
     }
-    rest.chars()
-        .take_while(|c| c.is_ascii_alphabetic())
-        .collect::<String>()
-        .to_lowercase()
+    let start = i;
+    while i < bytes.len() && bytes[i].is_ascii_alphabetic() {
+        i += 1;
+    }
+    sql[start..i].to_ascii_lowercase()
 }
 
 /// Keywords whose presence means the statement may have changed what the
@@ -1197,17 +1415,17 @@ fn classify(ty: &DataType) -> ColumnKind {
 pub fn value_ref_to_string(value: ValueRef<'_>) -> String {
     match value {
         ValueRef::Null => "NULL".to_string(),
-        ValueRef::Boolean(v) => v.to_string(),
-        ValueRef::TinyInt(v) => v.to_string(),
-        ValueRef::SmallInt(v) => v.to_string(),
-        ValueRef::Int(v) => v.to_string(),
-        ValueRef::BigInt(v) => v.to_string(),
+        ValueRef::Boolean(v) => (if v { "true" } else { "false" }).to_string(),
+        ValueRef::TinyInt(v) => format_i64(v as i64),
+        ValueRef::SmallInt(v) => format_i64(v as i64),
+        ValueRef::Int(v) => format_i64(v as i64),
+        ValueRef::BigInt(v) => format_i64(v),
         ValueRef::HugeInt(v) => v.to_string(),
         ValueRef::UHugeInt(v) => v.to_string(),
-        ValueRef::UTinyInt(v) => v.to_string(),
-        ValueRef::USmallInt(v) => v.to_string(),
-        ValueRef::UInt(v) => v.to_string(),
-        ValueRef::UBigInt(v) => v.to_string(),
+        ValueRef::UTinyInt(v) => format_u64(v as u64),
+        ValueRef::USmallInt(v) => format_u64(v as u64),
+        ValueRef::UInt(v) => format_u64(v as u64),
+        ValueRef::UBigInt(v) => format_u64(v),
         ValueRef::Float(v) => format_float(v as f64),
         ValueRef::Double(v) => format_float(v),
         ValueRef::Decimal(v) => v.to_string(),
@@ -1282,19 +1500,24 @@ pub fn value_to_string(value: &Value) -> String {
     }
 }
 
-// Dates and timestamps are written field by field rather than through
-// chrono's `format("%Y-…")`, which parses the pattern and allocates on every
-// call: one allocation per cell instead of three, a third of the time. Years
-// outside 0..=9999 keep chrono's rendering (a sign, more digits).
 fn format_date(days: i32) -> String {
-    use chrono::Datelike as _;
+    if (-719_528..=2_932_896).contains(&days) {
+        let (year, month, day) = civil_from_days(days as i64);
+        if (0..=9999).contains(&year) {
+            let mut buf = [0u8; 10];
+            write_u4(&mut buf, 0, year as u32);
+            buf[4] = b'-';
+            write_u2(&mut buf, 5, month);
+            buf[7] = b'-';
+            write_u2(&mut buf, 8, day);
+            // SAFETY: every written byte is ASCII.
+            return unsafe { std::str::from_utf8_unchecked(&buf) }.to_string();
+        }
+    }
     match days
         .checked_add(719_163)
         .and_then(chrono::NaiveDate::from_num_days_from_ce_opt)
     {
-        Some(d) if (0..=9999).contains(&d.year()) => {
-            format!("{:04}-{:02}-{:02}", d.year(), d.month(), d.day())
-        }
         Some(d) => d.format("%Y-%m-%d").to_string(),
         None => format!("{days} days"),
     }
@@ -1308,37 +1531,26 @@ fn format_float(v: f64) -> String {
     }
 }
 
-// A fraction of a second shows when there is one, as DuckDB prints it: a
-// cell is also what a dashboard filter compares against, and a timestamp cut
-// to whole seconds matched no row that had a fraction.
 fn format_timestamp(unit: TimeUnit, v: i64) -> String {
-    use chrono::{Datelike as _, Timelike as _};
-    match moment(unit, v) {
-        Some(t) if (0..=9999).contains(&t.year()) => fraction(
-            format!(
-                "{:04}-{:02}-{:02} {:02}:{:02}:{:02}",
-                t.year(),
-                t.month(),
-                t.day(),
-                t.hour(),
-                t.minute(),
-                t.second()
-            ),
-            t.timestamp_subsec_nanos(),
-        ),
-        Some(t) => fraction(
-            t.format("%Y-%m-%d %H:%M:%S").to_string(),
-            t.timestamp_subsec_nanos(),
-        ),
-        None => v.to_string(),
-    }
+    format_timestamp_sep(unit, v, b' ', false)
 }
 
 fn format_time(unit: TimeUnit, v: i64) -> String {
     let (secs, nanos) = split_seconds(unit, v);
     let h = secs.div_euclid(3600);
-    let m = secs.div_euclid(60) % 60;
-    let s = secs % 60;
+    let m = (secs.div_euclid(60).rem_euclid(60)) as u32;
+    let s = secs.rem_euclid(60) as u32;
+    if (0..=99).contains(&h) {
+        let mut buf = [0u8; 20];
+        write_u2(&mut buf, 0, h as u32);
+        buf[2] = b':';
+        write_u2(&mut buf, 3, m);
+        buf[5] = b':';
+        write_u2(&mut buf, 6, s);
+        let len = write_fraction(&mut buf, 8, nanos);
+        // SAFETY: every written byte is ASCII.
+        return unsafe { std::str::from_utf8_unchecked(&buf[..len]) }.to_string();
+    }
     fraction(format!("{h:02}:{m:02}:{s:02}"), nanos)
 }
 
@@ -2254,7 +2466,10 @@ mod tests {
         )
         .unwrap();
         let content = std::fs::read_to_string(&quoted_path).unwrap();
-        assert!(content.contains("a\n1") || content.contains("a\r\n1"), "{content:?}");
+        assert!(
+            content.contains("a\n1") || content.contains("a\r\n1"),
+            "{content:?}"
+        );
         std::fs::remove_file(&quoted_path).ok();
 
         for bad in [
@@ -2285,9 +2500,11 @@ mod tests {
             format!("{} days", i32::MAX - 719_162)
         );
         let conn = mem();
-        let QueryOutcome::Rows(result) =
-            run_of(&conn, "SELECT DATE 'infinity' AS pos, DATE '-infinity' AS neg").unwrap()
-        else {
+        let QueryOutcome::Rows(result) = run_of(
+            &conn,
+            "SELECT DATE 'infinity' AS pos, DATE '-infinity' AS neg",
+        )
+        .unwrap() else {
             panic!("expected rows");
         };
         assert_eq!(result.rows[0][0], format!("{} days", i32::MAX));

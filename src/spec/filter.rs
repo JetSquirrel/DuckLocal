@@ -1,72 +1,51 @@
-//! `filter` blocks: a click on one plot narrows the queries of the others.
-//!
-//! ```text
-//! filter "channel" {
-//!   plot   = plot.revenue_by_channel   // a click on a bar (or a table row) picks
-//!   column = channel                   // the value of this column; default: x
-//! }
-//! query "daily" {
-//!   sql = "SELECT date, sum(orders) FROM orders WHERE $channel GROUP BY 1"
-//! }
-//! ```
-//!
-//! `$channel` in a query's SQL is a predicate: `("channel" = 'Web')` while a
-//! value is picked, `TRUE` while none is — so a dashboard with nothing picked
-//! runs exactly the SQL it would without the filter. Several filters combine
-//! as the author writes them (`WHERE $channel AND $region`), and a query that
-//! names none is never re-run when a pick changes.
-//!
-//! The picking plot's own queries see `TRUE`: the filter narrows everything
-//! else, never the plot it is picked on — otherwise one click would collapse
-//! the bars to the one just clicked, and there would be nothing left to click
-//! next. This is the cross-filter of Mosaic and crossfilter.js.
-//!
-//! The picked value goes into the SQL as a string literal, quotes doubled, and
-//! DuckDB casts it to the column's type where it is compared; the column is a
-//! quoted identifier. Nothing the data holds can end the literal early, so
-//! the rewrite keeps a read-only query read-only — the read-only check runs
-//! on the SQL with every placeholder `TRUE`.
-//!
-//! Finding `$name` skips string literals, quoted identifiers, comments and
-//! dollar-quoted strings, so a `'$5'` in the data or a `$$ … $$` body is never
-//! mistaken for one.
+//! Cross-filter `$name` placeholder scanning and safe SQL predicate substitution.
 
 use std::collections::HashMap;
 use std::ops::Range;
 
-/// One `$name` in a query's SQL.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Placeholder {
     pub name: String,
-    /// Byte range of the whole `$name`, dollar included.
     pub range: Range<usize>,
 }
 
-/// A value picked on a plot, for the queries that name its filter.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Pick {
-    /// The column the predicate compares, as named on the filter.
     pub column: String,
-    /// The cell as the result grid shows it; `None` is a cell showing NULL.
     pub value: Option<String>,
 }
 
 impl Pick {
-    /// The predicate that stands in for the placeholder.
     pub(crate) fn predicate(&self) -> String {
-        let column = format!("\"{}\"", self.column.replace('"', "\"\""));
+        let col = format!("\"{}\"", self.column.replace('"', "\"\""));
         match &self.value {
-            // The grid shows SQL NULL and the text 'NULL' alike, so a cell
-            // showing NULL matches either; the cast keeps the comparison
-            // legal for a column that is not text.
-            None => format!("({column} IS NULL OR CAST({column} AS VARCHAR) = 'NULL')"),
-            Some(value) => format!("({column} = '{}')", value.replace('\'', "''")),
+            // Grid shows SQL NULL and literal 'NULL' alike; cast keeps non-text columns legal.
+            None => format!("({col} IS NULL OR CAST({col} AS VARCHAR) = 'NULL')"),
+            Some(value) => format!("({col} = '{}')", value.replace('\'', "''")),
         }
     }
 }
 
-/// Every `$name` outside strings, quoted identifiers and comments, in order.
-/// `$1`-style positional parameters are not names and are left alone.
+/// Skip a quoted SQL literal (`'...'`, `"..."`, or `E'...'` when `backslash` is true).
+fn skip_sql_quote(bytes: &[u8], mut i: usize, quote: u8, backslash: bool) -> usize {
+    while i < bytes.len() {
+        if backslash && bytes[i] == b'\\' {
+            i = (i + 2).min(bytes.len());
+            continue;
+        }
+        if bytes[i] == quote {
+            if bytes.get(i + 1) == Some(&quote) {
+                i += 2;
+                continue;
+            }
+            return i + 1;
+        }
+        i += 1;
+    }
+    i
+}
+
+/// Find every `$name` outside string literals, quoted identifiers, comments, and dollar-quoted strings.
 pub(crate) fn placeholders(sql: &str) -> Vec<Placeholder> {
     let bytes = sql.as_bytes();
     let mut found = Vec::new();
@@ -75,51 +54,18 @@ pub(crate) fn placeholders(sql: &str) -> Vec<Placeholder> {
     let is_word_char = |b: u8| ident(b) || b == b'$' || b >= 0x80;
     while i < bytes.len() {
         match bytes[i] {
-            // DuckDB / PostgreSQL escape string literal: `E'...'` or `e'...'`,
-            // where `\'`, `\\`, and `''` stay inside the literal. Only matches
-            // when `E`/`e` is not the tail of an identifier.
+            // DuckDB / PostgreSQL escape string `E'...'` / `e'...'` (not tail of an identifier).
             b'E' | b'e'
-                if bytes.get(i + 1) == Some(&b'\'')
-                    && (i == 0 || !is_word_char(bytes[i - 1])) =>
+                if bytes.get(i + 1) == Some(&b'\'') && (i == 0 || !is_word_char(bytes[i - 1])) =>
             {
-                i += 2;
-                while i < bytes.len() {
-                    if bytes[i] == b'\\' {
-                        i = (i + 2).min(bytes.len());
-                        continue;
-                    }
-                    if bytes[i] == b'\'' {
-                        if bytes.get(i + 1) == Some(&b'\'') {
-                            i += 2;
-                            continue;
-                        }
-                        i += 1;
-                        break;
-                    }
-                    i += 1;
-                }
+                i = skip_sql_quote(bytes, i + 2, b'\'', true);
             }
-            quote @ (b'\'' | b'"') => {
-                // A doubled quote inside is an escaped one; either way the
-                // scan resumes after the closing quote.
-                i += 1;
-                while i < bytes.len() {
-                    if bytes[i] == quote {
-                        if bytes.get(i + 1) == Some(&quote) {
-                            i += 2;
-                            continue;
-                        }
-                        i += 1;
-                        break;
-                    }
-                    i += 1;
-                }
-            }
+            quote @ (b'\'' | b'"') => i = skip_sql_quote(bytes, i + 1, quote, false),
             b'-' if bytes.get(i + 1) == Some(&b'-') => {
                 i = sql[i..].find('\n').map_or(bytes.len(), |end| i + end + 1);
             }
             b'/' if bytes.get(i + 1) == Some(&b'*') => {
-                // DuckDB / PostgreSQL block comments nest: `/* /* ... */ */`.
+                // DuckDB / PostgreSQL block comments nest.
                 let mut depth = 1usize;
                 i += 2;
                 while i < bytes.len() && depth > 0 {
@@ -140,14 +86,16 @@ pub(crate) fn placeholders(sql: &str) -> Vec<Placeholder> {
                 while end < bytes.len() && ident(bytes[end]) {
                     end += 1;
                 }
-                let tag = &sql[start..end];
-                if bytes.get(end) == Some(&b'$') {
-                    // `$$ … $$` or `$tag$ … $tag$`: a string; skip past its end.
-                    let close = format!("{tag}$");
+                let valid_tag = end == start + 1 || !bytes[start + 1].is_ascii_digit();
+                if bytes.get(end) == Some(&b'$') && valid_tag {
+                    let close = format!("{}$", &sql[start..end]);
                     i = sql[end + 1..]
                         .find(&close)
                         .map_or(bytes.len(), |at| end + 1 + at + close.len());
-                } else if end > start + 1 && !bytes[start + 1].is_ascii_digit() {
+                } else if end > start + 1
+                    && !bytes[start + 1].is_ascii_digit()
+                    && (start == 0 || !is_word_char(bytes[start - 1]))
+                {
                     found.push(Placeholder {
                         name: sql[start + 1..end].to_string(),
                         range: start..end,
@@ -163,25 +111,21 @@ pub(crate) fn placeholders(sql: &str) -> Vec<Placeholder> {
     found
 }
 
-/// `sql` with each `$name` replaced: by the picked value's predicate when
-/// `picks` has one for that name, by `TRUE` when it does not.
 pub(crate) fn apply(sql: &str, picks: &HashMap<String, Pick>) -> String {
     let mut out = String::with_capacity(sql.len());
     let mut last = 0;
-    for placeholder in placeholders(sql) {
-        out.push_str(&sql[last..placeholder.range.start]);
-        match picks.get(&placeholder.name) {
+    for ph in placeholders(sql) {
+        out.push_str(&sql[last..ph.range.start]);
+        match picks.get(&ph.name) {
             Some(pick) => out.push_str(&pick.predicate()),
             None => out.push_str("TRUE"),
         }
-        last = placeholder.range.end;
+        last = ph.range.end;
     }
     out.push_str(&sql[last..]);
     out
 }
 
-/// `sql` as it runs with nothing picked: every placeholder `TRUE`. What the
-/// read-only check and `check` judge.
 pub(crate) fn neutral(sql: &str) -> String {
     apply(sql, &HashMap::new())
 }
@@ -258,7 +202,10 @@ mod tests {
         // Attack payload: `$f` inside nested block comment must stay commented out.
         assert!(names("SELECT /* /* */ $f */ 1").is_empty());
         assert!(names("SELECT /* /* /* */ */ $f */ 1").is_empty());
-        assert_eq!(names("SELECT /* /* $no */ $still_no */ 1 WHERE $yes"), ["yes"]);
+        assert_eq!(
+            names("SELECT /* /* $no */ $still_no */ 1 WHERE $yes"),
+            ["yes"]
+        );
 
         // Applying a malicious pick must leave both payloads completely untouched.
         let mut picks = HashMap::new();
