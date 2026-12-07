@@ -364,6 +364,7 @@ pub struct Workspace {
     tabs: Vec<WorkspaceTab>,
     active: usize,
     next_tab_id: u64,
+    query_save_revision: std::sync::Arc<std::sync::atomic::AtomicU64>,
     running: bool,
     explaining: bool,
     profiling: bool,
@@ -404,6 +405,7 @@ impl Workspace {
             tabs: Vec::new(),
             active: 0,
             next_tab_id: 1,
+            query_save_revision: Default::default(),
             running: false,
             explaining: false,
             profiling: false,
@@ -453,9 +455,10 @@ impl Workspace {
         // reached yet.
         let on_quit = cx.on_app_quit(|this, cx| {
             let tabs = this.query_tabs_restored.then(|| this.query_tabs_state(cx));
+            let (revision, ticket) = this.next_query_save();
             async move {
                 if let Some(tabs) = tabs {
-                    crate::query_tabs::remember(&tabs);
+                    crate::query_tabs::remember(&tabs, &revision, ticket);
                 }
             }
         });
@@ -463,9 +466,18 @@ impl Workspace {
         this
     }
 
+    fn next_id(&mut self) -> u64 {
+        loop {
+            let id = self.next_tab_id;
+            self.next_tab_id = id.checked_add(1).unwrap_or(1);
+            if !self.tabs.iter().any(|tab| tab.id() == id) {
+                return id;
+            }
+        }
+    }
+
     fn new_tab_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) -> QueryTab {
-        let id = self.next_tab_id;
-        self.next_tab_id += 1;
+        let id = self.next_id();
         let editor = cx.new(|cx| {
             EditorState::new(window, cx)
                 .language("sql")
@@ -519,6 +531,16 @@ impl Workspace {
     /// same tab brought forward, and the open set is remembered
     /// between launches.
     pub fn open_dashboard(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        self.restore_dashboard(path, None, window, cx);
+    }
+
+    pub(crate) fn restore_dashboard(
+        &mut self,
+        path: PathBuf,
+        title: Option<&str>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         // Absolute before anything keeps it: `ducklocal report.dash` names a
         // file in the shell's folder, and the remembered tabs and the recent
         // list are read back by a launch from anywhere.
@@ -534,9 +556,10 @@ impl Workspace {
             return;
         }
 
-        let id = self.next_tab_id;
-        self.next_tab_id += 1;
-        let title = crate::spec::tabs::title_for(&path);
+        let id = self.next_id();
+        let title = title
+            .map(str::to_owned)
+            .unwrap_or_else(|| crate::spec::tabs::title_for(&path));
         let host = cx.new(|cx| Dashboard::new(id, path.clone(), cx));
         let events = cx.subscribe_in(&host, window, |this, _, event, window, cx| match event {
             DashboardEvent::OpenSql { sql, title } => {
@@ -590,8 +613,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let id = self.next_tab_id;
-        self.next_tab_id += 1;
+        let id = self.next_id();
         let state = self.state.clone();
         let host = cx.new(|cx| Notebook::new(state, path.clone(), window, cx));
         let observe = cx.observe(&host, |_, _, cx| cx.notify());
@@ -727,6 +749,14 @@ impl Workspace {
         state
     }
 
+    fn next_query_save(&self) -> (std::sync::Arc<std::sync::atomic::AtomicU64>, u64) {
+        let revision = self.query_save_revision.clone();
+        let ticket = revision
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+            .wrapping_add(1);
+        (revision, ticket)
+    }
+
     /// Write the open query tabs down a moment from now, off the UI thread.
     /// Each call replaces the last one's pending write, so a burst of typing
     /// is one write.
@@ -734,12 +764,13 @@ impl Workspace {
         if !self.query_tabs_restored {
             return;
         }
+        let (revision, ticket) = self.next_query_save();
         self._remember_query_tabs = Some(cx.spawn(async move |this, cx| {
             smol::Timer::after(std::time::Duration::from_millis(800)).await;
             let Ok(tabs) = this.update(cx, |this, cx| this.query_tabs_state(cx)) else {
                 return;
             };
-            smol::unblock(move || crate::query_tabs::remember(&tabs)).await;
+            smol::unblock(move || crate::query_tabs::remember(&tabs, &revision, ticket)).await;
         }));
     }
 
@@ -785,15 +816,20 @@ impl Workspace {
         for saved_tab in saved.tabs {
             let mut tab = self.new_tab_editor(window, cx);
             // A title like "Query 7" must not come round again on a new tab.
-            if let Some(number) = default_title_number(&saved_tab.title) {
-                self.next_tab_id = self.next_tab_id.max(number + 1);
+            if let Some(number) =
+                default_title_number(&saved_tab.title).and_then(|n| n.checked_add(1))
+            {
+                self.next_tab_id = self.next_tab_id.max(number);
             }
             tab.title = saved_tab.title.into();
             tab.editor
                 .update(cx, |editor, cx| editor.set_value(saved_tab.sql, window, cx));
             self.tabs.push(WorkspaceTab::Query(tab));
         }
-        let front = saved.active.map(|index| start + index);
+        let front = saved
+            .active
+            .and_then(|index| start.checked_add(index))
+            .filter(|&index| index < self.tabs.len());
         self.active = front.unwrap_or(start).min(self.tabs.len() - 1);
         cx.notify();
         front
@@ -2583,6 +2619,78 @@ mod tests {
             assert_ne!(read(cx)["revision"], state["revision"]);
         })
         .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn restored_dashboard_title_and_extreme_query_titles_survive(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use gpui_kit::component::{Theme, ThemeMode};
+        use gpui_kit::{AppContext, WindowOptions};
+
+        cx.executor().allow_parking();
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::ui::init(cx);
+            Theme::change(ThemeMode::Light, None, cx);
+        });
+        let (window, workspace) = cx
+            .update(|cx| {
+                gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+                    let state = cx.new(crate::state::AppState::new);
+                    cx.new(|cx| super::Workspace::new(state, window, cx))
+                })
+            })
+            .expect("open test window");
+        cx.update_window(window, |_, window, cx| {
+            workspace.update(cx, |workspace, cx| {
+                let saved = crate::query_tabs::QueryTabs {
+                    tabs: [u64::MAX - 1, u64::MAX]
+                        .into_iter()
+                        .map(|n| crate::query_tabs::QueryTabState {
+                            title: crate::i18n::trf(
+                                "workspace.tab.default_title",
+                                &[&n.to_string()],
+                            ),
+                            sql: String::new(),
+                        })
+                        .collect(),
+                    active: Some(usize::MAX),
+                };
+                assert!(workspace.restore_query_tabs(saved, window, cx).is_none());
+                workspace.open_query_tab("SELECT 1".into(), None, window, cx);
+                let ids: std::collections::HashSet<_> =
+                    workspace.tabs.iter().map(super::WorkspaceTab::id).collect();
+                assert_eq!(ids.len(), workspace.tabs.len());
+                let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("examples/orders_dashboard/dashboard.dash");
+                workspace.restore_dashboard(path, Some("Monthly totals"), window, cx);
+                assert_eq!(
+                    workspace.tabs[workspace.active].title().as_ref(),
+                    "Monthly totals"
+                );
+            });
+        })
+        .unwrap();
+        // The restored dashboard's first run is real I/O on a blocking thread
+        // (`Dashboard::new` reloads): parking allowed, as the spec board tests
+        // do, and the run settled before the test ends, or its wake lands
+        // after the test is over and the strict scheduler aborts the process.
+        for _ in 0..2000 {
+            cx.run_until_parked();
+            let running = cx.read(|cx| {
+                workspace
+                    .read(cx)
+                    .tabs
+                    .iter()
+                    .filter_map(super::WorkspaceTab::as_dashboard)
+                    .any(|tab| tab.host.read(cx).is_running())
+            });
+            if !running {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
     }
 
     /// What Run sends from a real editor: the selected statement alone, at

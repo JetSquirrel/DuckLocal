@@ -220,6 +220,7 @@ pub struct Dashboard {
     table_subscriptions: Vec<(EntityId, Subscription)>,
     /// The plots turned over to show their SQL, by plot name.
     sql_shown: HashSet<String>,
+    sql_styles: super::highlight::SqlStyleCache,
     /// The plot blown up to fill the dashboard, by plot name; Esc or its
     /// button puts it back on the grid.
     maximized: Option<String>,
@@ -362,6 +363,7 @@ impl Dashboard {
             pie_picked: HashMap::new(),
             table_subscriptions: Vec::new(),
             sql_shown: HashSet::new(),
+            sql_styles: Default::default(),
             maximized: None,
             focus: cx.focus_handle(),
             card_sizes: HashMap::new(),
@@ -689,9 +691,18 @@ impl Dashboard {
             // And the proposal file, so one offers itself as soon as it lands.
             let mut proposal_stamp = FileStamp::capture(&proposal_path);
             let mut proposal_debounce = Debounce::new();
+            let paths = std::sync::Arc::new((proposal_path, comments_path, watched));
             loop {
                 smol::Timer::after(POLL_INTERVAL).await;
-                let next = FileStamp::capture(&proposal_path);
+                let paths = paths.clone();
+                let (next, next_comments, next_spec) = smol::unblock(move || {
+                    (
+                        FileStamp::capture(&paths.0),
+                        FileStamp::capture(&paths.1),
+                        FileStamp::capture(&paths.2),
+                    )
+                })
+                .await;
                 let changed = next != proposal_stamp;
                 proposal_stamp = next;
                 if proposal_debounce.observe(Instant::now(), changed)
@@ -704,7 +715,7 @@ impl Dashboard {
                 {
                     break;
                 }
-                let next = FileStamp::capture(&comments_path);
+                let next = next_comments;
                 let changed = next != comments_stamp;
                 comments_stamp = next;
                 if comments_debounce.observe(Instant::now(), changed)
@@ -717,7 +728,7 @@ impl Dashboard {
                 {
                     break;
                 }
-                let next = FileStamp::capture(&watched);
+                let next = next_spec;
                 let changed = next != stamp;
                 stamp = next.clone();
                 if !debounce.observe(Instant::now(), changed) {
@@ -790,26 +801,28 @@ impl Dashboard {
             return;
         }
         self.presence_ticking = true;
-        self._presence_tick = Some(cx.spawn(async move |this, cx| loop {
-            smol::Timer::after(PRESENCE_TICK).await;
-            let more = this.update(cx, |this, cx| {
-                let waiting = this.waiting_threads();
-                let mut moved = this.presence.tick(Instant::now(), waiting);
-                if this.presence.has_changes() {
-                    let seen = this.plots_in_view();
-                    moved |= this.presence.viewed(&seen, PRESENCE_TICK);
-                    // A frame each tick while marks wait to be seen: what is
-                    // in view is read off the last one painted.
-                    cx.notify();
+        self._presence_tick = Some(cx.spawn(async move |this, cx| {
+            loop {
+                smol::Timer::after(PRESENCE_TICK).await;
+                let more = this.update(cx, |this, cx| {
+                    let waiting = this.waiting_threads();
+                    let mut moved = this.presence.tick(Instant::now(), waiting);
+                    if this.presence.has_changes() {
+                        let seen = this.plots_in_view();
+                        moved |= this.presence.viewed(&seen, PRESENCE_TICK);
+                        // A frame each tick while marks wait to be seen: what is
+                        // in view is read off the last one painted.
+                        cx.notify();
+                    }
+                    if moved {
+                        cx.notify();
+                    }
+                    this.presence_ticking = !this.presence.is_empty();
+                    this.presence_ticking
+                });
+                if !matches!(more, Ok(true)) {
+                    break;
                 }
-                if moved {
-                    cx.notify();
-                }
-                this.presence_ticking = !this.presence.is_empty();
-                this.presence_ticking
-            });
-            if !matches!(more, Ok(true)) {
-                break;
             }
         }));
     }
@@ -846,13 +859,7 @@ impl Dashboard {
     /// Re-read the comments file. A file that does not read keeps the threads
     /// last shown, and says why on the comments faces.
     fn load_comments(&mut self) {
-        match comments::load(&self.path) {
-            Ok(loaded) => {
-                self.comments = loaded;
-                self.comments_error = None;
-            }
-            Err(error) => self.comments_error = Some(error),
-        }
+        self.set_comments(comments::load(&self.path));
     }
 
     /// The threads on the plots, for the comment cards.
@@ -862,6 +869,20 @@ impl Dashboard {
 
     pub fn comments_error(&self) -> Option<String> {
         self.comments_error.clone()
+    }
+
+    fn plot_titles(&self) -> HashMap<String, String> {
+        self.plots
+            .iter()
+            .map(|p| {
+                let title = if p.title.is_empty() {
+                    p.name.clone()
+                } else {
+                    p.title.clone()
+                };
+                (p.name.clone(), title)
+            })
+            .collect()
     }
 
     /// A plot's title, for the comment card to quote; its name when the plot
@@ -896,20 +917,20 @@ impl Dashboard {
                 Ok(())
             }
         });
-        let posted = self.comments_written(result);
+        let posted = self.set_comments(result.map(|((), comments)| comments));
         cx.notify();
         posted
     }
 
     pub fn set_resolved(&mut self, id: &str, resolved: bool, cx: &mut Context<Self>) {
         let result = comments::update(&self.path, |c| c.set_resolved(id, resolved));
-        self.comments_written(result);
+        self.set_comments(result.map(|((), comments)| comments));
         cx.notify();
     }
 
-    fn comments_written(&mut self, result: Result<((), Comments), String>) -> bool {
+    fn set_comments(&mut self, result: Result<Comments, String>) -> bool {
         match result {
-            Ok((_, loaded)) => {
+            Ok(loaded) => {
                 self.comments = loaded;
                 self.comments_error = None;
                 true
@@ -1021,18 +1042,7 @@ impl Dashboard {
                                 .any(|table| table.entity_id() == *id)
                         });
                         this.tables = tables;
-                        let titles: HashMap<String, String> = this
-                            .plots
-                            .iter()
-                            .map(|plot| {
-                                let title = if plot.title.is_empty() {
-                                    plot.name.clone()
-                                } else {
-                                    plot.title.clone()
-                                };
-                                (plot.name.clone(), title)
-                            })
-                            .collect();
+                        let titles = this.plot_titles();
                         let mut plots = run.plots;
                         for plot in &mut plots {
                             if let Some(before) = this.plots.iter().find(|p| p.name == plot.name) {
@@ -1040,6 +1050,9 @@ impl Dashboard {
                                 keep_series_colors(plot, before);
                             }
                         }
+                        let live_queries: HashSet<_> =
+                            plots.iter().map(|p| p.query.as_str()).collect();
+                        this.sql_styles.retain(|query| live_queries.contains(query));
                         this.plots = plots;
                         this.results = run.results;
                         this.outcomes = run.outcomes;
@@ -1653,7 +1666,9 @@ impl Dashboard {
             })
             .unwrap_or_default();
         let sql = sql.trim().to_string();
-        let styles = super::highlight::sql_styles(&sql, &*cx.theme().highlight_theme);
+        let styles = self
+            .sql_styles
+            .styles(&plot.query, &sql, &cx.theme().highlight_theme);
         let copied = sql.clone();
         let opened = sql.clone();
         let tab_title = title.clone();
@@ -1983,7 +1998,11 @@ impl Dashboard {
         let (value, caption) = match slice {
             Some(slice) => (
                 short_text(plot.format, slice.amount()),
-                format!("{} · {:.1}%", slice.name(), slice.amount() / total * 100.),
+                format!(
+                    "{} · {:.1}%",
+                    slice.name(),
+                    slice.share(crate::ui::chart::PieSlice::total_weight(&plot.pie))
+                ),
             ),
             None => (
                 short_text(plot.format, total),
@@ -2376,18 +2395,7 @@ impl Dashboard {
         let failing =
             self.spec_error.is_some() || self.plots.iter().any(|plot| plot.failure.is_some());
         let waiting = self.waiting_threads();
-        let titles: HashMap<String, String> = self
-            .plots
-            .iter()
-            .map(|plot| {
-                let title = if plot.title.is_empty() {
-                    plot.name.clone()
-                } else {
-                    plot.title.clone()
-                };
-                (plot.name.clone(), title)
-            })
-            .collect();
+        let titles = self.plot_titles();
         let last = sessions.len() - 1;
         let pills = sessions.iter().enumerate().map(|(ix, session)| {
             let working = session.is_working();

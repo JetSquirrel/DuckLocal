@@ -199,7 +199,7 @@ pub fn close() -> Result<()> {
 
 /// The open database (the one the connection was opened on, whatever `USE`
 /// says now): its name, and its file when it has one.
-fn open_database_of(conn: &Connection) -> Result<(String, Option<String>)> {
+pub(crate) fn open_database_of(conn: &Connection) -> Result<(String, Option<String>)> {
     let (name, file): (String, Option<String>) = conn.query_row(
         "SELECT database_name, path FROM duckdb_databases() \
          WHERE NOT internal ORDER BY database_oid LIMIT 1",
@@ -480,7 +480,12 @@ pub fn attach_data_file_as_of(conn: &Connection, path: &str, view_name: &str) ->
     let reader = data_file_reader(&expanded)
         .ok_or_else(|| anyhow!(trf("error.unsupported_file_type", &[&expanded])))?;
     ensure_replaceable_of(conn, &expanded, view_name)?;
-    let view = crate::sql::ident(view_name);
+    let database = open_database_of(conn)?.0;
+    let view = format!(
+        "{}.main.{}",
+        crate::sql::ident(&database),
+        crate::sql::ident(view_name)
+    );
     let source = crate::sql::literal(&expanded);
     conn.execute_batch(&format!(
         "CREATE OR REPLACE VIEW {view} AS SELECT * FROM {reader}({source});
@@ -489,29 +494,62 @@ pub fn attach_data_file_as_of(conn: &Connection, path: &str, view_name: &str) ->
     Ok(())
 }
 
+/// Find an owned relation in the original database regardless of the active search path.
+pub(crate) fn registered_relation(
+    conn: &Connection,
+    name: &str,
+) -> Result<Option<(String, String)>> {
+    Ok(conn.query_row(
+        "SELECT kind, database_name FROM (
+            SELECT 'VIEW' AS kind, database_name, schema_name, view_name AS name, comment FROM duckdb_views()
+            UNION ALL
+            SELECT 'TABLE', database_name, schema_name, table_name, comment FROM duckdb_tables()
+        ) WHERE lower(name) = lower(?1) AND comment = ?2 AND schema_name = 'main'
+          AND database_name = (SELECT database_name FROM duckdb_databases()
+                               WHERE NOT internal ORDER BY database_oid LIMIT 1)",
+        [name, OWNED_COMMENT],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    ).optional()?)
+}
+
+pub(crate) fn drop_registered_relation(conn: &Connection, name: &str) -> Result<()> {
+    let tx = conn.unchecked_transaction()?;
+    if let Some((kind, database)) = registered_relation(&tx, name)? {
+        let quote = crate::sql::ident;
+        tx.execute_batch(&format!(
+            "DROP {kind} {}.main.{}",
+            quote(&database),
+            quote(name)
+        ))?;
+    }
+    tx.commit()?;
+    Ok(())
+}
+
 /// The catalog comment on every table and view DuckLocal creates from a file.
 /// It is how a later re-attach tells its own relation, which it may replace,
 /// from one the user made under the same name, which it must not.
 pub(crate) const OWNED_COMMENT: &str = "ducklocal: attached file";
 
-/// Refuse when `name` is taken in the current schema by a relation DuckLocal
+/// Refuse when `name` is taken in the primary catalog by a relation DuckLocal
 /// did not create. Registered files are re-attached into whatever database is
 /// open, and a `CREATE OR REPLACE` there would drop the user's own `orders`
 /// table for a workbook's sheet — and in a file database, save that.
 pub(crate) fn ensure_replaceable_of(conn: &Connection, path: &str, name: &str) -> Result<()> {
+    let database = open_database_of(conn)?.0;
     let foreign: Option<String> = conn
         .query_row(
             "SELECT name FROM (
                  SELECT table_name AS name, comment FROM duckdb_tables()
-                 WHERE database_name = current_database() AND schema_name = current_schema()
+                 WHERE database_name = ?3 AND schema_name = 'main'
                  UNION ALL
                  SELECT view_name, comment FROM duckdb_views()
-                 WHERE database_name = current_database() AND schema_name = current_schema()
+                 WHERE database_name = ?3 AND schema_name = 'main'
                    AND NOT internal
              )
              WHERE lower(name) = lower(?1) AND coalesce(comment, '') != ?2
              LIMIT 1",
-            [name, OWNED_COMMENT],
+            [name, OWNED_COMMENT, &database],
             |row| row.get(0),
         )
         .optional()?;
@@ -637,7 +675,8 @@ pub fn database_alias_of(conn: &Connection, path: &str, reserved: &[String]) -> 
     taken.extend(reserved.iter().map(|alias| alias.to_lowercase()));
     // `main` is not a database but names the default schema; an alias by
     // that name would make `main.t` mean two things.
-    let free = |name: &str| !taken.contains(&name.to_lowercase()) && name != "main";
+    let free =
+        |name: &str| !taken.contains(&name.to_lowercase()) && !name.eq_ignore_ascii_case("main");
     if free(&alias) {
         return Ok(alias);
     }
@@ -687,7 +726,7 @@ pub fn detach_database_of(conn: &Connection, alias: &str) -> Result<()> {
     let (current, default): (String, Option<String>) = conn.query_row(
         "SELECT current_database(),
                 (SELECT database_name FROM duckdb_databases()
-                 WHERE NOT internal AND database_name != ?1
+                 WHERE NOT internal AND lower(database_name) != lower(?1)
                  ORDER BY database_oid LIMIT 1)",
         [alias],
         |r| Ok((r.get(0)?, r.get(1)?)),
@@ -703,6 +742,28 @@ pub fn detach_database_of(conn: &Connection, alias: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn removing_registered_view_preserves_same_name_in_active_catalog() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(&format!("CREATE VIEW orders AS SELECT 1; COMMENT ON VIEW orders IS '{OWNED_COMMENT}'; ATTACH ':memory:' AS other; USE other; CREATE VIEW orders AS SELECT 2 AS n; COMMENT ON VIEW orders IS '{OWNED_COMMENT}';")).unwrap();
+        drop_registered_relation(&conn, "orders").unwrap();
+        drop_registered_relation(&conn, "orders").unwrap();
+        assert_eq!(
+            conn.query_row("FROM orders", [], |r| r.get::<_, i64>(0))
+                .unwrap(),
+            2
+        );
+        assert_eq!(
+            conn.query_row(
+                "SELECT count(*) FROM duckdb_views() WHERE view_name='orders'",
+                [],
+                |r| r.get::<_, i64>(0)
+            )
+            .unwrap(),
+            1
+        );
+    }
+
+    #[test]
     fn databases_attach_under_a_free_alias_and_detach() {
         let conn = Connection::open_in_memory().unwrap();
         let dir = std::env::temp_dir().join("ducklocal_attach_databases");
@@ -711,6 +772,10 @@ mod tests {
         let path = dir.join("2026-10 logs.duckdb");
         let path = path.to_str().unwrap();
 
+        assert_eq!(
+            database_alias_of(&conn, "MAIN.duckdb", &[]).unwrap(),
+            "MAIN_2"
+        );
         let alias = database_alias_of(&conn, path, &[]).unwrap();
         assert_eq!(alias, "db_2026_10_logs");
         // Registered for another file, in any case: not free either.
@@ -734,7 +799,7 @@ mod tests {
 
         // Detaching the database in use moves the session off it first.
         conn.execute_batch(&format!("USE {alias}")).unwrap();
-        detach_database_of(&conn, &alias).unwrap();
+        detach_database_of(&conn, &alias.to_ascii_uppercase()).unwrap();
         let current: String = conn
             .query_row("SELECT current_database()", [], |r| r.get(0))
             .unwrap();

@@ -322,17 +322,88 @@ fn listen(dir: &Path) -> anyhow::Result<(TcpListener, String)> {
     std::fs::create_dir_all(dir)?;
     // Written whole and renamed into place, so a command never reads half an
     // endpoint; created owner-only, so the token is this user's alone.
-    let temporary = dir.join(format!("{ENDPOINT_FILE}.{}", std::process::id()));
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-    let mut file = options.open(&temporary)?;
-    file.write_all(serde_json::to_string(&endpoint)?.as_bytes())?;
-    file.sync_all()?;
-    drop(file);
-    std::fs::rename(&temporary, dir.join(ENDPOINT_FILE))?;
+    let mut nonce = [0u8; 16];
+    getrandom::fill(&mut nonce)
+        .map_err(|e| anyhow::anyhow!("no randomness for a temporary name: {e}"))?;
+    let temporary = dir.join(format!(
+        "{ENDPOINT_FILE}.{:032x}",
+        u128::from_ne_bytes(nonce)
+    ));
+    let mut file = private_file(&temporary)?;
+    let publish = (|| -> anyhow::Result<()> {
+        serde_json::to_writer(&mut file, &endpoint)?;
+        file.sync_all()?;
+        drop(file);
+        std::fs::rename(&temporary, dir.join(ENDPOINT_FILE))?;
+        Ok(())
+    })();
+    if publish.is_err() {
+        let _ = std::fs::remove_file(&temporary);
+    }
+    publish?;
     Ok((listener, token))
+}
+
+#[cfg(unix)]
+fn private_file(path: &Path) -> std::io::Result<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)
+}
+
+#[cfg(windows)]
+fn private_file(path: &Path) -> std::io::Result<std::fs::File> {
+    use std::os::windows::{ffi::OsStrExt, io::FromRawHandle};
+    use windows_sys::Win32::{
+        Foundation::{LocalFree, GENERIC_WRITE, INVALID_HANDLE_VALUE},
+        Security::{
+            Authorization::{
+                ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+            },
+            SECURITY_ATTRIBUTES,
+        },
+        Storage::FileSystem::{CreateFileW, CREATE_NEW, FILE_ATTRIBUTE_NORMAL},
+    };
+    let path: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+    let descriptor: Vec<u16> = "D:P(A;;GA;;;OW)".encode_utf16().chain(Some(0)).collect();
+    let mut security = std::ptr::null_mut();
+    // A protected DACL grants only the owner access, even if the parent directory
+    // has inheritable allow entries. Apply it in the same operation as creation.
+    unsafe {
+        if ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            descriptor.as_ptr(),
+            SDDL_REVISION_1,
+            &mut security,
+            std::ptr::null_mut(),
+        ) == 0
+        {
+            return Err(std::io::Error::last_os_error());
+        }
+        let attributes = SECURITY_ATTRIBUTES {
+            nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: security,
+            bInheritHandle: 0,
+        };
+        let handle = CreateFileW(
+            path.as_ptr(),
+            GENERIC_WRITE,
+            0,
+            &attributes,
+            CREATE_NEW,
+            FILE_ATTRIBUTE_NORMAL,
+            std::ptr::null_mut(),
+        );
+        let result = if handle == INVALID_HANDLE_VALUE {
+            Err(std::io::Error::last_os_error())
+        } else {
+            Ok(std::fs::File::from_raw_handle(handle))
+        };
+        LocalFree(security);
+        result
+    }
 }
 
 fn accept_loop(
@@ -570,7 +641,7 @@ pub(crate) fn open(args: &[std::ffi::OsString]) -> Result<String, CliError> {
                 // Joined rather than canonicalized: a pattern or a path that
                 // does not exist is the window's to report, and a pattern
                 // has no canonical form.
-                let path = cwd.join(PathBuf::from(value));
+                let path = cwd.join(crate::db::expand_tilde(&value.to_string_lossy()));
                 request.paths.push(path.to_string_lossy().into_owned());
             }
             _ => {
@@ -1137,6 +1208,15 @@ mod tests {
             deliver(&dir, &request()),
             Err(Unreachable::NotRunning)
         ));
+    }
+
+    #[test]
+    fn publishing_an_endpoint_cleans_up_if_replacement_fails() {
+        let dir = scratch("failed_publish");
+        std::fs::create_dir_all(dir.join(ENDPOINT_FILE)).unwrap();
+        assert!(listen(&dir).is_err());
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[cfg(unix)]

@@ -47,120 +47,50 @@ pub fn split(script: &str) -> Vec<Piece> {
     let bytes = script.as_bytes();
     let mut pieces = Vec::new();
     let mut i = 0;
-    while i < bytes.len() {
-        // Where the next piece's first token is, past blanks and comments.
-        let Some(start) = skip_trivia(script, i) else {
-            break;
-        };
-        if bytes[start] == b'.' {
+    while let Some(start) = skip_trivia(script, i) {
+        let (kind, end) = if bytes[start] == b'.' {
             let end = script[start..]
                 .find('\n')
                 .map_or(script.len(), |ix| start + ix);
-            let text = script[start..end].trim_end();
-            // A trailing `;` is a habit from SQL, not part of the command.
-            let text = text.strip_suffix(';').unwrap_or(text).trim_end();
-            pieces.push(Piece {
-                kind: PieceKind::Dot,
-                range: start..start + text.len(),
-            });
-            i = end;
-            continue;
+            (PieceKind::Dot, end)
+        } else {
+            let end = statement_end(script, start);
+            (PieceKind::Sql, end)
+        };
+        let mut text = script[start..end].trim_end_matches(crate::sql::sql_space);
+        if kind == PieceKind::Dot {
+            text = text.strip_suffix(';').unwrap_or(text).trim_end();
         }
-        let end = statement_end(script, start);
-        let text = script[start..end].trim_end();
         pieces.push(Piece {
-            kind: PieceKind::Sql,
+            kind,
             range: start..start + text.len(),
         });
-        // Past the `;`, if there was one.
-        i = end + 1;
+        i = end;
     }
     pieces
 }
 
 /// The first byte at or after `from` that is not whitespace or a comment.
-fn skip_trivia(script: &str, mut from: usize) -> Option<usize> {
-    let bytes = script.as_bytes();
-    loop {
-        while from < bytes.len() && (bytes[from].is_ascii_whitespace() || bytes[from] == b';') {
-            from += 1;
-        }
-        if script[from..].starts_with("--") {
-            from = script[from..]
-                .find('\n')
-                .map_or(bytes.len(), |ix| from + ix);
-        } else if script[from..].starts_with("/*") {
-            from = script[from + 2..]
-                .find("*/")
-                .map_or(bytes.len(), |ix| from + 2 + ix + 2);
+fn skip_trivia(sql: &str, mut i: usize) -> Option<usize> {
+    while let Some(ch) = sql[i..].chars().next() {
+        if ch == ';' || crate::sql::sql_space(ch) {
+            i += ch.len_utf8();
+        } else if let Some(end) = crate::sql::comment_end(sql, i) {
+            i = end;
         } else {
-            return (from < bytes.len()).then_some(from);
+            return Some(i);
         }
     }
+    None
 }
 
-/// The byte index of the `;` ending the statement that starts at `start`, or
-/// the script's length when it runs to the end.
-fn statement_end(script: &str, start: usize) -> usize {
-    let bytes = script.as_bytes();
-    let mut i = start;
-    while i < bytes.len() {
-        match bytes[i] {
-            b';' => return i,
-            quote @ (b'\'' | b'"') => {
-                // A doubled quote inside is an escaped one: closing and
-                // reopening lands in the same place.
-                i = script[i + 1..]
-                    .find(quote as char)
-                    .map_or(bytes.len(), |ix| i + 1 + ix + 1);
-                continue;
-            }
-            b'-' if script[i..].starts_with("--") => {
-                i = script[i..].find('\n').map_or(bytes.len(), |ix| i + ix);
-                continue;
-            }
-            b'/' if script[i..].starts_with("/*") => {
-                i = script[i + 2..]
-                    .find("*/")
-                    .map_or(bytes.len(), |ix| i + 2 + ix + 2);
-                continue;
-            }
-            b'$' => {
-                if let Some(tag) = dollar_tag(&script[i..]) {
-                    let body = i + tag.len();
-                    i = script[body..]
-                        .find(tag)
-                        .map_or(bytes.len(), |ix| body + ix + tag.len());
-                    continue;
-                }
-            }
-            _ => {}
-        }
-        i += 1;
+fn statement_end(sql: &str, mut i: usize) -> usize {
+    while i < sql.len() && sql.as_bytes()[i] != b';' {
+        i = crate::sql::quoted_or_comment_end(sql, i).unwrap_or(i + 1);
     }
-    bytes.len()
+    i
 }
 
-/// `$tag$` or `$$` at the start of `text`, the opening of a dollar-quoted
-/// string. `$1` — a parameter — is not one.
-fn dollar_tag(text: &str) -> Option<&str> {
-    let rest = &text[1..];
-    let len = rest
-        .bytes()
-        .take_while(|b| b.is_ascii_alphanumeric() || *b == b'_')
-        .count();
-    if rest.as_bytes().get(len) != Some(&b'$') {
-        return None;
-    }
-    // A tag cannot start with a digit, or `$1$` would open a string.
-    if rest.as_bytes().first().is_some_and(u8::is_ascii_digit) {
-        return None;
-    }
-    Some(&text[..len + 2])
-}
-
-/// The dot commands this shell understands, for `.help` and for the error an
-/// unknown one gets.
 const DOT_COMMANDS: &[(&str, &str)] = &[
     (".tables ?PATTERN?", "script.dot.help.tables"),
     (".schema ?PATTERN?", "script.dot.help.schema"),
@@ -450,6 +380,27 @@ mod tests {
     }
 
     #[test]
+    fn duckdb_unicode_spaces_and_dollar_tags_keep_their_statement_boundaries() {
+        for space in ['\u{00a0}', '\u{2003}', '\u{200b}', '\u{3000}', '\u{feff}'] {
+            let query = format!("sElEcT{space}$数据$a;b$数据$ AS result");
+            let script = format!("{space}{query};{space}.tables;\n");
+            assert_eq!(
+                texts(&script),
+                [
+                    (PieceKind::Sql, query.as_str()),
+                    (PieceKind::Dot, ".tables")
+                ]
+            );
+        }
+        // Ogham space and CJK letters can continue an unquoted identifier.
+        assert_eq!(texts("SELECT 1 AS 城市$tag$值; SELECT 2").len(), 2);
+        assert_eq!(
+            texts("SELECT 1 AS a\u{1680};"),
+            [(PieceKind::Sql, "SELECT 1 AS a\u{1680}")]
+        );
+    }
+
+    #[test]
     fn comment_only_pieces_are_dropped() {
         assert_eq!(texts("-- nothing here;\n;;  \n/* nor; here */"), []);
         assert_eq!(
@@ -472,7 +423,13 @@ mod tests {
 
     #[test]
     fn a_parameter_is_not_a_dollar_quote() {
-        assert_eq!(texts("SELECT $1; SELECT 2").len(), 2);
+        for sql in [
+            "SELECT $1; SELECT 2",
+            "SELECT price$usd; SELECT 2",
+            "SELECT a$tag$b; SELECT 2",
+        ] {
+            assert_eq!(texts(sql).len(), 2);
+        }
     }
 
     #[test]

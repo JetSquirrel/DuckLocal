@@ -145,6 +145,17 @@ pub struct Sidebar {
     _subscriptions: Vec<Subscription>,
 }
 
+fn history_time(started_at: &str, today: &str) -> String {
+    match started_at.split_once(' ') {
+        Some((date, clock)) if date == today => clock.to_string(),
+        Some((date, clock)) if date.len() >= 10 => match date.get(5..) {
+            Some(short) => format!("{short} {}", clock.get(..5).unwrap_or(clock)),
+            None => started_at.to_owned(),
+        },
+        _ => started_at.to_owned(),
+    }
+}
+
 impl Sidebar {
     pub fn new(
         state: Entity<AppState>,
@@ -472,13 +483,7 @@ impl Sidebar {
     ) -> impl IntoElement {
         let first_line = entry.sql.lines().next().unwrap_or("").trim().to_string();
         let today = chrono::Local::now().format("%Y-%m-%d").to_string();
-        let time = match entry.started_at.split_once(' ') {
-            Some((date, clock)) if date == today => clock.to_string(),
-            Some((date, clock)) if date.len() >= 10 => {
-                format!("{} {}", &date[5..], clock.get(..5).unwrap_or(clock))
-            }
-            _ => entry.started_at.clone(),
-        };
+        let time = history_time(&entry.started_at, &today);
         let duration = crate::state::format_duration(entry.duration_ms);
         let rows = entry
             .row_count
@@ -1437,5 +1442,14 @@ impl Render for Sidebar {
                     }
                 }
             }))
+    }
+}
+
+#[cfg(test)]
+mod history_time_tests {
+    #[test]
+    fn imported_history_dates_remain_readable() {
+        let date = "中文日期时间 12:00:00";
+        assert_eq!(super::history_time(date, "2026-12-07"), date);
     }
 }
