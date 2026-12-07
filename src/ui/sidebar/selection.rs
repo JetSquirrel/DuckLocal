@@ -1,12 +1,7 @@
-//! What is picked in the sidebar. Registered files, so one remove takes
-//! them all: a click picks one file, Shift+click the run from the last
-//! picked to here, Cmd+click (Ctrl elsewhere) adds or drops one. And the
-//! ticked columns of one table, which the editor selects.
+//! Sidebar multi-file selection and single-table column picking.
 
 use super::model::TableRef;
 
-/// File ids, in the order they were picked, and the file a Shift+click
-/// measures its run from.
 #[derive(Default)]
 pub(super) struct FileSelection {
     picked: Vec<i64>,
@@ -14,7 +9,6 @@ pub(super) struct FileSelection {
 }
 
 impl FileSelection {
-    /// A click on file `id`; `order` is every file's id as the list shows them.
     pub(super) fn click(&mut self, id: i64, order: &[i64], shift: bool, toggle: bool) {
         let anchor = self.anchor.filter(|anchor| order.contains(anchor));
         match (shift, anchor) {
@@ -64,14 +58,11 @@ impl FileSelection {
         self.anchor = None;
     }
 
-    /// Forget files the list no longer shows.
     pub(super) fn retain(&mut self, order: &[i64]) {
         self.picked.retain(|id| order.contains(id));
         self.anchor = self.anchor.filter(|anchor| order.contains(anchor));
     }
 
-    /// The files an action on file `id` acts on, in list order: every picked
-    /// file when `id` is one of them, else `id` alone.
     pub(super) fn targets(&self, id: i64, order: &[i64]) -> Vec<i64> {
         if !self.contains(id) {
             return vec![id];
@@ -84,18 +75,13 @@ impl FileSelection {
     }
 }
 
-/// Columns ticked in the sidebar, all of one table: ticking a column of
-/// another table starts over there.
 #[derive(Default, Clone)]
 pub(super) struct ColumnPick {
     table: Option<TableRef>,
-    /// In the table's column order, whatever order they were ticked in.
     names: Vec<String>,
 }
 
 impl ColumnPick {
-    /// Tick or untick column `name` of `table`; `order` is the table's
-    /// columns as the catalog lists them.
     pub(super) fn toggle(&mut self, table: &TableRef, name: &str, order: &[String]) {
         if self.table.as_ref() != Some(table) {
             self.table = Some(table.clone());
@@ -105,8 +91,8 @@ impl ColumnPick {
             self.names.remove(at);
         } else {
             self.names.push(name.to_string());
-            let rank = |x: &String| order.iter().position(|o| o == x).unwrap_or(usize::MAX);
-            self.names.sort_by_key(rank);
+            self.names
+                .sort_by_key(|x| order.iter().position(|o| o == x).unwrap_or(usize::MAX));
         }
     }
 
@@ -114,17 +100,15 @@ impl ColumnPick {
         self.table.as_ref() == Some(table) && self.names.iter().any(|x| x == name)
     }
 
-    /// The table the ticks are in, with its ticked columns.
     pub(super) fn picked(&self) -> Option<(&TableRef, Vec<&str>)> {
-        let table = self.table.as_ref()?;
-        Some((table, self.names.iter().map(String::as_str).collect()))
+        Some((
+            self.table.as_ref()?,
+            self.names.iter().map(String::as_str).collect(),
+        ))
     }
 
-    /// Forget ticks on columns `exists` no longer finds.
     pub(super) fn retain(&mut self, exists: impl Fn(&TableRef, &str) -> bool) {
-        let Some(table) = &self.table else {
-            return;
-        };
+        let Some(table) = &self.table else { return };
         self.names.retain(|name| exists(table, name));
         if self.names.is_empty() {
             self.table = None;

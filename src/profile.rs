@@ -97,7 +97,21 @@ pub fn relation_of(conn: &Connection, target: &str) -> Result<String> {
     if target.trim().is_empty() {
         return Err(anyhow!("Name a data file, a table or a view to profile"));
     }
-    Ok(target.split('.').map(ident).collect::<Vec<_>>().join("."))
+    let qualified = target.split('.').map(ident).collect::<Vec<_>>().join(".");
+    if target.contains('.')
+        && conn
+            .prepare(&format!("SELECT * FROM {qualified} LIMIT 0"))
+            .is_err()
+    {
+        let literal_name = ident(target);
+        if conn
+            .prepare(&format!("SELECT * FROM {literal_name} LIMIT 0"))
+            .is_ok()
+        {
+            return Ok(literal_name);
+        }
+    }
+    Ok(qualified)
 }
 
 /// How many statistics [`aggregates`] gives each column.
@@ -155,9 +169,9 @@ fn aggregates(name: &str, data_type: &str) -> [String; STATISTICS] {
         // Days the column names, against days between its ends. Equal means
         // continuous; fewer means holes, and the difference is how many.
         Shape::Temporal => (
-            format!("CAST(count(DISTINCT CAST({column} AS DATE)) AS BIGINT)"),
+            format!("CAST(count(DISTINCT CAST({column} AS DATE)) FILTER (WHERE isfinite({column})) AS BIGINT)"),
             format!(
-                "CAST(CAST(max({column}) AS DATE) - CAST(min({column}) AS DATE) + 1 AS BIGINT)"
+                "CASE WHEN isfinite(min({column})) AND isfinite(max({column})) THEN date_diff('day', CAST(min({column}) AS DATE), CAST(max({column}) AS DATE)) + 1 END"
             ),
         ),
         _ => (
@@ -342,12 +356,16 @@ pub fn run(
     // Read it once. Nothing else on this connection needs it fresh, and the
     // cache checks the file's modification time anyway.
     let _ = conn.execute_batch(CACHE_FOOTERS);
-    let helpers = if columns.len() > 1 {
-        helpers_for(conn, relation)
+    let budget = batch_size(row_count, WORKERS);
+    // Splitting a stored table lets independent medians run concurrently. A file
+    // reader pays to open and parse the source again for each extra batch.
+    let size = if !relation.contains('(') && row_count >= 16_384 {
+        budget.min(columns.len().div_ceil(WORKERS).max(1))
     } else {
-        Vec::new()
+        budget
     };
-    let size = batch_size(row_count, helpers.len() + 1);
+    let worker_count = columns.len().div_ceil(size).min(WORKERS);
+    let helpers = helpers_for(conn, relation, worker_count);
     let batches: Vec<&[(String, String)]> = columns.chunks(size).collect();
     let found = profile_batches(conn, helpers, relation, &batches, size, columns.len())?;
 
@@ -387,9 +405,9 @@ const CACHE_FOOTERS: &str = "SET parquet_metadata_cache = true";
 /// read `relation`. A workbook's sheet is a TEMP table, which only the
 /// connection that made it sees; then there are none, and the profile runs
 /// on `conn` alone.
-fn helpers_for(conn: &Connection, relation: &str) -> Vec<Connection> {
+fn helpers_for(conn: &Connection, relation: &str, workers: usize) -> Vec<Connection> {
     let mut helpers = Vec::new();
-    for _ in 1..WORKERS {
+    for _ in 1..workers {
         let Ok(helper) = conn.try_clone() else {
             break;
         };
@@ -590,5 +608,9 @@ fn spread(median: &str, max: Option<&str>) -> Option<f64> {
         return None;
     }
     let ratio = (max / median).abs();
-    Some((ratio * 10.0).round() / 10.0)
+    if !ratio.is_finite() {
+        return None;
+    }
+    let rounded = (ratio * 10.0).round() / 10.0;
+    Some(if rounded.is_finite() { rounded } else { ratio })
 }

@@ -484,6 +484,19 @@ mod tests {
     }
 
     #[test]
+    fn nanosecond_timestamps_give_a_distribution() {
+        let conn = conn();
+        let (_, columns) = overview_of(
+            &conn,
+            "(VALUES (TIMESTAMP_NS '2026-01-01'), (TIMESTAMP_NS '2026-01-03')) t(ns)",
+        )
+        .unwrap();
+        assert!(
+            matches!(&columns[0].distribution, Distribution::Bins(bins) if bins.iter().map(|(_, n)| n).sum::<u64>() == 2)
+        );
+    }
+
+    #[test]
     fn wide_relations_profile_in_batches() {
         let conn = Connection::open_in_memory().unwrap();
         let select = (0..150)

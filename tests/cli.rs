@@ -3057,3 +3057,112 @@ fn comments_take_a_threads_number_and_refuse_an_unknown_plot() {
     assert_eq!(s.object(&["comments", "d.dash"])["open"], 1);
     s.error(&["comments", "d.dash", "--resolve", "9"], 2, "argument");
 }
+
+#[test]
+fn schema_from_is_queryable_for_reserved_names() {
+    let sb = Sandbox::new();
+    let db_path = sb.0.join("kw.duckdb");
+    {
+        let conn = duckdb::Connection::open(&db_path).unwrap();
+        conn.execute_batch(r#"CREATE TABLE "order" (id INTEGER); INSERT INTO "order" VALUES (1);"#)
+            .unwrap();
+    }
+    let schema_out = sb.run(&["schema", "--database", db_path.to_str().unwrap()], None);
+    assert!(
+        schema_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&schema_out.stderr)
+    );
+    let schema_json: Value = serde_json::from_slice(&schema_out.stdout).unwrap();
+    let from = schema_json["relations"][0]["from"].as_str().unwrap();
+    assert_eq!(from, r#""order""#);
+
+    let q_out = sb.run(
+        &[
+            "query",
+            "--database",
+            db_path.to_str().unwrap(),
+            "--sql",
+            &format!("SELECT * FROM {from}"),
+        ],
+        None,
+    );
+    assert!(q_out.status.success());
+}
+
+#[test]
+fn profile_preserves_dotted_names_and_extreme_values() {
+    let sb = Sandbox::new();
+    let db_path = sb.0.join("prof.duckdb");
+    {
+        let conn = duckdb::Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            r#"
+            CREATE TABLE "v1.2" (x INTEGER);
+            INSERT INTO "v1.2" VALUES (1);
+            CREATE TABLE inf_dates (d DATE);
+            INSERT INTO inf_dates VALUES (DATE '2024-01-01'), (DATE 'infinity');
+            CREATE TABLE wide_floats (v DOUBLE);
+            INSERT INTO wide_floats VALUES (1.0), (1e308);
+            "#,
+        )
+        .unwrap();
+    }
+
+    // (a) Dotted table name
+    let out_dot = sb.run(
+        &[
+            "schema",
+            "--database",
+            db_path.to_str().unwrap(),
+            "--table",
+            "v1.2",
+            "--stats",
+        ],
+        None,
+    );
+    assert!(
+        out_dot.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out_dot.stderr)
+    );
+
+    // (b) Infinite DATE
+    let out_inf = sb.run(
+        &[
+            "schema",
+            "--database",
+            db_path.to_str().unwrap(),
+            "--table",
+            "inf_dates",
+            "--stats",
+        ],
+        None,
+    );
+    assert!(
+        out_inf.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out_inf.stderr)
+    );
+
+    // (c) `spread` +Inf serialized as JSON `null`
+    let out_wide = sb.run(
+        &[
+            "schema",
+            "--database",
+            db_path.to_str().unwrap(),
+            "--table",
+            "wide_floats",
+            "--stats",
+        ],
+        None,
+    );
+    assert!(
+        out_wide.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out_wide.stderr)
+    );
+    let prof: Value = serde_json::from_slice(&out_wide.stdout).unwrap();
+    let col = &prof["columns"][0];
+    assert_eq!(col["max_over_median"].as_f64(), Some(1e308));
+}

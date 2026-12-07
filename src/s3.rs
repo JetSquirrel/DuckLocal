@@ -58,40 +58,55 @@ pub fn list_buckets(config: &S3Config) -> Result<Vec<String>> {
 }
 
 pub fn list_objects(config: &S3Config, bucket: &str, prefix: &str) -> Result<S3Listing> {
+    list_pages(prefix, |query| {
+        let body = s3_get(config, Some(bucket), query)?;
+        Ok(quick_xml::de::from_str(&body)?)
+    })
+}
+
+fn list_pages(
+    prefix: &str,
+    mut fetch: impl FnMut(&[(String, String)]) -> Result<ListBucketResult>,
+) -> Result<S3Listing> {
     let mut listing = S3Listing::default();
     let mut token: Option<String> = None;
+    let mut seen_tokens = std::collections::HashSet::new();
     loop {
         let mut query = vec![
             ("list-type".to_string(), "2".to_string()),
             ("delimiter".to_string(), "/".to_string()),
             ("prefix".to_string(), prefix.to_string()),
-            ("max-keys".to_string(), "1000".to_string()),
+            (
+                "max-keys".to_string(),
+                (MAX_LIST_ENTRIES - listing.objects.len() - listing.prefixes.len()).to_string(),
+            ),
         ];
         if let Some(token) = &token {
             query.push(("continuation-token".to_string(), token.clone()));
         }
-        let body = s3_get(config, Some(bucket), &query)?;
-        let page: ListBucketResult = quick_xml::de::from_str(&body)?;
+        let page = fetch(&query)?;
+        let remaining = MAX_LIST_ENTRIES - listing.prefixes.len() - listing.objects.len();
+        let prefixes = page.common_prefixes.into_iter().map(|p| p.prefix);
+        let objects = page.contents.into_iter().filter(|c| c.key != prefix);
+        let added = prefixes.len().min(remaining);
+        listing.prefixes.extend(prefixes.take(added));
         listing
-            .prefixes
-            .extend(page.common_prefixes.into_iter().map(|p| p.prefix));
-        listing.objects.extend(
-            page.contents
-                .into_iter()
-                // A "folder marker" object duplicates its own prefix entry.
-                .filter(|c| c.key != prefix)
-                .map(|c| S3Object {
-                    key: c.key,
-                    size: c.size,
-                }),
-        );
-        let done = !page.is_truncated
-            || listing.prefixes.len() + listing.objects.len() >= MAX_LIST_ENTRIES;
-        if done {
+            .objects
+            .extend(objects.take(remaining - added).map(|object| S3Object {
+                key: object.key,
+                size: object.size,
+            }));
+        if !page.is_truncated {
             break;
         }
+        let hit_cap = listing.prefixes.len() + listing.objects.len() >= MAX_LIST_ENTRIES;
         token = page.next_continuation_token;
-        if token.is_none() {
+        if hit_cap
+            || seen_tokens.len() >= MAX_LIST_ENTRIES
+            || !token
+                .as_ref()
+                .is_some_and(|t| !t.is_empty() && seen_tokens.insert(t.clone()))
+        {
             break;
         }
     }
@@ -105,21 +120,42 @@ struct Endpoint {
     /// AWS S3 requires virtual-hosted style; S3-compatible services
     /// (MinIO, R2, OSS) commonly serve path style.
     virtual_hosted: bool,
+    prefix: String,
 }
 
-fn parse_endpoint(raw: &str) -> Endpoint {
-    let (scheme, rest) = match raw.split_once("://") {
-        Some(("http", rest)) => ("http", rest),
-        Some((_, rest)) => ("https", rest),
-        None => ("https", raw),
+fn parse_endpoint(raw: &str) -> Result<Endpoint> {
+    let url = if raw.contains("://") {
+        raw.to_owned()
+    } else {
+        format!("https://{raw}")
     };
-    let host = rest.trim_end_matches('/').to_string();
-    let virtual_hosted = host.contains("amazonaws.com");
-    Endpoint {
+    let uri: ureq::http::Uri = url.parse()?;
+    let scheme = match uri.scheme_str() {
+        Some("https") => "https",
+        Some("http") => "http",
+        _ => anyhow::bail!("Unsupported S3 endpoint scheme"),
+    };
+    let authority = uri
+        .authority()
+        .ok_or_else(|| anyhow!("Missing S3 endpoint host"))?;
+    anyhow::ensure!(
+        !authority.as_str().contains('@') && uri.query().is_none(),
+        "Unexpected credentials or query in S3 endpoint"
+    );
+    let mut host = authority.host().to_ascii_lowercase();
+    anyhow::ensure!(!host.is_empty(), "Missing S3 endpoint host");
+    let virtual_hosted = host.ends_with(".amazonaws.com") || host.ends_with(".amazonaws.com.cn");
+    if let Some(port) = authority.port_u16() {
+        if port != if scheme == "https" { 443 } else { 80 } {
+            host.push_str(&format!(":{port}"));
+        }
+    }
+    Ok(Endpoint {
         scheme,
         host,
         virtual_hosted,
-    }
+        prefix: uri.path().trim_end_matches('/').to_owned(),
+    })
 }
 
 /// Signed GET against the bucket (`None` = service-level ListBuckets) and
@@ -165,13 +201,29 @@ fn s3_get_once(
     bucket: Option<&str>,
     query: &[(String, String)],
 ) -> Result<S3Response> {
-    let endpoint = parse_endpoint(&config.endpoint);
+    let endpoint = parse_endpoint(&config.endpoint)?;
     let (host, path) = match bucket {
         Some(bucket) if endpoint.virtual_hosted => {
-            (format!("{bucket}.{}", endpoint.host), "/".to_string())
+            anyhow::ensure!(
+                !bucket.is_empty()
+                    && bucket.split('.').all(|label| !label.is_empty()
+                        && !label.starts_with('-')
+                        && !label.ends_with('-')
+                        && label
+                            .bytes()
+                            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')),
+                "Invalid S3 bucket name"
+            );
+            (
+                format!("{bucket}.{}", endpoint.host),
+                format!("{}/", endpoint.prefix),
+            )
         }
-        Some(bucket) => (endpoint.host.clone(), format!("/{bucket}")),
-        None => (endpoint.host.clone(), "/".to_string()),
+        Some(bucket) => (
+            endpoint.host,
+            format!("{}/{}", endpoint.prefix, uri_encode(bucket)),
+        ),
+        None => (endpoint.host, format!("{}/", endpoint.prefix)),
     };
     let url = format!(
         "{}://{}{}{}",
@@ -198,11 +250,13 @@ fn s3_get_once(
         "UNSIGNED-PAYLOAD",
     );
 
-    let agent: ureq::Agent = ureq::Agent::config_builder()
-        .http_status_as_error(false)
-        .build()
-        .into();
-    let mut response = agent
+    static HTTP: std::sync::LazyLock<ureq::Agent> = std::sync::LazyLock::new(|| {
+        ureq::Agent::config_builder()
+            .http_status_as_error(false)
+            .build()
+            .into()
+    });
+    let mut response = HTTP
         .get(&url)
         .header("x-amz-date", &amz_date)
         .header("x-amz-content-sha256", "UNSIGNED-PAYLOAD")
@@ -232,19 +286,28 @@ fn s3_get_once(
     })
 }
 
-fn encode_query(query: &[(String, String)]) -> String {
-    if query.is_empty() {
-        return String::new();
-    }
-    let pairs: Vec<String> = query
+fn format_query(query: &[(String, String)]) -> String {
+    let mut params: Vec<_> = query
         .iter()
-        .map(|(k, v)| format!("{}={}", uri_encode(k), uri_encode(v)))
+        .map(|(k, v)| (uri_encode(k), uri_encode(v)))
         .collect();
-    format!("?{}", pairs.join("&"))
+    params.sort_unstable();
+    params
+        .into_iter()
+        .map(|(k, v)| format!("{k}={v}"))
+        .collect::<Vec<_>>()
+        .join("&")
 }
 
-/// RFC 3986 unreserved characters pass through; everything else is
-/// percent-encoded. Query values never need literal `/` preserved.
+fn encode_query(query: &[(String, String)]) -> String {
+    if query.is_empty() {
+        String::new()
+    } else {
+        format!("?{}", format_query(query))
+    }
+}
+
+/// RFC 3986 percent-encoding (unreserved chars pass through; `/` is encoded).
 fn uri_encode(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for byte in s.bytes() {
@@ -292,12 +355,7 @@ fn sigv4_authorization(
     let date_stamp = &amz_date[..8];
     let scope = format!("{date_stamp}/{region}/{service}/aws4_request");
 
-    let mut params: Vec<(String, String)> = query.to_vec();
-    params.sort();
-    let canonical_query: Vec<String> = params
-        .iter()
-        .map(|(k, v)| format!("{}={}", uri_encode(k), uri_encode(v)))
-        .collect();
+    let canonical_query = format_query(query);
 
     let mut signed: Vec<(String, String)> = headers.to_vec();
     signed.sort();
@@ -306,7 +364,7 @@ fn sigv4_authorization(
     let signed_headers = signed_headers.join(";");
     let canonical_request = format!(
         "{method}\n{path}\n{}\n{canonical_headers}\n{signed_headers}\n{payload_hash}",
-        canonical_query.join("&")
+        canonical_query
     );
     let string_to_sign = format!(
         "AWS4-HMAC-SHA256\n{amz_date}\n{scope}\n{}",
@@ -438,12 +496,23 @@ mod tests {
 
     #[test]
     fn endpoint_parsing() {
-        let aws = parse_endpoint("s3.amazonaws.com");
+        let aws = parse_endpoint("s3.amazonaws.com").unwrap();
         assert_eq!(aws.scheme, "https");
         assert_eq!(aws.host, "s3.amazonaws.com");
         assert!(aws.virtual_hosted);
 
-        let minio = parse_endpoint("http://localhost:9000/");
+        let proxy = parse_endpoint("https://amazonaws.com.local:443/s3").unwrap();
+        assert!(!proxy.virtual_hosted);
+        assert_eq!(
+            (proxy.host.as_str(), proxy.prefix.as_str()),
+            ("amazonaws.com.local", "/s3")
+        );
+        assert_eq!(
+            format_query(&[("a".into(), "1".into()), ("{".into(), "1".into())]),
+            "%7B=1&a=1"
+        );
+
+        let minio = parse_endpoint("http://localhost:9000/").unwrap();
         assert_eq!(minio.scheme, "http");
         assert_eq!(minio.host, "localhost:9000");
         assert!(!minio.virtual_hosted);
@@ -477,6 +546,29 @@ mod tests {
             .map(|b| b.name)
             .collect();
         assert_eq!(names, vec!["logs", "data"]);
+    }
+
+    #[test]
+    fn pagination_honors_capacity_and_stops_at_repeated_tokens() {
+        let page = |count: usize| ListBucketResult {
+            common_prefixes: vec![],
+            contents: (0..count)
+                .map(|i| Contents {
+                    key: format!("item{i}"),
+                    size: 1,
+                })
+                .collect(),
+            is_truncated: true,
+            next_continuation_token: Some("more".into()),
+        };
+        let mut pages = [page(MAX_LIST_ENTRIES - 1), page(3)].into_iter();
+        let listing = list_pages("", |_| Ok(pages.next().unwrap())).unwrap();
+        assert_eq!(listing.objects.len(), MAX_LIST_ENTRIES);
+        let mut pages = [page(0), page(0)].into_iter();
+        assert!(list_pages("", |_| Ok(pages.next().unwrap()))
+            .unwrap()
+            .objects
+            .is_empty());
     }
 
     #[test]

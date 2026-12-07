@@ -506,18 +506,28 @@ pub(crate) fn is_numeric_arrow(name: &str) -> bool {
 /// `|` is escaped because an unescaped one ends the cell early and shifts every
 /// column after it. A backslash is escaped only where it would otherwise be
 /// read as escaping the pipe, so `C:\Users` stays as written.
-fn markdown_cell(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut chars = text.chars().peekable();
-    while let Some(ch) = chars.next() {
+fn write_markdown_str(out: &mut String, text: &str) {
+    let mut start = 0;
+    for (i, ch) in text.match_indices(['|', '\n', '\r']) {
+        let part = &text[start..i];
+        out.push_str(part);
         match ch {
-            '\\' if chars.peek() == Some(&'|') => out.push_str("\\\\"),
-            '|' => out.push_str("\\|"),
-            '\n' => out.push_str("<br>"),
-            '\r' => {}
-            _ => out.push(ch),
+            "|" => {
+                let slashes = part.bytes().rev().take_while(|&b| b == b'\\').count();
+                out.extend(std::iter::repeat_n('\\', slashes + 1));
+                out.push('|');
+            }
+            "\n" => out.push_str("<br>"),
+            _ => {}
         }
+        start = i + 1;
     }
+    out.push_str(&text[start..]);
+}
+
+pub(crate) fn markdown_cell(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    write_markdown_str(&mut out, text);
     out
 }
 
@@ -746,6 +756,9 @@ pub fn error_byte_range(sql: &str, message: &str) -> Option<Range<usize>> {
         let Ok(number) = digits.parse::<usize>() else {
             continue;
         };
+        if number == 0 {
+            continue;
+        }
         let caret = rendered.next().unwrap_or("");
         let padding = caret.len() - caret.trim_start_matches(' ').len();
         let label = "LINE ".len() + digits.len() + ": ".len();
@@ -766,6 +779,7 @@ pub fn error_byte_range(sql: &str, message: &str) -> Option<Range<usize>> {
             .map(|ix| line_start + ix)
             .unwrap_or(sql.len());
         let line = &sql[line_start..line_end];
+        let line = line.strip_suffix('\r').unwrap_or(line);
         // Trust the position only while the rendered line is the SQL's own;
         // otherwise the column maps to text the user never wrote.
         if shown != line {
@@ -1081,33 +1095,36 @@ fn returns_rows(sql: &str) -> bool {
             | "from"
             | "table"
             | "pivot"
+            | "unpivot"
             | "call"
     )
 }
 
 /// Whether `sql` is a query that can sit in a `FROM ( … )` and be run again
-/// without doing anything but read: what a column overview of a result
-/// re-runs. `CALL`, `PRAGMA` and `SHOW` return rows too, but are neither.
+/// to produce a column overview. This checks statement syntax only.
 pub fn is_subquery(sql: &str) -> bool {
     matches!(
         keyword_of(sql).as_str(),
         "select" | "with" | "from" | "values" | "table" | "pivot" | "unpivot"
-    )
+    ) && single_statement(sql).is_ok_and(|body| {
+        crate::cli::validate_sql(body).is_ok()
+            && crate::cli::validate_sql(&format!("SELECT * FROM (\n{body}\n)")).is_ok()
+    })
 }
 
 /// The statement's leading keyword, lowercased, leading line comments skipped.
 fn keyword_of(sql: &str) -> String {
-    let mut rest = sql.trim_start();
-    while let Some(after) = rest.strip_prefix("--") {
-        rest = after
-            .find('\n')
-            .map(|ix| after[ix + 1..].trim_start())
-            .unwrap_or("");
+    let mut rest = sql.trim_start_matches(crate::sql::sql_space);
+    loop {
+        if let Some(end) = crate::sql::comment_end(rest, 0) {
+            rest = rest[end..].trim_start_matches(crate::sql::sql_space);
+        } else if let Some(inner) = rest.strip_prefix('(') {
+            rest = inner.trim_start_matches(crate::sql::sql_space);
+        } else {
+            let end = rest.bytes().take_while(u8::is_ascii_alphabetic).count();
+            return rest[..end].to_ascii_lowercase();
+        }
     }
-    rest.chars()
-        .take_while(|c| c.is_ascii_alphabetic())
-        .collect::<String>()
-        .to_lowercase()
 }
 
 /// Keywords whose presence means the statement may have changed what the
@@ -1500,6 +1517,11 @@ mod tests {
     /// byte ranges into the SQL the editor holds.
     #[test]
     fn error_positions_map_to_sql_bytes() {
+        assert_eq!(
+            error_byte_range("abc\r\ndef", "LINE 1: abc\n          ^"),
+            Some(2..3)
+        );
+        assert_eq!(error_byte_range("abc", "LINE 0: abc\n        ^"), None);
         // A binder error names the column; one caret underlines the token.
         assert_eq!(
             error_byte_range(
@@ -1609,6 +1631,12 @@ mod tests {
 
     #[test]
     fn only_queries_count_as_subqueries() {
+        assert!(returns_rows("/* note */ (SELECT 1)"));
+        assert!(returns_rows("\u{feff}/* note */\u{200b}(\u{2060}SeLeCt 1)"));
+        assert!(returns_rows("UNPIVOT t ON a, b"));
+        assert!(!is_subquery("SELECT 1; SELECT 2"));
+        assert!(!is_subquery("SELECT FROM"));
+        assert!(is_subquery("(SELECT 1)"));
         for sql in [
             "SELECT 1",
             "-- c\nwith x as (select 1) from x",

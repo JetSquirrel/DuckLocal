@@ -54,9 +54,17 @@ impl NumberFormat {
     /// A number in full, where it stands alone: `$1,234.50`, `42.1%`.
     pub(crate) fn full(self, value: f64) -> String {
         match self {
-            NumberFormat::Number { decimals } => grouped(value, decimals),
-            NumberFormat::Percent { decimals } => format!("{}%", grouped(value * 100., decimals)),
-            NumberFormat::Currency { symbol, decimals } => money(symbol, &grouped(value, decimals)),
+            Self::Number { decimals } => grouped(value, decimals),
+            Self::Percent { .. } if value.is_finite() && !(value * 100.).is_finite() => {
+                let notation = format!("{value:e}");
+                let (digits, exponent) = notation.split_once('e').expect("exponential notation");
+                format!(
+                    "{digits}e{}%",
+                    exponent.parse::<i32>().expect("numeric exponent") + 2
+                )
+            }
+            Self::Percent { decimals } => format!("{}%", grouped(value * 100., decimals)),
+            Self::Currency { symbol, decimals } => money(symbol, &grouped(value, decimals)),
         }
     }
 
@@ -67,9 +75,9 @@ impl NumberFormat {
             return self.full(value);
         }
         match self {
-            NumberFormat::Percent { .. } => self.full(value),
-            NumberFormat::Number { .. } => format_value(value),
-            NumberFormat::Currency { symbol, .. } => money(symbol, &format_value(value)),
+            Self::Percent { .. } => self.full(value),
+            Self::Number { .. } => format_value(value),
+            Self::Currency { symbol, .. } => money(symbol, &format_value(value)),
         }
     }
 
@@ -77,21 +85,35 @@ impl NumberFormat {
     /// this format.
     pub(crate) fn ticks(self, ticks: &[f64]) -> Vec<String> {
         match self {
-            NumberFormat::Number { .. } => format_ticks(ticks),
-            NumberFormat::Percent { .. } => {
-                // Rounded back to the tick: 0.07 × 100 is 7.000000000000001.
-                let percents: Vec<f64> = ticks
+            Self::Number { .. } => format_ticks(ticks),
+            Self::Percent { .. } => {
+                if ticks
                     .iter()
-                    .map(|t| (t * 100. * 1e6).round() / 1e6)
+                    .any(|&t| t.is_finite() && !(t * 100.).is_finite())
+                {
+                    return ticks.iter().map(|&t| self.full(t)).collect();
+                }
+                // Round back to tick (0.07 * 100 = 7.000000000000001) without overflowing huge or zeroing tiny ticks.
+                let pcts: Vec<f64> = ticks
+                    .iter()
+                    .map(|&t| {
+                        let pct = t * 100.;
+                        let r = (pct * 1e6).round() / 1e6;
+                        if r.is_finite() && (pct == 0. || r != 0.) {
+                            r
+                        } else {
+                            pct
+                        }
+                    })
                     .collect();
-                format_ticks(&percents)
+                format_ticks(&pcts)
                     .into_iter()
-                    .map(|label| format!("{label}%"))
+                    .map(|s| format!("{s}%"))
                     .collect()
             }
-            NumberFormat::Currency { symbol, .. } => format_ticks(ticks)
+            Self::Currency { symbol, .. } => format_ticks(ticks)
                 .iter()
-                .map(|label| money(symbol, label))
+                .map(|s| money(symbol, s))
                 .collect(),
         }
     }
@@ -99,20 +121,32 @@ impl NumberFormat {
 
 /// A number in full in `format`, or as unformatted labels read it.
 pub(crate) fn full_text(format: Option<NumberFormat>, value: f64) -> String {
-    format.map_or_else(|| format_value(value), |format| format.full(value))
+    format.map_or_else(|| format_value(value), |f| f.full(value))
 }
 
 /// A number where room is short, in `format` or as unformatted labels read it.
 pub(crate) fn short_text(format: Option<NumberFormat>, value: f64) -> String {
-    format.map_or_else(|| format_value(value), |format| format.short(value))
+    format.map_or_else(|| format_value(value), |f| f.short(value))
 }
 
-/// `-$1,234`, not `$-1,234`.
+/// Format currency with minus before symbol (`-$1,234`).
 fn money(symbol: &str, number: &str) -> String {
     match number.strip_prefix('-') {
-        Some(magnitude) => format!("-{symbol}{magnitude}"),
+        Some(mag) => format!("-{symbol}{mag}"),
         None => format!("{symbol}{number}"),
     }
+}
+
+/// Insert thousands commas into an ASCII integer digit string.
+pub(crate) fn insert_commas(whole: &str) -> String {
+    let mut out = String::with_capacity(whole.len() + whole.len() / 3);
+    for (i, ch) in whole.chars().enumerate() {
+        if i > 0 && (whole.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out
 }
 
 /// `value` to `decimals` places, its whole part grouped by thousands.
@@ -120,28 +154,22 @@ fn grouped(value: f64, decimals: u8) -> String {
     if !value.is_finite() {
         return value.to_string();
     }
-    // Half away from zero, as money is rounded: `{:.0}` alone rounds half
-    // to even, and $1,234.50 would read $1,234.
+    // Round half away from zero when scaling stays finite (large finite f64s are already exact integers).
     let scale = 10f64.powi(decimals as i32);
-    let text = format!(
-        "{:.*}",
-        decimals as usize,
-        (value.abs() * scale).round() / scale
-    );
-    let (whole, fraction) = match text.split_once('.') {
-        Some((whole, fraction)) => (whole, Some(fraction)),
-        None => (text.as_str(), None),
+    let scaled = value.abs() * scale;
+    let mag = if scaled.is_finite() {
+        scaled.round() / scale
+    } else {
+        value.abs()
     };
-    let mut out = String::with_capacity(text.len() + whole.len() / 3 + 1);
-    for (i, digit) in whole.chars().enumerate() {
-        if i > 0 && (whole.len() - i) % 3 == 0 {
-            out.push(',');
-        }
-        out.push(digit);
-    }
-    if let Some(fraction) = fraction {
+    let text = format!("{:.*}", decimals as usize, mag);
+    let (whole, frac) = text
+        .split_once('.')
+        .map_or((text.as_str(), None), |(w, f)| (w, Some(f)));
+    let mut out = insert_commas(whole);
+    if let Some(frac) = frac {
         out.push('.');
-        out.push_str(fraction);
+        out.push_str(frac);
     }
     // A minus on a number that rounds to nothing says what `0.00` does not.
     if value < 0. && out.bytes().any(|b| matches!(b, b'1'..=b'9')) {
@@ -176,6 +204,10 @@ mod tests {
         assert_eq!(format("pct0").full(1.), "100%");
         assert_eq!(format("num2").full(1234567.891), "1,234,567.89");
         assert_eq!(format("num0").full(-0.4), "0");
+        assert_eq!(format("pct").full(-1e308), "-1e310%");
+        assert_eq!(format("pct").ticks(&[-1e308, 1e308]), ["-1e310%", "1e310%"]);
+        let large = format("num2").full(-1e307).replace(',', "");
+        assert_eq!(large, format!("{:.2}", -1e307));
         assert_eq!(format("jpy").full(12345.6), "¥12,346");
     }
 

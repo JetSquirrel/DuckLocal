@@ -380,3 +380,29 @@ mod paint {
         );
     }
 }
+
+/// Profile the audit's 50,000-row in-memory table without timing its construction.
+#[test]
+#[ignore = "run separately to avoid competing with other probes"]
+fn wide_profile_in_memory() {
+    let conn = duckdb::Connection::open_in_memory_with_flags(crate::db::config().unwrap()).unwrap();
+    conn.execute_batch(include_str!("../scripts/bench-wide-profile.sql"))
+        .unwrap();
+    let columns = crate::profile::describe(&conn, "wide").unwrap();
+    let run = || crate::profile::run(&conn, "wide", "wide", &columns, None).unwrap();
+    run();
+    let mut samples: Vec<_> = (0..9)
+        .map(|_| {
+            let start = Instant::now();
+            let result = run();
+            let elapsed = start.elapsed();
+            assert_eq!(result["row_count"], 50_000);
+            elapsed
+        })
+        .collect();
+    samples.sort_unstable();
+    eprintln!(
+        "In-memory wide profile median {:0.2} ms",
+        samples[4].as_secs_f64() * 1_000.0
+    );
+}

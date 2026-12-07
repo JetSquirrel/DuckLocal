@@ -1,16 +1,5 @@
-//! The window's log file and crash reports.
-//!
-//! A release build has no console on Windows and is not started from one on
-//! macOS, so what `tracing` writes to stderr reaches no one, and a panic —
-//! which aborts the process (`panic = "abort"`) — leaves nothing behind. The
-//! window therefore also logs to `<data>/logs/ducklocal.log`, and a panic
-//! writes `crash-<unix seconds>.log` beside it *synchronously*, from the hook,
-//! before the abort. A `crash.pending` marker naming that report tells the
-//! next launch to say what happened (`take_pending`).
-//!
-//! Only the window does this: the CLI keeps its stderr, which its caller sees.
+//! Window log file and synchronous panic crash reports under `<data_dir>/logs/`.
 
-use std::fmt::Write as _;
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -21,22 +10,16 @@ use tracing_subscriber::util::SubscriberInitExt;
 use tracing_subscriber::Layer as _;
 
 const LOG_FILE: &str = "ducklocal.log";
-/// The previous launch's log, kept so a crash's lead-up survives the
-/// relaunch that reports it.
 const PREVIOUS_LOG_FILE: &str = "ducklocal.previous.log";
 const REPORT_PREFIX: &str = "crash-";
 const PENDING_MARKER: &str = "crash.pending";
-/// How many crash reports are kept, newest first.
 const KEPT_REPORTS: usize = 10;
 
-/// Where the log and the crash reports live: beside the history store.
 pub fn logs_dir() -> Option<PathBuf> {
-    let dirs = directories::ProjectDirs::from("", "", "DuckLocal")?;
-    Some(dirs.data_dir().join("logs"))
+    directories::ProjectDirs::from("", "", "DuckLocal").map(|dirs| dirs.data_dir().join("logs"))
 }
 
-/// Log to stderr as before and to the log file, then install the panic hook.
-/// A log folder that cannot be made costs the file, never the launch.
+/// Initialize stderr + file tracing and install the synchronous panic hook.
 pub fn init() {
     let filter = || {
         tracing_subscriber::EnvFilter::try_from_default_env()
@@ -59,13 +42,21 @@ pub fn init() {
     }
 }
 
-/// This launch's log, the last one's moved aside.
 fn open_log(dir: &Path) -> Option<File> {
     let log = dir.join(LOG_FILE);
-    if log.exists() {
+    // Serialize rotation across launches; an unsuccessful rotation must never truncate
+    // a log still in use by another process. Appending also keeps small logs together.
+    let rotation = File::options()
+        .create(true)
+        .read(true)
+        .append(true)
+        .open(dir.join("rotation.lock"))
+        .ok()?;
+    rotation.lock().ok()?;
+    if fs::metadata(&log).is_ok_and(|meta| meta.len() >= 8 * 1024 * 1024) {
         fs::rename(&log, dir.join(PREVIOUS_LOG_FILE)).ok();
     }
-    File::create(log).ok()
+    File::options().create(true).append(true).open(log).ok()
 }
 
 fn install_hook(dir: PathBuf) {
@@ -81,14 +72,32 @@ fn install_hook(dir: PathBuf) {
             thread.name().unwrap_or("unnamed"),
             &std::backtrace::Backtrace::force_capture().to_string(),
         );
-        // Each step on its own: a report written without its marker is
-        // still on disk to find.
-        let path = dir.join(format!("{REPORT_PREFIX}{secs}.log"));
-        if fs::write(&path, report).is_ok() {
+        if let Ok(path) = write_report(&dir, secs, &report) {
             fs::write(dir.join(PENDING_MARKER), path.to_string_lossy().as_bytes()).ok();
         }
         previous(info);
     }));
+}
+
+fn write_report(dir: &Path, secs: u64, report: &str) -> std::io::Result<PathBuf> {
+    use std::io::Write;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    loop {
+        let n = NEXT.fetch_add(1, Ordering::Relaxed);
+        let path = dir.join(format!(
+            "{REPORT_PREFIX}{secs}-{}-{n}.log",
+            std::process::id()
+        ));
+        match File::create_new(&path) {
+            Ok(mut file) => {
+                file.write_all(report.as_bytes())?;
+                return Ok(path);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
 }
 
 fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
@@ -99,37 +108,23 @@ fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
         .unwrap_or_else(|| "(no message)".to_string())
 }
 
-/// The report's text. Its first line is the panic message, which is what the
-/// next launch shows.
 fn report_text(message: &str, location: Option<&str>, thread: &str, backtrace: &str) -> String {
-    let mut text = String::new();
-    // `write!` to a String cannot fail.
-    let _ = writeln!(text, "{message}");
-    let _ = writeln!(text);
-    let _ = writeln!(text, "location: {}", location.unwrap_or("unknown"));
-    let _ = writeln!(text, "thread: {thread}");
-    let _ = writeln!(text, "version: {}", env!("CARGO_PKG_VERSION"));
-    let _ = writeln!(
-        text,
-        "os: {} {}",
+    format!(
+        "{message}\n\nlocation: {}\nthread: {thread}\nversion: {}\nos: {} {}\nduckdb: {}\n\n{backtrace}\n",
+        location.unwrap_or("unknown"),
+        env!("CARGO_PKG_VERSION"),
         std::env::consts::OS,
-        std::env::consts::ARCH
-    );
-    let _ = writeln!(text, "duckdb: {}", crate::storage::library_version());
-    let _ = writeln!(text);
-    let _ = writeln!(text, "{backtrace}");
-    text
+        std::env::consts::ARCH,
+        crate::storage::library_version(),
+    )
 }
 
-/// A crash the last run left a report for.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CrashReport {
     pub path: PathBuf,
-    /// The panic message: the report's first line.
     pub summary: String,
 }
 
-/// The report of a crash not yet told about, once: the marker goes with it.
 pub fn take_pending() -> Option<CrashReport> {
     take_pending_in(&logs_dir()?)
 }
@@ -148,12 +143,13 @@ fn take_pending_in(dir: &Path) -> Option<CrashReport> {
     Some(CrashReport { path, summary })
 }
 
-/// Remove all but the newest `keep` reports. Their names carry the time, so
-/// the newest sort last.
 fn prune_reports(dir: &Path, keep: usize) {
     let Ok(entries) = fs::read_dir(dir) else {
         return;
     };
+    let pending = fs::read_to_string(dir.join(PENDING_MARKER))
+        .ok()
+        .map(|p| PathBuf::from(p.trim()));
     let mut reports: Vec<(u64, PathBuf)> = entries
         .flatten()
         .filter_map(|entry| {
@@ -161,15 +157,19 @@ fn prune_reports(dir: &Path, keep: usize) {
             let secs = name
                 .strip_prefix(REPORT_PREFIX)?
                 .strip_suffix(".log")?
+                .split('-')
+                .next()?
                 .parse()
                 .ok()?;
             Some((secs, entry.path()))
         })
         .collect();
     reports.sort();
-    let excess = reports.len().saturating_sub(keep);
-    for (_, path) in reports.into_iter().take(excess) {
-        fs::remove_file(path).ok();
+    let drop_n = reports.len().saturating_sub(keep);
+    for (_, path) in reports.into_iter().take(drop_n) {
+        if pending.as_ref() != Some(&path) {
+            fs::remove_file(path).ok();
+        }
     }
 }
 
@@ -211,6 +211,19 @@ mod tests {
     }
 
     #[test]
+    fn contemporaneous_reports_are_distinct_and_pending_survives_pruning() {
+        let dir = temp_dir("clock");
+        let a = write_report(&dir, 1, "first").unwrap();
+        let b = write_report(&dir, 1, "second").unwrap();
+        assert_ne!(a, b);
+        fs::write(dir.join(PENDING_MARKER), a.to_string_lossy().as_bytes()).unwrap();
+        prune_reports(&dir, 0);
+        assert_eq!(take_pending_in(&dir).unwrap().summary, "first");
+        assert!(!b.exists());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn only_the_newest_reports_are_kept() {
         let dir = temp_dir("prune");
         for secs in [30, 100, 9, 2000] {
@@ -226,5 +239,22 @@ mod tests {
         left.sort();
         assert_eq!(left, ["crash-100.log", "crash-2000.log", "ducklocal.log"]);
         fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_second_log_writer_preserves_the_first_writers_messages() {
+        use std::io::Write;
+        let dir = temp_dir("two_writers");
+        let mut first = open_log(&dir).unwrap();
+        writeln!(first, "first").unwrap();
+        let mut second = open_log(&dir).unwrap();
+        writeln!(second, "second").unwrap();
+        writeln!(first, "third").unwrap();
+        assert_eq!(
+            fs::read_to_string(dir.join(LOG_FILE)).unwrap(),
+            "first\nsecond\nthird\n"
+        );
+        drop((first, second));
+        fs::remove_dir_all(dir).unwrap();
     }
 }

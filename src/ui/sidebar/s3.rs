@@ -131,6 +131,19 @@ fn format_size(bytes: i64) -> String {
     }
 }
 
+fn expand_for_load(
+    expanded_slot: &mut bool,
+    children: &mut S3Children,
+    expanded: bool,
+    target: S3LoadTarget,
+) -> Option<S3LoadTarget> {
+    *expanded_slot = expanded;
+    (expanded && matches!(children, S3Children::NotLoaded | S3Children::Failed(_))).then(|| {
+        *children = S3Children::Loading;
+        target
+    })
+}
+
 impl Sidebar {
     /// Track expansion of S3 nodes and kick off lazy listing on first expand.
     pub(super) fn on_tree_event(&mut self, event: &TreeEvent, cx: &mut Context<Self>) {
@@ -138,28 +151,26 @@ impl Sidebar {
             TreeEvent::Expanded(id) => (id, true),
             TreeEvent::Collapsed(id) => (id, false),
         };
-        if !id.starts_with("s3:") {
+        if !id.starts_with("s3:") || self.state.read(cx).s3_config.is_none() {
             return;
         }
         let Some(browse) = self.s3_browse.as_mut() else {
             return;
         };
         let load = if id == "s3:root" {
-            browse.expanded = expanded;
-            if expanded && matches!(browse.children, S3Children::NotLoaded) {
-                browse.children = S3Children::Loading;
-                Some(S3LoadTarget::Root)
-            } else {
-                None
-            }
+            expand_for_load(
+                &mut browse.expanded,
+                &mut browse.children,
+                expanded,
+                S3LoadTarget::Root,
+            )
         } else if let Some(node) = find_s3_node_mut(&mut browse.children, id) {
-            node.expanded = expanded;
-            if expanded && matches!(node.children, S3Children::NotLoaded) {
-                node.children = S3Children::Loading;
-                Some(S3LoadTarget::Node(node.id.clone()))
-            } else {
-                None
-            }
+            expand_for_load(
+                &mut node.expanded,
+                &mut node.children,
+                expanded,
+                S3LoadTarget::Node(node.id.clone()),
+            )
         } else {
             None
         };
@@ -240,6 +251,9 @@ impl Sidebar {
 
     /// Reload the bucket list (also the retry path after a failure).
     pub(super) fn refresh_s3(&mut self, cx: &mut Context<Self>) {
+        if self.state.read(cx).s3_config.is_none() {
+            return;
+        }
         if let Some(browse) = self.s3_browse.as_mut() {
             browse.expanded = true;
             browse.children = S3Children::Loading;
@@ -345,7 +359,18 @@ mod tests {
     // Deliberately not `use super::*`: a `gpui_kit::*` glob anywhere in the
     // import chain drags gpui's `test` attribute macro into scope and shadows
     // the built-in `#[test]`.
-    use super::{find_s3_node, format_size, S3Children, S3Node, S3NodeKind};
+    use super::{
+        expand_for_load, find_s3_node, format_size, S3Children, S3LoadTarget, S3Node, S3NodeKind,
+    };
+
+    #[test]
+    fn a_failed_listing_retries_only_on_expansion() {
+        let mut children = S3Children::Failed(String::new());
+        let mut expanded = true;
+        assert!(expand_for_load(&mut expanded, &mut children, false, S3LoadTarget::Root).is_none());
+        assert!(expand_for_load(&mut expanded, &mut children, true, S3LoadTarget::Root).is_some());
+        assert!(expand_for_load(&mut expanded, &mut children, true, S3LoadTarget::Root).is_none());
+    }
 
     #[test]
     fn s3_node_labels_and_ids() {

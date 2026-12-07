@@ -610,6 +610,11 @@ static STRINGS: &[(&str, &str, &str)] = &[
     ("notify.connect.failed", "无法打开数据库：{}", "Could not open database: {}"),
 
     // ── src/sources.rs ──────────────────────────────────────────────────
+    (
+        "error.multiple_databases",
+        "只能打开一个数据库：{}、{}",
+        "Only one database can be opened: {}, {}",
+    ),
     ("error.glob_no_match", "没有匹配的文件：{}", "No files match: {}"),
     (
         "error.no_data_files",

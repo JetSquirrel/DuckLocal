@@ -204,16 +204,34 @@ fn inside_heredoc(lines: &[&str], line: usize) -> bool {
 /// nothing but whitespace follows it (anything else is a syntax error, not an
 /// opener).
 fn heredoc_delimiter(line: &str) -> Option<String> {
-    let start = line.find("<<")? + 2;
-    let rest = &line[start..];
-    let delimiter: String = rest
-        .chars()
-        .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
-        .collect();
-    if delimiter.is_empty() || !rest[delimiter.len()..].trim().is_empty() {
-        return None;
+    let mut chars = line.char_indices();
+    while let Some((i, ch)) = chars.next() {
+        match ch {
+            '#' => break,
+            '/' if line[i..].starts_with("//") => break,
+            '"' => {
+                while let Some((_, ch)) = chars.next() {
+                    match ch {
+                        '\\' => {
+                            chars.next();
+                        }
+                        '"' => break,
+                        _ => {}
+                    }
+                }
+            }
+            '<' if line[i..].starts_with("<<") => {
+                let delimiter = line[i + 2..].trim_end();
+                return (!delimiter.is_empty()
+                    && delimiter
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'_'))
+                .then(|| delimiter.to_owned());
+            }
+            _ => {}
+        }
     }
-    Some(delimiter)
+    None
 }
 
 /// The cursor follows `query = query.`, possibly part-way into the name.
@@ -294,7 +312,10 @@ fn block_at(source: &str, lines: &[&str], line: usize, before: &str) -> Option<S
         return file
             .blocks
             .iter()
-            .find(|block| block.line <= line && line <= block.end_line)
+            .find(|block| {
+                let pos = (line, before.chars().count() + 1);
+                (block.line, block.col) <= pos && pos <= (block.end_line, block.end_col)
+            })
             .map(|block| block.kind.clone());
     }
 
@@ -396,6 +417,17 @@ mod tests {
     const SPEC: &str = "query \"revenue\" {\n  sql = <<SQL\n    SELECT 1\n  SQL\n}\n\nplot \"p\" {\n  type = \"bar\"\n  query = query.revenue\n  x = channel\n}\n";
 
     #[test]
+    fn adjacent_blocks_complete_at_the_cursor_column() {
+        let source = r#"query "q" {sql = "SELECT 1"}   plot "p" {} "#;
+        let col = source.rfind('{').unwrap() + 2;
+        assert_eq!(labels(&complete(source, 1, col)), super::PLOT_ATTRS);
+        assert_eq!(
+            labels(&complete(source, 1, source.len() + 1)),
+            super::BLOCKS
+        );
+    }
+
+    #[test]
     fn block_types_at_the_top_level() {
         let candidates = complete("", 1, 1);
         assert_eq!(labels(&candidates), BLOCKS);
@@ -489,6 +521,13 @@ mod tests {
 
     #[test]
     fn inside_a_heredoc_there_is_nothing_to_offer() {
+        assert_eq!(super::heredoc_delimiter(r#"title = "x = <<SQL""#), None);
+        assert_eq!(super::heredoc_delimiter("plot {} // x = <<SQL"), None);
+        assert_eq!(super::heredoc_delimiter("plot {} # x = <<SQL"), None);
+        assert_eq!(
+            super::heredoc_delimiter(r#"query "x=y" { sql = <<SQL"#).as_deref(),
+            Some("SQL")
+        );
         // Line 3 of SPEC is the SQL body.
         assert_eq!(complete(SPEC, 3, 5), Vec::new());
         // The attribute context returns on the line after the delimiter.
