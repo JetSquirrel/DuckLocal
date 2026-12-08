@@ -1804,6 +1804,7 @@ dependencies = [
  "sqlformat",
  "tracing",
  "tracing-subscriber",
+ "tree-sitter",
  "unicode-width",
  "ureq",
  "windows-sys 0.61.2",
