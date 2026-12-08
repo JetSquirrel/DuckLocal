@@ -64,10 +64,12 @@ ducklocal examples/orders_dashboard/dashboard.dash
 <td width="50%" valign="top">
 
 ### ⌨️ SQL editor
-- Syntax highlighting, autocompletion and formatting
+- Syntax highlighting that reads SQL the way DuckDB does: double-quoted names are names, not strings, and FROM-first queries are coloured too
+- Autocompletion and formatting
 - Multiple tabs; run with `Cmd+Enter` / `Ctrl+Enter`
+- Errors underline the spot DuckDB points at, with a tip for common slips such as a string written in double quotes
 - `EXPLAIN` for the query plan, and a profiler (`EXPLAIN ANALYZE`) that shows where time goes
-- Notebooks: a `.sql` file of SQL, Markdown, plot and dash cells (`-- %%` markers): each SQL cell with its own results, plot cells that chart them, and dash cells that hold a whole `.dash` dashboard with click-to-filter
+- Notebooks: a `.sql` file of SQL, Markdown, plot and dash cells (`-- %%` markers): each SQL cell with its own results, plot cells that chart them, and dash cells that hold a whole `.dash` dashboard with click-to-filter. Jupyter's keys work too: Esc, then <kbd>A</kbd> or <kbd>B</kbd> adds a cell
 
 </td>
 <td width="50%" valign="top">
@@ -132,7 +134,17 @@ ducklocal examples/orders_dashboard/dashboard.dash
 | Hide or show the sidebar | <kbd>⌘</kbd> <kbd>B</kbd> | <kbd>Ctrl</kbd> <kbd>B</kbd> |
 | Larger / smaller / default interface | <kbd>⌘</kbd> <kbd>+</kbd> / <kbd>⌘</kbd> <kbd>−</kbd> / <kbd>⌘</kbd> <kbd>0</kbd> | <kbd>Ctrl</kbd> <kbd>+</kbd> / <kbd>Ctrl</kbd> <kbd>−</kbd> / <kbd>Ctrl</kbd> <kbd>0</kbd> |
 
-The menu bar lists every command with its shortcut, and the [SQL editor guide](https://ducklocal.app/docs/sql-editor#keyboard-shortcuts) has the editing keys.
+In a notebook, <kbd>Esc</kbd> leaves the cell's editor for Jupyter-style command mode, where single keys act on the selected cell:
+
+| In a notebook | Keys |
+| --- | --- |
+| Add a SQL cell above / below | <kbd>Esc</kbd>, then <kbd>A</kbd> / <kbd>B</kbd> |
+| Edit the selected cell | <kbd>Enter</kbd> |
+| Select the cell above / below | <kbd>↑</kbd> / <kbd>↓</kbd>, or <kbd>K</kbd> / <kbd>J</kbd> |
+| Run a cell and move to the next | <kbd>⇧</kbd> <kbd>↵</kbd> |
+| Run a cell and add a SQL cell below | <kbd>⌥</kbd> <kbd>↵</kbd> (<kbd>Alt</kbd> <kbd>Enter</kbd> on Windows and Linux) |
+
+The menu bar lists every command with its shortcut. The [SQL editor guide](https://ducklocal.app/docs/sql-editor#keyboard-shortcuts) has the editing keys, and the [notebooks guide](https://ducklocal.app/docs/notebooks#keys) the notebook ones.
 
 ## Built for AI agents
 
@@ -222,7 +234,7 @@ Bug reports and ideas are welcome in [GitHub Issues](https://github.com/JetSquir
 | Project | Used for |
 | --- | --- |
 | [DuckDB](https://duckdb.org/), through [duckdb-rs](https://github.com/duckdb/duckdb-rs) | The SQL engine, the file readers and extensions |
-| [gpui-kit](https://crates.io/crates/gpui-kit) | The native interface, drawn with GPUI, and the editor's SQL highlighting |
+| [gpui-kit](https://crates.io/crates/gpui-kit) | The native interface, drawn with GPUI, and the SQL grammar DuckLocal's highlighting starts from |
 | [calamine](https://github.com/tafia/calamine) | Reading Excel and OpenDocument spreadsheets |
 | [sqlformat](https://crates.io/crates/sqlformat) | SQL formatting |
 | [OpenStreetMap](https://www.openstreetmap.org/copyright) | The optional base map under map charts |

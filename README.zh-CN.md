@@ -64,10 +64,12 @@ ducklocal examples/orders_dashboard/dashboard.dash
 <td width="50%" valign="top">
 
 ### ⌨️ SQL 编辑器
-- 语法高亮、自动补全、格式化
+- 按 DuckDB 的读法高亮 SQL：双引号里的是名称，不当作字符串；FROM 开头的查询也会着色
+- 自动补全、格式化
 - 多 Tab，`Cmd+Enter` / `Ctrl+Enter` 运行
+- 报错时在 DuckDB 指出的位置画下划线，常见失误（比如用双引号写字符串）会附一条提示
 - 用 `EXPLAIN` 查看执行计划，用“性能分析”（`EXPLAIN ANALYZE`）找出耗时的算子
-- 笔记本：用 `-- %%` 标记分隔 SQL、Markdown、Plot 和 Dash 单元格的 `.sql` 文件：每个 SQL 单元格有自己的结果，Plot 单元格把结果画成图，Dash 单元格里可以写整段 `.dash` 仪表盘（支持点击联动筛选）
+- 笔记本：用 `-- %%` 标记分隔 SQL、Markdown、Plot 和 Dash 单元格的 `.sql` 文件：每个 SQL 单元格有自己的结果，Plot 单元格把结果画成图，Dash 单元格里可以写整段 `.dash` 仪表盘（支持点击联动筛选）。也支持 Jupyter 快捷键：按 Esc 后，<kbd>A</kbd> 或 <kbd>B</kbd> 添加单元格
 
 </td>
 <td width="50%" valign="top">
@@ -132,7 +134,17 @@ ducklocal examples/orders_dashboard/dashboard.dash
 | 隐藏或显示侧边栏 | <kbd>⌘</kbd> <kbd>B</kbd> | <kbd>Ctrl</kbd> <kbd>B</kbd> |
 | 放大 / 缩小 / 恢复界面大小 | <kbd>⌘</kbd> <kbd>+</kbd> / <kbd>⌘</kbd> <kbd>−</kbd> / <kbd>⌘</kbd> <kbd>0</kbd> | <kbd>Ctrl</kbd> <kbd>+</kbd> / <kbd>Ctrl</kbd> <kbd>−</kbd> / <kbd>Ctrl</kbd> <kbd>0</kbd> |
 
-菜单栏列出了所有命令及其快捷键，编辑相关的按键见 [SQL 编辑器指南](https://ducklocal.app/docs/zh/sql-editor#键盘快捷键)。
+在笔记本里，按 <kbd>Esc</kbd> 离开单元格的编辑器，进入 Jupyter 式的命令模式，这时单个按键作用于选中的单元格：
+
+| 在笔记本里 | 按键 |
+| --- | --- |
+| 在上方 / 下方添加 SQL 单元格 | <kbd>Esc</kbd>，再按 <kbd>A</kbd> / <kbd>B</kbd> |
+| 编辑选中的单元格 | <kbd>Enter</kbd> |
+| 选中上一个 / 下一个单元格 | <kbd>↑</kbd> / <kbd>↓</kbd>，或 <kbd>K</kbd> / <kbd>J</kbd> |
+| 运行单元格并跳到下一个 | <kbd>⇧</kbd> <kbd>↵</kbd> |
+| 运行单元格并在下方新建 SQL 单元格 | <kbd>⌥</kbd> <kbd>↵</kbd>（Windows 和 Linux 上是 <kbd>Alt</kbd> <kbd>Enter</kbd>） |
+
+菜单栏列出了所有命令及其快捷键。编辑相关的按键见 [SQL 编辑器指南](https://ducklocal.app/docs/zh/sql-editor#键盘快捷键)，笔记本的按键见[笔记本指南](https://ducklocal.app/docs/zh/notebooks#keys)。
 
 ## 为 AI Agent 而建
 
@@ -224,7 +236,7 @@ python scripts/check-windows.py target/release/ducklocal.exe
 | 项目 | 用途 |
 | --- | --- |
 | [DuckDB](https://duckdb.org/)，通过 [duckdb-rs](https://github.com/duckdb/duckdb-rs) | SQL 引擎、文件读取和扩展 |
-| [gpui-kit](https://crates.io/crates/gpui-kit) | 用 GPUI 绘制的原生界面，以及编辑器的 SQL 高亮 |
+| [gpui-kit](https://crates.io/crates/gpui-kit) | 用 GPUI 绘制的原生界面，以及 DuckLocal 高亮所基于的 SQL 语法 |
 | [calamine](https://github.com/tafia/calamine) | 读取 Excel 和 OpenDocument 表格 |
 | [sqlformat](https://crates.io/crates/sqlformat) | SQL 格式化 |
 | [OpenStreetMap](https://www.openstreetmap.org/copyright) | 地图图表的可选底图 |
