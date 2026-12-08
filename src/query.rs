@@ -1406,6 +1406,22 @@ fn format_interval(months: i32, days: i32, nanos: i64) -> String {
     parts.join(" ")
 }
 
+/// The text a failed query put in double quotes, meaning a string:
+/// `WHERE level = "error"` makes DuckDB look for a column named `error`,
+/// since double quotes name things and single quotes make strings. Read from
+/// the error alone, whose `LINE` context shows the name still in its quotes.
+pub(crate) fn double_quoted_string(message: &str) -> Option<String> {
+    let column = message
+        .split_once("Referenced column \"")?
+        .1
+        .split_once('"')?
+        .0;
+    let (_, context) = message.split_once("LINE ")?;
+    context
+        .contains(&format!("\"{column}\""))
+        .then(|| column.to_string())
+}
+
 /// The date part a failed query left unquoted, as SQL Server's dialect
 /// writes it: `date_trunc(month, d)` makes DuckDB look for a column named
 /// `month`. Read from the error alone, whose `LINE` context quotes the call.
@@ -1507,6 +1523,30 @@ mod tests {
             .unwrap()
             .to_string();
         assert_eq!(unquoted_date_part(&error), None, "{error}");
+    }
+
+    #[test]
+    fn a_double_quoted_string_is_named_from_the_error() {
+        let conn = mem();
+        conn.execute_batch("CREATE TABLE logs(\"Level\" VARCHAR)")
+            .unwrap();
+        let error = conn
+            .prepare("SELECT * FROM logs WHERE Level=\"error\"")
+            .err()
+            .unwrap()
+            .to_string();
+        assert_eq!(
+            double_quoted_string(&error).as_deref(),
+            Some("error"),
+            "{error}"
+        );
+        // A missing column written bare is a typo, not a string.
+        let error = conn
+            .prepare("SELECT * FROM logs WHERE Levle = 'error'")
+            .err()
+            .unwrap()
+            .to_string();
+        assert_eq!(double_quoted_string(&error), None, "{error}");
     }
 
     fn mem() -> Connection {

@@ -54,7 +54,20 @@ const EDITOR_INSETS: f32 = 18.;
 /// The column left of each cell holding its run button and run number.
 const GUTTER_WIDTH: f32 = 40.;
 /// The space between cells, where the `+` appears.
-const GAP_HEIGHT: f32 = 14.;
+const GAP_HEIGHT: f32 = 10.;
+/// Key context on the notebook, for its Jupyter keys.
+pub const NOTEBOOK_KEY_CONTEXT: &str = "Notebook";
+
+gpui_kit::actions!(
+    notebook,
+    [
+        /// ⌥↵: run the cell, then start a new SQL cell under it.
+        RunAndInsertBelow,
+        /// Esc: leave the cell's editor for the notebook ("command mode"),
+        /// where A, B, Enter and the arrows act on the selected cell.
+        EnterCommandMode
+    ]
+);
 /// Ids for dash cells' dashboards, apart from any tab's: a dashboard keys its
 /// row sizes on its id.
 static NEXT_DASHBOARD_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1 << 40);
@@ -138,6 +151,8 @@ pub struct Notebook {
     /// Run all is under way: its dash cells run when the queue empties.
     dashboards_after_run: bool,
     scroll: ScrollHandle,
+    /// Focused when no cell's editor is: Jupyter's command mode.
+    focus_handle: FocusHandle,
     /// The reason a file could not be read, shown in place of the cells.
     load_error: Option<String>,
     _worker: Option<Task<()>>,
@@ -166,6 +181,7 @@ impl Notebook {
             stop_on_failure: false,
             dashboards_after_run: false,
             scroll: ScrollHandle::new(),
+            focus_handle: cx.focus_handle(),
             load_error: None,
             _worker: None,
             _subscriptions: Vec::new(),
@@ -287,6 +303,7 @@ impl Notebook {
             if kind == CellKind::Sql {
                 state.lsp_mut().completion_provider =
                     Some(completion::SqlCompletionProvider::new(self.state.clone()));
+                state.set_highlighter_factory(crate::ui::sql_highlight::factory(), cx);
             }
             state.set_value(source.to_string(), window, cx);
             (
@@ -433,6 +450,20 @@ impl Notebook {
         let at = after
             .and_then(|id| self.index_of(id))
             .map_or(self.cells.len(), |ix| ix + 1);
+        self.insert_cell_at(kind, at, true, window, cx);
+    }
+
+    /// Put a new cell at index `at`, selected. `focus` puts the cursor in
+    /// it; without, the notebook keeps focus, as Jupyter's A and B do.
+    fn insert_cell_at(
+        &mut self,
+        kind: CellKind,
+        at: usize,
+        focus: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let at = at.min(self.cells.len());
         // A plot starts as a bar of the result above it, and a dash cell as
         // a dashboard of that SQL with that bar — something to see at once
         // and edit from — and, with a result to draw, shows it.
@@ -459,9 +490,91 @@ impl Notebook {
         if matches!(kind, CellKind::Plot | CellKind::Dash) && columns.is_some() {
             self.cells[at].editing = false;
             self.selected = Some(id);
-        } else {
+        } else if focus {
             self.focus_cell(id, window, cx);
+        } else {
+            self.selected = Some(id);
+            self.scroll.scroll_to_item(at);
         }
+        cx.notify();
+    }
+
+    /// Esc: the notebook takes focus from the cell's editor. Leaving a
+    /// Markdown, plot or dash cell's editor shows it rendered (its blur
+    /// handler does that).
+    fn enter_command_mode(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.selected.is_none() {
+            self.selected = self.cells.first().map(|cell| cell.id);
+        }
+        self.focus_handle.focus(window, cx);
+        cx.notify();
+    }
+
+    /// ⌥↵: run the selected cell, then a new SQL cell under it, to type in.
+    fn run_and_insert_below(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(id) = self.selected.or(self.cells.first().map(|cell| cell.id)) else {
+            return;
+        };
+        self.run_cell(id, window, cx);
+        self.insert_cell(CellKind::Sql, Some(id), window, cx);
+    }
+
+    /// Jupyter's command-mode keys, while the notebook rather than a cell's
+    /// editor has focus: A and B add a SQL cell above or below the selected
+    /// one, Enter edits it, ↑/↓ (or K/J) select the cell above or below.
+    fn command_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.focus_handle.is_focused(window) {
+            return;
+        }
+        let keystroke = &event.keystroke;
+        let modifiers = keystroke.modifiers;
+        if modifiers.control || modifiers.alt || modifiers.platform || modifiers.function {
+            return;
+        }
+        let selected = self
+            .selected
+            .and_then(|id| self.index_of(id))
+            .or((!self.cells.is_empty()).then_some(0));
+        let handled = match (keystroke.key.as_str(), modifiers.shift) {
+            ("a", false) => {
+                let at = selected.unwrap_or(0);
+                self.insert_cell_at(CellKind::Sql, at, false, window, cx);
+                true
+            }
+            ("b", false) => {
+                let at = selected.map_or(self.cells.len(), |ix| ix + 1);
+                self.insert_cell_at(CellKind::Sql, at, false, window, cx);
+                true
+            }
+            ("enter", false) => {
+                if let Some(ix) = selected {
+                    let id = self.cells[ix].id;
+                    self.focus_cell(id, window, cx);
+                }
+                true
+            }
+            ("up" | "k", false) => {
+                self.select_index(selected.map_or(0, |ix| ix.saturating_sub(1)), cx);
+                true
+            }
+            ("down" | "j", false) => {
+                self.select_index(selected.map_or(0, |ix| ix + 1), cx);
+                true
+            }
+            _ => false,
+        };
+        if handled {
+            cx.stop_propagation();
+        }
+    }
+
+    /// Select the cell at `ix` (clamped), leaving focus with the notebook.
+    fn select_index(&mut self, ix: usize, cx: &mut Context<Self>) {
+        let Some(ix) = self.cells.len().checked_sub(1).map(|last| ix.min(last)) else {
+            return;
+        };
+        self.selected = Some(self.cells[ix].id);
+        self.scroll.scroll_to_item(ix);
         cx.notify();
     }
 
@@ -971,37 +1084,59 @@ impl Notebook {
             (_, RunState::Idle, None) => None,
         };
         let busy = cell.run != RunState::Idle;
+        let keep = selected || busy;
+        let failed = cell.failed;
+        let marker_text = |marker: SharedString| {
+            div()
+                .text_xs()
+                .font_family(theme.mono_font_family.clone())
+                .text_color(if failed {
+                    theme.danger
+                } else {
+                    theme.muted_foreground
+                })
+                .child(marker)
+        };
+        // The run button and the run number share one slot, level with the
+        // first line of code: the number shows there until the pointer is on
+        // the cell, then the button takes its place. A selected or running
+        // cell keeps the button, with the number under it.
         let gutter = v_flex()
             .w(crate::ui::scale::design(GUTTER_WIDTH))
             .flex_none()
             .items_center()
             .gap_0p5()
-            .pt_1()
+            .pt(px(3.))
             .when(cell.kind == CellKind::Sql, |this| {
-                this.child(
-                    hover_only(div(), selected || busy).child(
-                        Button::new(("cell-run", id as usize))
-                            .ghost()
-                            .xsmall()
-                            .icon(IconName::Play)
-                            .loading(cell.run == RunState::Running)
-                            .tooltip(tr("notebook.cell.run.tooltip"))
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.run_cell(id, window, cx)
-                            })),
-                    ),
-                )
-                .children(marker.map(|marker| {
-                    div()
-                        .text_xs()
-                        .font_family(theme.mono_font_family.clone())
-                        .text_color(if cell.failed {
-                            theme.danger
-                        } else {
-                            theme.muted_foreground
-                        })
-                        .child(marker)
-                }))
+                let slot = div()
+                    .relative()
+                    .child(
+                        hover_only(div(), keep).child(
+                            Button::new(("cell-run", id as usize))
+                                .ghost()
+                                .xsmall()
+                                .icon(IconName::Play)
+                                .loading(cell.run == RunState::Running)
+                                .tooltip(tr("notebook.cell.run.tooltip"))
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.run_cell(id, window, cx)
+                                })),
+                        ),
+                    )
+                    .when(!keep, |slot| {
+                        slot.children(marker.clone().map(|marker| {
+                            div()
+                                .absolute()
+                                .inset_0()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .group_hover(group.clone(), |style| style.opacity(0.))
+                                .child(marker_text(marker))
+                        }))
+                    });
+                this.child(slot)
+                    .when(keep, |this| this.children(marker.clone().map(marker_text)))
             });
 
         // Code sits in a quiet box, the way a code block does in prose.
@@ -1031,7 +1166,7 @@ impl Notebook {
         let body = match cell.kind {
             CellKind::Sql => v_flex()
                 .w_full()
-                .gap_2()
+                .gap_1p5()
                 .child(code_box(&cell.editor))
                 .children(cell.results.clone().map(|results| {
                     // A statement that returned no rows is one line of news,
@@ -1236,24 +1371,41 @@ impl Notebook {
             .w_full()
             .items_start()
             .gap_1()
-            .py_1p5()
+            .py_1()
             .pr_2()
             .rounded(theme.radius)
-            .border_l_2()
-            .border_color(if selected {
-                theme.primary
-            } else {
-                gpui_kit::transparent_black()
-            })
             .when(!selected, |this| {
                 this.hover(|style| style.bg(theme.muted.opacity(0.35)))
             })
+            // A straight bar down the selected cell's left edge; a left
+            // border on a rounded box would curve at its ends.
+            .when(selected, |this| {
+                this.child(
+                    div()
+                        .absolute()
+                        .left_0()
+                        .top_1()
+                        .bottom_1()
+                        .w(px(2.))
+                        .rounded_full()
+                        .bg(theme.primary),
+                )
+            })
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(move |this, _, _, cx| {
+                cx.listener(move |this, _, window, cx| {
                     if this.selected != Some(id) {
                         this.selected = Some(id);
                         cx.notify();
+                    }
+                    // A rendered Markdown or plot cell has no editor to take
+                    // focus: the notebook does, so A, B and Enter act on it.
+                    let rendered = this.index_of(id).is_some_and(|ix| {
+                        let cell = &this.cells[ix];
+                        matches!(cell.kind, CellKind::Markdown | CellKind::Plot) && !cell.editing
+                    });
+                    if rendered {
+                        this.focus_handle.focus(window, cx);
                     }
                 }),
             )
@@ -1380,6 +1532,15 @@ impl Render for Notebook {
         }
         div()
             .id("notebook-cells")
+            .key_context(NOTEBOOK_KEY_CONTEXT)
+            .track_focus(&self.focus_handle)
+            .on_action(cx.listener(|this, _: &EnterCommandMode, window, cx| {
+                this.enter_command_mode(window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &RunAndInsertBelow, window, cx| {
+                this.run_and_insert_below(window, cx)
+            }))
+            .on_key_down(cx.listener(Self::command_key))
             .size_full()
             .overflow_y_scroll()
             .track_scroll(&self.scroll)

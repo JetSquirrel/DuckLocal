@@ -490,6 +490,8 @@ impl Workspace {
         let provider = completion::SqlCompletionProvider::new(self.state.clone());
         let (error_squiggles, error_fill) = editor.update(cx, |state, cx| {
             state.lsp_mut().completion_provider = Some(provider);
+            // DuckDB's SQL: "names" and FROM-first queries.
+            state.set_highlighter_factory(crate::ui::sql_highlight::factory(), cx);
             cx.notify();
             (
                 state.create_decorations_collection(Vec::new(), cx),

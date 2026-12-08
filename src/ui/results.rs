@@ -2180,18 +2180,26 @@ fn running_state(cx: &mut Context<ResultsPanel>) -> AnyElement {
 }
 
 /// A failed query's message, with a line on quoting the date part when
-/// the failure was SQL Server's `date_trunc(month, …)` habit.
+/// the failure was SQL Server's `date_trunc(month, …)` habit, or on single
+/// quotes when a string was written in double ones.
 fn with_date_part_hint(message: &str) -> String {
-    match crate::query::unquoted_date_part(message) {
-        Some(part) => format!(
+    if let Some(part) = crate::query::unquoted_date_part(message) {
+        return format!(
             "{message}\n\n{}",
             trf(
                 "results.failed.date_part_hint",
                 &[&part.to_ascii_lowercase()]
             )
-        ),
-        None => message.to_string(),
+        );
     }
+    if let Some(text) = crate::query::double_quoted_string(message) {
+        let quoted = format!("'{}'", text.replace('\'', "''"));
+        return format!(
+            "{message}\n\n{}",
+            trf("results.failed.double_quote_hint", &[&quoted])
+        );
+    }
+    message.to_string()
 }
 
 fn empty_state(title: &str, subtitle: Option<&str>, cx: &mut Context<ResultsPanel>) -> AnyElement {

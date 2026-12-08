@@ -421,6 +421,11 @@ static STRINGS: &[(&str, &str, &str)] = &[
         "提示：DuckDB 的日期部分要写成字符串，例如 '{}'（带引号）。mssql 扩展用于连接 SQL Server 数据库，不会让 DuckDB 接受 T-SQL 语法。",
         "Tip: DuckDB takes the date part as a string: write '{}' with quotes. The mssql extension connects to SQL Server databases; it does not make DuckDB accept T-SQL syntax.",
     ),
+    (
+        "results.failed.double_quote_hint",
+        "提示：DuckDB 里双引号表示列名或表名，字符串要用单引号，例如 {}。",
+        "Tip: in DuckDB, double quotes name a column or table; strings take single quotes, as in {}.",
+    ),
     ("results.explain.elapsed", "EXPLAIN，耗时 {}", "EXPLAIN, took {}"),
     (
         "results.profile.summary",
@@ -1231,7 +1236,11 @@ static STRINGS: &[(&str, &str, &str)] = &[
         "停止正在运行的语句，并取消排队的单元格",
         "Stop the running statement and drop the queued cells",
     ),
-    ("notebook.add.tooltip", "添加单元格", "Add a cell"),
+    (
+        "notebook.add.tooltip",
+        "添加单元格（Esc 后按 A 在上方、B 在下方添加）",
+        "Add a cell (Esc, then A adds one above, B below)",
+    ),
     ("notebook.add.sql_cell", "SQL 单元格", "SQL cell"),
     ("notebook.add.markdown_cell", "Markdown 单元格", "Markdown cell"),
     ("notebook.add.plot_cell", "Plot 单元格", "Plot cell"),
@@ -1286,8 +1295,8 @@ static STRINGS: &[(&str, &str, &str)] = &[
     ),
     (
         "notebook.cell.run.tooltip",
-        "运行此单元格（⌘↵ / Ctrl+↵；⇧↵ 运行并跳到下一个）",
-        "Run this cell (⌘↵ / Ctrl+↵; ⇧↵ runs and moves on)",
+        "运行此单元格（⌘↵ / Ctrl+↵；⇧↵ 运行并跳到下一个；⌥↵ / Alt+↵ 运行并在下方新建）",
+        "Run this cell (⌘↵ / Ctrl+↵; ⇧↵ runs and moves on; ⌥↵ / Alt+↵ runs and adds a cell below)",
     ),
     ("notebook.cell.move_up", "上移", "Move up"),
     ("notebook.cell.move_down", "下移", "Move down"),

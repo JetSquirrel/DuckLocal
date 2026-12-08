@@ -1778,7 +1778,7 @@ dependencies = [
 
 [[package]]
 name = "ducklocal"
-version = "0.6.1"
+version = "0.7.0"
 dependencies = [
  "anyhow",
  "calamine",
@@ -1804,6 +1804,7 @@ dependencies = [
  "sqlformat",
  "tracing",
  "tracing-subscriber",
+ "tree-sitter",
  "unicode-width",
  "ureq",
  "windows-sys 0.61.2",
