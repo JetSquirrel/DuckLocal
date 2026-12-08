@@ -14,7 +14,7 @@
 ![Platforms](https://img.shields.io/badge/platforms-macOS%20·%20Windows%20·%20Linux-555)
 ![Built on DuckDB 2.0](https://img.shields.io/badge/built%20on-DuckDB%202.0-fff100?labelColor=555)
 
-**[下载](#下载)** · **[ducklocal.app](https://ducklocal.app/zh/)** · **[文档](https://ducklocal.app/docs/zh/)** · **[English](README.md)**
+**[下载](#下载)** · **[功能](#功能)** · **[给 AI Agent 用](#为-ai-agent-而建)** · **[快捷键](#键盘快捷键)** · **[隐私](#隐私)** · **[文档](https://ducklocal.app/docs/zh/)** · **[ducklocal.app](https://ducklocal.app/zh/)** · **[English](README.md)**
 
 <img src="assets/screenshot-dashboard.png" alt="DuckLocal 中的订单 Dashboard：指标卡、按渠道的营收柱状图和每日订单折线图" width="100%">
 
@@ -28,15 +28,17 @@
 - **从查询到 Dashboard**：查询结果可以直接画图，Dashboard 存成纯文本的 `.dash` 文件，和数据放在一起。
 - **Agent 也能用**：同一个二进制可以无窗口运行并输出 JSON，AI agent 能自己探索数据，再把结果交回你的窗口。
 
+它和 DuckDB UI、DBeaver 有什么不同，什么时候该选它们：见 [ducklocal.app/zh/#compare](https://ducklocal.app/zh/#compare)。
+
 ## 下载
 
-| 平台 | 安装包 |
-| --- | --- |
-| macOS 12+（Apple 芯片） | [ducklocal-macos-arm64.dmg](https://github.com/JetSquirrel/DuckLocal/releases/latest/download/ducklocal-macos-arm64.dmg)（已签名并公证） |
-| Windows x86_64 | [ducklocal-windows-x86_64.zip](https://github.com/JetSquirrel/DuckLocal/releases/latest/download/ducklocal-windows-x86_64.zip) |
-| Linux x86_64 | [ducklocal-linux-x86_64.tar.gz](https://github.com/JetSquirrel/DuckLocal/releases/latest/download/ducklocal-linux-x86_64.tar.gz) |
+| 平台 | 安装包 | 大小 | 打开前须知 |
+| --- | --- | --- | --- |
+| macOS 12+（Apple 芯片） | [ducklocal-macos-arm64.dmg](https://github.com/JetSquirrel/DuckLocal/releases/latest/download/ducklocal-macos-arm64.dmg) | 33 MB | 已经过 Apple 签名和公证，打开时不会弹出警告。包含 Quick Look 预览 |
+| Windows 10+（x86_64） | [ducklocal-windows-x86_64.zip](https://github.com/JetSquirrel/DuckLocal/releases/latest/download/ducklocal-windows-x86_64.zip) | 28 MB | 暂未进行代码签名：首次运行时 SmartScreen 可能提示“Windows 已保护你的电脑”，点击**更多信息**，再点**仍要运行** |
+| Linux（x86_64） | [ducklocal-linux-x86_64.tar.gz](https://github.com/JetSquirrel/DuckLocal/releases/latest/download/ducklocal-linux-x86_64.tar.gz) | 38 MB | 需要 glibc 2.35 或更新（Ubuntu 22.04、Debian 12、Fedora 36 及以上），以及支持 Vulkan 的显卡驱动 |
 
-所有版本见 [Releases 页面](https://github.com/JetSquirrel/DuckLocal/releases)。
+每个文件的 SHA-256 都显示在 [Release 页面](https://github.com/JetSquirrel/DuckLocal/releases/latest)上，那里的发布说明也写明了改动。只有在你要求时，DuckLocal 才会检查新版本，并在安装前核对下载包的大小和 SHA-256。
 
 ## 打开数据
 
@@ -117,6 +119,21 @@ ducklocal examples/orders_dashboard/dashboard.dash
 </tr>
 </table>
 
+## 键盘快捷键
+
+| 操作 | macOS | Windows 和 Linux |
+| --- | --- | --- |
+| 运行查询或选中的部分 | <kbd>⌘</kbd> <kbd>↵</kbd> | <kbd>Ctrl</kbd> <kbd>Enter</kbd> |
+| 停止正在运行的查询 | <kbd>⌘</kbd> <kbd>.</kbd> | <kbd>Ctrl</kbd> <kbd>.</kbd> |
+| 打开数据 | <kbd>⌘</kbd> <kbd>O</kbd> | <kbd>Ctrl</kbd> <kbd>O</kbd> |
+| 新建 / 关闭查询标签页 | <kbd>⌘</kbd> <kbd>T</kbd> / <kbd>⌘</kbd> <kbd>W</kbd> | <kbd>Ctrl</kbd> <kbd>T</kbd> / <kbd>Ctrl</kbd> <kbd>W</kbd> |
+| 切到第 1–8 个或最后一个标签页 | <kbd>⌘</kbd> <kbd>1</kbd> … <kbd>⌘</kbd> <kbd>9</kbd> | <kbd>Ctrl</kbd> <kbd>1</kbd> … <kbd>Ctrl</kbd> <kbd>9</kbd> |
+| 把标签页存为 `.sql`，或保存笔记本、Dashboard | <kbd>⌘</kbd> <kbd>S</kbd> | <kbd>Ctrl</kbd> <kbd>S</kbd> |
+| 隐藏或显示侧边栏 | <kbd>⌘</kbd> <kbd>B</kbd> | <kbd>Ctrl</kbd> <kbd>B</kbd> |
+| 放大 / 缩小 / 恢复界面大小 | <kbd>⌘</kbd> <kbd>+</kbd> / <kbd>⌘</kbd> <kbd>−</kbd> / <kbd>⌘</kbd> <kbd>0</kbd> | <kbd>Ctrl</kbd> <kbd>+</kbd> / <kbd>Ctrl</kbd> <kbd>−</kbd> / <kbd>Ctrl</kbd> <kbd>0</kbd> |
+
+菜单栏列出了所有命令及其快捷键，编辑相关的按键见 [SQL 编辑器指南](https://ducklocal.app/docs/zh/sql-editor#键盘快捷键)。
+
 ## 为 AI Agent 而建
 
 同一个二进制可以无窗口运行并输出结构化 JSON。AI agent 不用打开界面就能探索数据，再把结果显示到你的窗口里：
@@ -161,7 +178,14 @@ ducklocal project check                                   # 这个分析文件�
 
 ## 文档
 
-使用指南、上手教程和问题排查见 **[ducklocal.app/docs](https://ducklocal.app/docs/zh/)**（源码：[JetSquirrel/ducklocal-site](https://github.com/JetSquirrel/ducklocal-site)）。
+完整指南见 **[ducklocal.app/docs](https://ducklocal.app/docs/zh/)**，共十种语言（源码：[JetSquirrel/ducklocal-site](https://github.com/JetSquirrel/ducklocal-site)）。
+
+| 从这里开始 | 接下来 |
+| --- | --- |
+| [快速上手](https://ducklocal.app/docs/zh/getting-started)：安装并跑第一条查询 | [SQL 编辑器](https://ducklocal.app/docs/zh/sql-editor)：标签页、自动补全、EXPLAIN 和性能分析 |
+| [10 分钟教程](https://ducklocal.app/docs/zh/tutorial)：从一个 CSV 到一个 Dashboard | [笔记本](https://ducklocal.app/docs/zh/notebooks)：SQL、说明、图表和 Dashboard 放在一个 `.sql` 文件里 |
+| [数据源](https://ducklocal.app/docs/zh/data-sources)：文件、文件夹、数据库和 S3 | [Dashboard](https://ducklocal.app/docs/zh/dashboards)：`.dash` 格式 |
+| [问题排查](https://ducklocal.app/docs/zh/troubleshooting)：打不开的时候 | [CLI 和 Agent 技能](https://ducklocal.app/docs/zh/cli)：所有命令和选项 |
 
 ## 开发
 
@@ -190,6 +214,20 @@ python scripts/check-windows.py target/release/ducklocal.exe
 性能探针：`cargo test --release perf_g_ -- --nocapture --test-threads=1` 比较分类图表的内存分配，`perf_h_` 比较长文本的列宽自适应；输出包含基线和优化后的耗时、分配次数和字节数。
 
 </details>
+
+## 反馈
+
+欢迎在 [GitHub Issues](https://github.com/JetSquirrel/DuckLocal/issues) 报告问题或提建议。文件打不开时，请附上状态栏里的 DuckLocal 版本号、你的系统，以及显示的错误信息。
+
+## 基于这些项目
+
+| 项目 | 用途 |
+| --- | --- |
+| [DuckDB](https://duckdb.org/)，通过 [duckdb-rs](https://github.com/duckdb/duckdb-rs) | SQL 引擎、文件读取和扩展 |
+| [gpui-kit](https://crates.io/crates/gpui-kit) | 用 GPUI 绘制的原生界面，以及编辑器的 SQL 高亮 |
+| [calamine](https://github.com/tafia/calamine) | 读取 Excel 和 OpenDocument 表格 |
+| [sqlformat](https://crates.io/crates/sqlformat) | SQL 格式化 |
+| [OpenStreetMap](https://www.openstreetmap.org/copyright) | 地图图表的可选底图 |
 
 ## 开源协议
 
