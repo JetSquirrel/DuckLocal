@@ -34,8 +34,9 @@ fn a_model_beside_a_dashboard_lists_its_metrics_and_runs_one(cx: &mut TestAppCon
         crate::ui::init(cx);
         Theme::change(ThemeMode::Light, None, cx);
     });
-    let parts: std::rc::Rc<std::cell::RefCell<Option<(Entity<Sidebar>, Entity<Workspace>)>>> =
-        Default::default();
+    let parts = std::rc::Rc::new(std::cell::RefCell::new(
+        None::<(Entity<Sidebar>, Entity<Workspace>)>,
+    ));
     let built = parts.clone();
     let (window, _) = cx
         .update(|cx| {

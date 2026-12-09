@@ -1171,7 +1171,7 @@ impl Workspace {
     fn new_dashboard_file(&mut self, text: String, window: &mut Window, cx: &mut Context<Self>) {
         let rx = cx.prompt_for_new_path(
             &crate::ui::save_database::start_directory(),
-            Some(&tr("dashboard.new.suggested_name")),
+            Some(tr("dashboard.new.suggested_name")),
         );
         cx.spawn_in(window, async move |this, cx| {
             let Ok(Ok(Some(path))) = rx.await else {

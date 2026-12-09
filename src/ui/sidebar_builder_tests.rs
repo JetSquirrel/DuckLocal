@@ -69,8 +69,9 @@ fn ticked_metrics_and_fields_open_as_one_query(cx: &mut TestAppContext) {
         crate::ui::init(cx);
         Theme::change(ThemeMode::Light, None, cx);
     });
-    let parts: std::rc::Rc<std::cell::RefCell<Option<(Entity<Sidebar>, Entity<Workspace>)>>> =
-        Default::default();
+    let parts = std::rc::Rc::new(std::cell::RefCell::new(
+        None::<(Entity<Sidebar>, Entity<Workspace>)>,
+    ));
     let built = parts.clone();
     let (window, _) = cx
         .update(|cx| {
