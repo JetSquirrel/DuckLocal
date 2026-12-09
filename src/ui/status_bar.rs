@@ -284,6 +284,7 @@ fn update_status_for(status: crate::ui::update::Status, cx: &App) -> AnyElement 
 
 #[cfg(test)]
 mod tests {
+    use crate::test_support::Opened as _;
     // Deliberately not `use super::*` or `use gpui_kit::*`: that pulls in
     // gpui's `test` macro, which shadows the built-in `#[test]`.
     use gpui_kit::component::{Theme, ThemeMode};
@@ -397,6 +398,7 @@ mod tests {
                     },
                 )
             })
+            .opened(cx)
             .expect("open test window");
 
         let cases = [
@@ -463,6 +465,7 @@ mod tests {
                     },
                 )
             })
+            .opened(cx)
             .expect("open test window");
 
         cx.update(|cx| {

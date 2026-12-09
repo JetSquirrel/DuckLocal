@@ -39,6 +39,8 @@ mod spec;
 mod sql;
 mod state;
 mod storage;
+#[cfg(test)]
+mod test_support;
 mod ui;
 #[cfg(windows)]
 mod windows;
@@ -124,11 +126,14 @@ fn main() {
             ..TitleBar::window_options()
         };
         // The helper wraps the view in the Root that hosts overlays and
-        // window chrome; the run closure already holds `&mut App`, so no
-        // spawn is needed to reach one.
-        gpui_kit::open_window(options, cx, move |window, cx| {
+        // window chrome. The window opens on a later turn of the loop; an app
+        // with no window is no app, so failing to open one still panics.
+        let opening = gpui_kit::open_window(options, cx, move |window, cx| {
             cx.new(|cx| DuckLocalApp::new(paths, window, cx))
+        });
+        cx.spawn(async move |_| {
+            opening.await.expect("Failed to open window");
         })
-        .expect("Failed to open window");
+        .detach();
     });
 }

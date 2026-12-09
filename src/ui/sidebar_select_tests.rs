@@ -2,6 +2,7 @@
 //! the pointer does it: the press reaches the row through the tree, which
 //! keeps a single selection of its own.
 
+use crate::test_support::Opened as _;
 use gpui_kit::component::{Theme, ThemeMode};
 use gpui_kit::test::TestWindowExt;
 // No `gpui_kit::*` glob here: it imports gpui's `test` attribute macro, which
@@ -32,34 +33,36 @@ fn open_sidebar(
         crate::ui::init(cx);
         Theme::change(ThemeMode::Light, None, cx);
     });
-    let (window, sidebar) = cx.update(|cx| {
-        gpui_kit::open_window(
-            WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(Bounds {
-                    origin: Point::default(),
-                    size: size(px(320.), px(600.)),
-                })),
-                ..Default::default()
-            },
-            cx,
-            |window, cx| {
-                let state = cx.new(AppState::new);
-                let workspace = cx.new(|cx| Workspace::new(state.clone(), window, cx));
-                let view = cx.new(|cx| Sidebar::new(state.clone(), workspace, window, cx));
-                let files = (1..=5)
-                    .map(|id| AttachedFileView {
-                        id,
-                        path: format!("data{id}.csv"),
-                        view_name: format!("data{id}"),
-                        row_count: None,
-                    })
-                    .collect();
-                state.update(cx, |state, cx| state.set_attached_files(files, cx));
-                view
-            },
-        )
-        .expect("open test window")
-    });
+    let (window, sidebar) = cx
+        .update(|cx| {
+            gpui_kit::open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds {
+                        origin: Point::default(),
+                        size: size(px(320.), px(600.)),
+                    })),
+                    ..Default::default()
+                },
+                cx,
+                |window, cx| {
+                    let state = cx.new(AppState::new);
+                    let workspace = cx.new(|cx| Workspace::new(state.clone(), window, cx));
+                    let view = cx.new(|cx| Sidebar::new(state.clone(), workspace, window, cx));
+                    let files = (1..=5)
+                        .map(|id| AttachedFileView {
+                            id,
+                            path: format!("data{id}.csv"),
+                            view_name: format!("data{id}"),
+                            row_count: None,
+                        })
+                        .collect();
+                    state.update(cx, |state, cx| state.set_attached_files(files, cx));
+                    view
+                },
+            )
+        })
+        .opened(cx)
+        .expect("open test window");
     (window, sidebar, guard)
 }
 

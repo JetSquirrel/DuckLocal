@@ -2,6 +2,7 @@
 //! shows as a heading, the model and its metrics, and a metric's run button
 //! puts the compiled SQL in the editor.
 
+use crate::test_support::Opened as _;
 use gpui_kit::component::{Theme, ThemeMode};
 use gpui_kit::test::TestWindowExt;
 // No `gpui_kit::*` glob here: it imports gpui's `test` attribute macro, which
@@ -33,7 +34,9 @@ fn a_model_beside_a_dashboard_lists_its_metrics_and_runs_one(cx: &mut TestAppCon
         crate::ui::init(cx);
         Theme::change(ThemeMode::Light, None, cx);
     });
-    let mut parts: Option<(Entity<Sidebar>, Entity<Workspace>)> = None;
+    let parts: std::rc::Rc<std::cell::RefCell<Option<(Entity<Sidebar>, Entity<Workspace>)>>> =
+        Default::default();
+    let built = parts.clone();
     let (window, _) = cx
         .update(|cx| {
             gpui_kit::open_window(
@@ -45,18 +48,19 @@ fn a_model_beside_a_dashboard_lists_its_metrics_and_runs_one(cx: &mut TestAppCon
                     ..Default::default()
                 },
                 cx,
-                |window, cx| {
+                move |window, cx| {
                     let state = cx.new(AppState::new);
                     let workspace = cx.new(|cx| Workspace::new(state.clone(), window, cx));
                     let sidebar =
                         cx.new(|cx| Sidebar::new(state.clone(), workspace.clone(), window, cx));
-                    parts = Some((sidebar.clone(), workspace));
+                    *built.borrow_mut() = Some((sidebar.clone(), workspace));
                     sidebar
                 },
             )
         })
+        .opened(cx)
         .expect("open test window");
-    let (sidebar, workspace) = parts.unwrap();
+    let (sidebar, workspace) = parts.take().unwrap();
     cx.update(|cx| {
         sidebar.update(cx, |sidebar, cx| {
             sidebar.set_recents(

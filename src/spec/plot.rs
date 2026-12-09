@@ -1802,6 +1802,7 @@ impl Plot for SeriesPlot {
 
 #[cfg(test)]
 mod tests {
+    use crate::test_support::Opened as _;
     // Deliberately not `use super::*`: that pulls in `gpui_kit::*`, whose
     // `test` macro shadows the built-in `#[test]`.
     use super::{
@@ -2063,6 +2064,7 @@ mod tests {
                     move |_, cx| cx.new(|_| Host(prepared)),
                 )
             })
+            .opened(cx)
             .expect("open test window");
         cx.update_window(window, |_, window, cx| window.render_frame(cx))
             .unwrap();

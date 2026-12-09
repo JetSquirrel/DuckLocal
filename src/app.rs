@@ -712,6 +712,7 @@ mod tests {
         use crate::handoff::{contract::schema_violations, ActionLog};
         use crate::remote::Request;
         use crate::state::AppState;
+        use crate::test_support::Opened as _;
         use crate::ui::sidebar::Sidebar;
         use crate::ui::status_bar::StatusBarView;
         use crate::ui::title_bar::TitleBarView;
@@ -761,6 +762,7 @@ mod tests {
                     },
                 )
             })
+            .opened(cx)
             .expect("open test window")
         }
 

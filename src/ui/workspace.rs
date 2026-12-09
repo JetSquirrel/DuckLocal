@@ -2630,6 +2630,7 @@ fn sql_file_name(title: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    use crate::test_support::Opened as _;
     // Deliberately not `use super::*`: that pulls in `gpui_kit::*`, whose
     // `test` macro shadows the built-in `#[test]`.
     use super::{
@@ -2692,6 +2693,7 @@ mod tests {
                     },
                 )
             })
+            .opened(cx)
             .expect("open test window");
         cx.update_window(window, |_, window, cx| {
             let sql = "SELECT n FROM t".to_string();
@@ -2778,6 +2780,7 @@ mod tests {
                     cx.new(|cx| super::Workspace::new(state, window, cx))
                 })
             })
+            .opened(cx)
             .expect("open test window");
         cx.update_window(window, |_, window, cx| {
             let text = "SELECT 1 AS first;\nSELECT 2 AS second;";
@@ -2913,6 +2916,9 @@ mod tests {
         use gpui_kit::component::{Theme, ThemeMode};
         use gpui_kit::{AppContext, WindowOptions};
 
+        // Sending cells runs the first SQL cell, on a real blocking thread.
+        cx.executor().allow_parking();
+        let _guard = crate::db::connection_guard();
         cx.update(|cx| {
             gpui_kit::init(cx);
             crate::ui::init(cx);
@@ -2925,6 +2931,7 @@ mod tests {
                     cx.new(|cx| super::Workspace::new(state, window, cx))
                 })
             })
+            .opened(cx)
             .expect("open test window");
         cx.update_window(window, |_, window, cx| {
             let found = super::Workspace::of_window(window, cx).expect("the window's workspace");

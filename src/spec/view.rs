@@ -4561,6 +4561,7 @@ filter "channel" { plot = plot.channels multiple = true }
     mod proposals {
         use super::super::Dashboard;
         use crate::spec::proposal::{self, Status};
+        use crate::test_support::Opened as _;
         use gpui_kit::component::{Theme, ThemeMode};
         use gpui_kit::test::TestWindowExt;
         use gpui_kit::{
@@ -4616,6 +4617,7 @@ filter "channel" { plot = plot.channels multiple = true }
                     |_, cx| cx.new(|cx| Dashboard::new(1, path, cx)),
                 )
             })
+            .opened(cx)
             .expect("open test window")
         }
 

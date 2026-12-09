@@ -2314,6 +2314,7 @@ mod tests {
         MAX_FIT_WIDTH, MIN_FIT_WIDTH,
     };
     use crate::query::{ColumnKind, ColumnMeta, QueryResult};
+    use crate::test_support::Opened as _;
     use gpui_kit::component::table::ColumnSort;
     use std::rc::Rc;
 
@@ -2325,14 +2326,16 @@ mod tests {
         use gpui_kit::test::TestWindowExt;
         use gpui_kit::AppContext;
 
-        let (window, panel) = cx.update(|cx| {
-            gpui_kit::init(cx);
-            Theme::change(ThemeMode::Light, None, cx);
-            gpui_kit::open_window(Default::default(), cx, |window, cx| {
-                cx.new(|cx| super::ResultsPanel::new(window, cx))
+        let (window, panel) = cx
+            .update(|cx| {
+                gpui_kit::init(cx);
+                Theme::change(ThemeMode::Light, None, cx);
+                gpui_kit::open_window(Default::default(), cx, |window, cx| {
+                    cx.new(|cx| super::ResultsPanel::new(window, cx))
+                })
             })
-            .unwrap()
-        });
+            .opened(cx)
+            .unwrap();
         let rows = |cx: &gpui_kit::App| panel.read(cx).table.read(cx).delegate().visible_count();
         cx.update_window(window, |_, window, cx| {
             let result = QueryResult {
@@ -2528,6 +2531,7 @@ web"
 
 #[cfg(test)]
 mod profile_render_tests {
+    use crate::test_support::Opened as _;
     use gpui_kit::component::{Theme, ThemeMode};
     use gpui_kit::test::TestWindowExt;
     use gpui_kit::{
@@ -2572,6 +2576,7 @@ mod profile_render_tests {
                     |window, cx| cx.new(|cx| ResultsPanel::new(window, cx)),
                 )
             })
+            .opened(cx)
             .expect("open test window");
 
         cx.update_window(window, |_, window, cx| {
@@ -2626,6 +2631,7 @@ mod profile_render_tests {
                     |window, cx| cx.new(|cx| ResultsPanel::new(window, cx)),
                 )
             })
+            .opened(cx)
             .expect("open test window");
         cx.update_window(window, |_, window, cx| {
             panel.update(cx, |panel, cx| {
