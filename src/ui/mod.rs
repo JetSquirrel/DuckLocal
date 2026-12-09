@@ -4,6 +4,7 @@ pub mod agent_avatar;
 pub mod chart;
 pub mod column_overview;
 pub mod completion;
+pub mod editor_keys;
 pub mod encoding;
 pub mod geo;
 #[cfg(test)]
@@ -150,6 +151,7 @@ pub fn init(cx: &mut App) {
         ),
     ];
     cx.bind_keys(bindings);
+    cx.bind_keys(editor_keys::bindings(cx));
     let tabs: Vec<_> = (1..=9)
         .map(|n| {
             let index = if n == 9 { usize::MAX } else { n - 1 };

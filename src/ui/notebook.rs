@@ -1210,6 +1210,7 @@ impl Notebook {
                 })
                 .overflow_hidden()
                 .child(Editor::new(editor).h(relative(1.)).bordered(false))
+                .map(|this| crate::ui::editor_keys::tab_accepts_completion(this, editor))
                 .on_children_prepainted(move |_, window, cx| {
                     // Layout computes wrapping at the actual width, including on resize.
                     if Self::editor_height(&measured_editor, cx) != height {
