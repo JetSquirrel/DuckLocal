@@ -1,35 +1,16 @@
-//! Interface size: one setting that scales text, icons and controls together.
-//!
-//! The component library sizes almost everything in rems — spacing, icons,
-//! button heights, text — and `Root` sets the window's rem to the theme's
-//! `font_size` on every frame. So the whole interface scales from one number,
-//! and this module owns it: a few named steps rather than a free slider,
-//! because a 15.3px base only buys blurry text.
-//!
-//! `Theme::change` rebuilds the theme from stock defaults, which resets the
-//! base to the library's 16px; every call site that changes theme follows it
-//! with [`apply`]. The choice is persisted like the language — a blocking write
-//! to the history store, fine from a click or a key press.
+//! Interface size: scales text, icons, and controls from one rem base.
 
 use std::sync::RwLock;
 
 use gpui_kit::component::Theme;
 use gpui_kit::*;
 
-/// A length designed in pixels at the default size, scaled to the current one,
-/// for the few containers sized in raw pixels — a dialog's width, the status
-/// bar's height — that would otherwise squeeze larger text or leave smaller
-/// text adrift. Pixels rather than rems because a dialog's width takes pixels;
-/// every render reads the current size, so a change reaches it on the next
-/// frame like everything else.
+/// Scale a pixel length designed at `UiSize::Default` to the current size.
 pub fn design(pixels: f32) -> Pixels {
-    px(pixels * f32::from(current().font_size()) / f32::from(UiSize::Default.font_size()))
+    px(pixels * current().spec().1 / UiSize::Default.spec().1)
 }
 
-/// The size for a compact control whose library heights are fixed pixels —
-/// a segmented tab bar's 20px bar and 16px pill — while its text scales with
-/// the interface. At the larger sizes the text fills the pill edge to edge,
-/// so such a control steps up one size there.
+/// Control size for fixed-height components (e.g. segmented pills) that step up at large sizes.
 pub fn compact_control() -> gpui_kit::component::Size {
     match current() {
         UiSize::Small | UiSize::Default => gpui_kit::component::Size::XSmall,
@@ -37,7 +18,6 @@ pub fn compact_control() -> gpui_kit::component::Size {
     }
 }
 
-/// The `settings` key the choice lives under.
 const SETTING: &str = "ui_size";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -56,17 +36,19 @@ impl UiSize {
         UiSize::ExtraLarge,
     ];
 
-    fn code(self) -> &'static str {
+    fn spec(self) -> (&'static str, f32, &'static str) {
         match self {
-            UiSize::Small => "small",
-            UiSize::Default => "default",
-            UiSize::Large => "large",
-            UiSize::ExtraLarge => "xlarge",
+            UiSize::Small => ("small", 13., "ui_size.small"),
+            UiSize::Default => ("default", 14., "ui_size.default"),
+            UiSize::Large => ("large", 16., "ui_size.large"),
+            UiSize::ExtraLarge => ("xlarge", 18., "ui_size.xlarge"),
         }
     }
 
-    /// An unknown stored value is the default size rather than an error: the
-    /// setting is a preference, not data.
+    fn code(self) -> &'static str {
+        self.spec().0
+    }
+
     fn from_code(code: &str) -> UiSize {
         UiSize::ALL
             .into_iter()
@@ -74,48 +56,29 @@ impl UiSize {
             .unwrap_or(UiSize::Default)
     }
 
-    /// The rem base: 14px is the app's long-standing density, a notch under
-    /// the library's 16px.
     fn font_size(self) -> Pixels {
-        px(match self {
-            UiSize::Small => 13.,
-            UiSize::Default => 14.,
-            UiSize::Large => 16.,
-            UiSize::ExtraLarge => 18.,
-        })
+        px(self.spec().1)
     }
 
-    /// The editor's monospace size, kept one pixel under the UI text as the
-    /// library's own defaults (16 / 13) keep it a little under.
     fn mono_font_size(self) -> Pixels {
         self.font_size() - px(1.)
     }
 
     pub fn label_key(self) -> &'static str {
-        match self {
-            UiSize::Small => "ui_size.small",
-            UiSize::Default => "ui_size.default",
-            UiSize::Large => "ui_size.large",
-            UiSize::ExtraLarge => "ui_size.xlarge",
-        }
+        self.spec().2
     }
 
-    /// One step larger, or the same when already the largest.
+    fn step(self, delta: isize) -> UiSize {
+        let ix = UiSize::ALL.iter().position(|s| *s == self).unwrap_or(1) as isize;
+        UiSize::ALL[(ix + delta).clamp(0, UiSize::ALL.len() as isize - 1) as usize]
+    }
+
     pub fn larger(self) -> UiSize {
-        let ix = UiSize::ALL
-            .iter()
-            .position(|size| *size == self)
-            .unwrap_or(1);
-        UiSize::ALL[(ix + 1).min(UiSize::ALL.len() - 1)]
+        self.step(1)
     }
 
-    /// One step smaller, or the same when already the smallest.
     pub fn smaller(self) -> UiSize {
-        let ix = UiSize::ALL
-            .iter()
-            .position(|size| *size == self)
-            .unwrap_or(1);
-        UiSize::ALL[ix.saturating_sub(1)]
+        self.step(-1)
     }
 }
 
@@ -125,16 +88,13 @@ pub fn current() -> UiSize {
     *CURRENT.read().unwrap_or_else(|e| e.into_inner())
 }
 
-/// The size to start with: the stored choice when the history store is
-/// reachable, the default otherwise. Never writes.
 pub fn load() {
     if let Ok(Some(code)) = crate::history::get_setting(SETTING) {
         *CURRENT.write().unwrap_or_else(|e| e.into_inner()) = UiSize::from_code(&code);
     }
 }
 
-/// Put the current size into the theme. Call after anything that rebuilt the
-/// theme (`Theme::change`), and once at startup.
+/// Apply the current size to the theme. Call at startup and after `Theme::change`.
 pub fn apply(cx: &mut App) {
     let size = current();
     let theme = Theme::global_mut(cx);
@@ -143,7 +103,6 @@ pub fn apply(cx: &mut App) {
     Theme::sync_base(cx);
 }
 
-/// Switch to `size`, remember it, and repaint every window in it.
 pub fn set(size: UiSize, cx: &mut App) {
     if size == current() {
         return;

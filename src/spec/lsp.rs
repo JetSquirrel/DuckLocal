@@ -371,9 +371,14 @@ fn complete_at(source: &str, position: Position) -> Option<CompletionResponse> {
     let (line, col) = line_col(source, position);
     let line_text = source.lines().nth(position.line as usize).unwrap_or("");
     let (_, prefix_units) = ident_prefix(line_text, col.saturating_sub(1));
+    let end = line_text
+        .chars()
+        .take(col.saturating_sub(1))
+        .map(char::len_utf16)
+        .sum::<usize>() as u32;
     let range = Range {
-        start: Position::new(position.line, position.character - prefix_units),
-        end: position,
+        start: Position::new(position.line, end - prefix_units),
+        end: Position::new(position.line, end),
     };
     let candidates = complete::complete(source, line, col);
     let items = candidates
@@ -536,16 +541,14 @@ fn sql_summary(sql: &str) -> String {
 /// so the completion text edit can replace exactly it. Identifiers are
 /// ASCII by the grammar, but scanning is character-based all the same.
 fn ident_prefix(line: &str, char_col: usize) -> (usize, u32) {
+    let byte_end = line
+        .char_indices()
+        .nth(char_col)
+        .map_or(line.len(), |(ix, _)| ix);
     let mut chars = 0usize;
     let mut units = 0u32;
-    for ch in line
-        .chars()
-        .take(char_col)
-        .collect::<Vec<_>>()
-        .into_iter()
-        .rev()
-    {
-        if ch.is_ascii_alphanumeric() || ch == '_' {
+    for ch in line[..byte_end].chars().rev() {
+        if ch.is_alphanumeric() || ch == '_' {
             chars += 1;
             units += ch.len_utf16() as u32;
         } else {
@@ -584,20 +587,16 @@ fn utf16_col_to_char_col(line: &str, utf16: u32) -> usize {
 /// column. Diagnostics and definition targets are byte spans on our side,
 /// so every one of them crosses here twice.
 fn position_of(source: &str, offset: usize) -> Position {
-    let mut line = 0u32;
-    let mut character = 0u32;
-    for (index, ch) in source.char_indices() {
-        if index >= offset {
-            break;
-        }
-        if ch == '\n' {
-            line += 1;
-            character = 0;
-        } else {
-            character += ch.len_utf16() as u32;
-        }
-    }
-    Position::new(line, character)
+    let prefix = &source[..source.floor_char_boundary(offset.min(source.len()))];
+    let line = prefix.bytes().filter(|&b| b == b'\n').count();
+    let tail = prefix.rsplit('\n').next().unwrap_or("");
+    // A byte offset between CR and LF denotes the end of the preceding line.
+    let tail = if source[prefix.len()..].starts_with('\n') {
+        tail.strip_suffix('\r').unwrap_or(tail)
+    } else {
+        tail
+    };
+    Position::new(line as u32, tail.encode_utf16().count() as u32)
 }
 
 fn span_range(source: &str, span: (usize, usize)) -> Range {
@@ -613,6 +612,8 @@ mod tests {
 
     #[test]
     fn positions_count_utf16_units() {
+        assert_eq!(position_of("x\r\n", 2), Position::new(0, 1));
+        assert_eq!(position_of("x\r\r\n", 3), Position::new(0, 2));
         // ASCII: bytes, characters and UTF-16 units all agree.
         assert_eq!(position_of("plot {\n", 5), Position::new(0, 5));
         assert_eq!(position_of("plot {\n", 7), Position::new(1, 0));
@@ -652,6 +653,7 @@ mod tests {
     fn ident_prefixes_are_replaced() {
         assert_eq!(ident_prefix("  type = \"li", 12), (2, 2));
         assert_eq!(ident_prefix("  query = query.lat", 19), (3, 3));
+        assert_eq!(ident_prefix("query.数据", 99), (2, 2));
         assert_eq!(ident_prefix("plot {", 6), (0, 0));
     }
 

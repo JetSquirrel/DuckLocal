@@ -42,6 +42,10 @@ fn file_url_path(url: &str) -> Option<String> {
 
     let authority_and_path = url.strip_prefix("file://")?;
     let path_start = authority_and_path.find('/')?;
+    let authority = &authority_and_path[..path_start];
+    if !authority.is_empty() && !authority.eq_ignore_ascii_case("localhost") {
+        return None;
+    }
     let encoded = &authority_and_path[path_start..];
     let mut decoded = Vec::with_capacity(encoded.len());
     let mut bytes = encoded.bytes();
@@ -53,6 +57,13 @@ fn file_url_path(url: &str) -> Option<String> {
         } else {
             decoded.push(byte);
         }
+    }
+    if decoded.contains(&0) {
+        return None;
+    }
+    #[cfg(windows)]
+    if matches!(&decoded[..], [b'/', drive, b':', b'/', ..] if drive.is_ascii_alphabetic()) {
+        decoded.remove(0);
     }
     String::from_utf8(decoded).ok()
 }
@@ -201,7 +212,12 @@ impl DuckLocalApp {
                         ws.open_notebook(std::path::PathBuf::from(&notebook.path), window, cx);
                     }
                     for spec in &remembered_dashboards.specs {
-                        ws.open_dashboard(std::path::PathBuf::from(&spec.path), window, cx);
+                        ws.restore_dashboard(
+                            std::path::PathBuf::from(&spec.path),
+                            Some(&spec.title),
+                            window,
+                            cx,
+                        );
                     }
                     for path in notebooks {
                         ws.open_notebook(path, window, cx);
@@ -1005,5 +1021,12 @@ mod tests {
         assert_eq!(file_url_path("https://example.com/x.dash"), None);
         assert_eq!(file_url_path("file://"), None);
         assert_eq!(file_url_path("file:///bad%zz"), None);
+        assert_eq!(file_url_path("file://other.example/reports/q.dash"), None);
+        assert_eq!(file_url_path("file:///reports%00q.dash"), None);
+        #[cfg(windows)]
+        assert_eq!(
+            file_url_path("file:///C:/reports/q.dash").as_deref(),
+            Some("C:/reports/q.dash")
+        );
     }
 }

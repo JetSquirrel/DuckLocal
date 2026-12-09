@@ -257,6 +257,13 @@ pub(crate) struct Diagnostic {
 }
 
 impl Diagnostic {
+    fn at_block_attr(block: &Block, attr_name: &str, message: impl Into<String>) -> Self {
+        match block.attrs.iter().find(|a| a.name == attr_name) {
+            Some(attr) => Self::at_attr(attr, message),
+            None => Self::at_block(block, message),
+        }
+    }
+
     /// At an attribute's name: the precise thing that is wrong.
     fn at_attr(attr: &Attr, message: impl Into<String>) -> Self {
         Self {
@@ -291,6 +298,7 @@ struct Site {
     col: usize,
     /// Line of the closing brace: with `line`, the block's extent.
     end_line: usize,
+    end_col: usize,
     attrs: Vec<AttrSite>,
 }
 
@@ -331,6 +339,15 @@ pub(crate) enum Hit {
 }
 
 impl Plot {
+    fn diagnostic(&self, message: String) -> Diagnostic {
+        Diagnostic {
+            line: self.line,
+            col: self.col,
+            span: self.span,
+            message,
+        }
+    }
+
     /// How many of the grid's columns this plot spans: as written, or a
     /// quarter row for a card and the whole row for everything else.
     pub(crate) fn width(&self) -> u8 {
@@ -357,7 +374,7 @@ impl Spec {
         let site = self
             .sites
             .iter()
-            .find(|s| (s.line, s.col) <= (line, col) && line <= s.end_line)?;
+            .find(|s| (s.line, s.col) <= (line, col) && (line, col) <= (s.end_line, s.end_col))?;
         for attr in &site.attrs {
             if attr.line == line && col >= attr.col && col < attr.col + attr.name.len() {
                 return Some(Hit::Attr {
@@ -369,7 +386,7 @@ impl Spec {
                 for (index, segment) in reference.segments.iter().enumerate() {
                     if segment.line == line
                         && col >= segment.col
-                        && col < segment.col + segment.name.len()
+                        && col < segment.col + segment.name.chars().count()
                     {
                         return Some(Hit::Ref {
                             block: site.name.clone(),
@@ -436,10 +453,9 @@ pub(crate) fn validate_partial(file: &File) -> (Spec, Vec<Diagnostic>) {
                         },
                     ));
                 }
-                if let Some(s) = source(block, &mut diagnostics) {
-                    sites.push(site(block, s.name_span));
-                    sources.push(s);
-                }
+                let s = source(block, &mut diagnostics);
+                sites.push(site(block, s.name_span));
+                sources.push(s);
             }
             "view" => {
                 // A view and a source are both relations a query reads by
@@ -464,10 +480,9 @@ pub(crate) fn validate_partial(file: &File) -> (Spec, Vec<Diagnostic>) {
                         format!("Duplicate query name: {:?}", block.name),
                     ));
                 }
-                if let Some(q) = query(block, &mut diagnostics) {
-                    sites.push(site(block, q.name_span));
-                    queries.push(q);
-                }
+                let q = query(block, &mut diagnostics);
+                sites.push(site(block, q.name_span));
+                queries.push(q);
             }
             "plot" => {
                 if !plot_names.insert(block.name.clone()) {
@@ -476,10 +491,9 @@ pub(crate) fn validate_partial(file: &File) -> (Spec, Vec<Diagnostic>) {
                         format!("Duplicate plot name: {:?}", block.name),
                     ));
                 }
-                if let Some(p) = plot(block, &mut diagnostics) {
-                    sites.push(site(block, p.name_span));
-                    plots.push(p);
-                }
+                let p = plot(block, &mut diagnostics);
+                sites.push(site(block, p.name_span));
+                plots.push(p);
             }
             "filter" => {
                 if !filter_names.insert(block.name.clone()) {
@@ -537,26 +551,14 @@ pub(crate) fn validate_partial(file: &File) -> (Spec, Vec<Diagnostic>) {
                 plot.query,
                 did_you_mean(&plot.query, query_names.iter().map(String::as_str))
             );
-            let attr = block.attrs.iter().find(|a| a.name == "query");
-            diagnostics.push(match attr {
-                Some(attr) => Diagnostic::at_attr(attr, message),
-                None => Diagnostic {
-                    line: plot.line,
-                    col: plot.col,
-                    span: plot.span,
-                    message,
-                },
-            });
+            diagnostics.push(Diagnostic::at_block_attr(block, "query", message));
         }
     }
 
     // A filter picks on a plot that exists and can be picked on; a bar's
     // column defaults to its x, a table has no such default.
     for (filter, block) in filters.iter_mut() {
-        let at_plot = |message: String| match block.attrs.iter().find(|a| a.name == "plot") {
-            Some(attr) => Diagnostic::at_attr(attr, message),
-            None => Diagnostic::at_block(block, message),
-        };
+        let at_plot = |message: String| Diagnostic::at_block_attr(block, "plot", message);
         if filter.plot.is_empty() {
             continue; // its own diagnostic already says so
         }
@@ -655,6 +657,7 @@ fn site(block: &Block, name_span: (usize, usize)) -> Site {
         line: block.line,
         col: block.col,
         end_line: block.end_line,
+        end_col: block.end_col,
         attrs: block
             .attrs
             .iter()
@@ -668,7 +671,7 @@ fn site(block: &Block, name_span: (usize, usize)) -> Site {
     }
 }
 
-fn source(block: &Block, diagnostics: &mut Vec<Diagnostic>) -> Option<Source> {
+fn source(block: &Block, diagnostics: &mut Vec<Diagnostic>) -> Source {
     // The name is written into SQL bare, so it must read as one identifier.
     if !is_identifier(&block.name) {
         diagnostics.push(Diagnostic::at_block(
@@ -717,12 +720,12 @@ fn source(block: &Block, diagnostics: &mut Vec<Diagnostic>) -> Option<Source> {
             format!("source block {:?} requires path", block.name),
         ));
     }
-    Some(Source {
+    Source {
         name: block.name.clone(),
         path: path.unwrap_or_default(),
         line: block.line,
         name_span: block.name_span,
-    })
+    }
 }
 
 fn filter(block: &Block, diagnostics: &mut Vec<Diagnostic>) -> Filter {
@@ -899,11 +902,14 @@ fn view(block: &Block, diagnostics: &mut Vec<Diagnostic>) -> View {
     }
 }
 
-fn query(block: &Block, diagnostics: &mut Vec<Diagnostic>) -> Option<Query> {
+fn query(block: &Block, diagnostics: &mut Vec<Diagnostic>) -> Query {
     let mut sql = None;
     let mut seen = false;
     for attr in &block.attrs {
         match attr.name.as_str() {
+            "sql" if seen => {
+                diagnostics.push(Diagnostic::at_attr(attr, "Duplicate attribute: sql"))
+            }
             "sql" => {
                 seen = true;
                 match &attr.value {
@@ -931,17 +937,17 @@ fn query(block: &Block, diagnostics: &mut Vec<Diagnostic>) -> Option<Query> {
     // A flawed block still joins the model — with an empty sql — so that one
     // mistake does not cascade into every plot that references it. Nothing
     // runs while diagnostics are pending.
-    Some(Query {
+    Query {
         name: block.name.clone(),
         sql: sql.unwrap_or_default(),
         line: block.line,
         col: block.col,
         span: block.kind_span,
         name_span: block.name_span,
-    })
+    }
 }
 
-fn plot(block: &Block, diagnostics: &mut Vec<Diagnostic>) -> Option<Plot> {
+fn plot(block: &Block, diagnostics: &mut Vec<Diagnostic>) -> Plot {
     let mut kind = None;
     let mut query = None;
     let mut x = None;
@@ -1187,7 +1193,7 @@ fn plot(block: &Block, diagnostics: &mut Vec<Diagnostic>) -> Option<Plot> {
             format!("plot block {:?} requires y", block.name),
         ));
     }
-    Some(Plot {
+    Plot {
         name: block.name.clone(),
         kind,
         query: query.unwrap_or_default(),
@@ -1216,7 +1222,7 @@ fn plot(block: &Block, diagnostics: &mut Vec<Diagnostic>) -> Option<Plot> {
         col: block.col,
         span: block.kind_span,
         name_span: block.name_span,
-    })
+    }
 }
 
 /// A plot's `width`: a whole number of grid columns, 1 to 12.
@@ -1459,17 +1465,12 @@ pub(crate) fn check_columns(spec: &Spec, columns: &ColumnLookup) -> Vec<Diagnost
             lng = lng.or_else(|| guessed(guess_lng));
             for (name, found) in [("lat", &lat), ("lng", &lng)] {
                 if found.is_none() {
-                    diagnostics.push(Diagnostic {
-                        line: plot.line,
-                        col: plot.col,
-                        span: plot.span,
-                        message: format!(
+                    diagnostics.push(plot.diagnostic(format!(
                             "map plot {:?} names no {name}, and no column of query {:?} looks like one; set {name} to one of: {}",
                             plot.name,
                             query.name,
                             returns()
-                        ),
-                    });
+                        )));
                 }
             }
         }
@@ -1504,11 +1505,7 @@ pub(crate) fn check_columns(spec: &Spec, columns: &ColumnLookup) -> Vec<Diagnost
         .filter_map(|(name, column)| column.map(|c| (name, c)))
         {
             if !has(column) {
-                diagnostics.push(Diagnostic {
-                    line: plot.line,
-                    col: plot.col,
-                    span: plot.span,
-                    message: format!(
+                diagnostics.push(plot.diagnostic(format!(
                         "plot {:?} uses {name} = {column:?}, which query {:?} does not return; it returns: {}{}",
                         plot.name,
                         query.name,
@@ -1518,8 +1515,7 @@ pub(crate) fn check_columns(spec: &Spec, columns: &ColumnLookup) -> Vec<Diagnost
                             .collect::<Vec<_>>()
                             .join(", "),
                         did_you_mean(column, available.iter().map(|(name, _)| name.as_str()))
-                    ),
-                });
+                    )));
             }
         }
         // Coordinates that are not numbers place nothing, and a size that is
@@ -1531,15 +1527,10 @@ pub(crate) fn check_columns(spec: &Spec, columns: &ColumnLookup) -> Vec<Diagnost
                 .find(|(c, _)| c.eq_ignore_ascii_case(column))
             {
                 if !is_numeric(ty) {
-                    diagnostics.push(Diagnostic {
-                        line: plot.line,
-                        col: plot.col,
-                        span: plot.span,
-                        message: format!(
-                            "map plot {:?} uses {name} = {column:?} ({ty}), which is not numeric",
-                            plot.name
-                        ),
-                    });
+                    diagnostics.push(plot.diagnostic(format!(
+                        "map plot {:?} uses {name} = {column:?} ({ty}), which is not numeric",
+                        plot.name
+                    )));
                 }
             }
         }
@@ -1550,15 +1541,10 @@ pub(crate) fn check_columns(spec: &Spec, columns: &ColumnLookup) -> Vec<Diagnost
                 .find(|(c, _)| c.eq_ignore_ascii_case(column))
             {
                 if !is_numeric(ty) {
-                    diagnostics.push(Diagnostic {
-                        line: plot.line,
-                        col: plot.col,
-                        span: plot.span,
-                        message: format!(
-                            "card {:?} uses delta = {column:?} ({ty}), which is not numeric",
-                            plot.name
-                        ),
-                    });
+                    diagnostics.push(plot.diagnostic(format!(
+                        "card {:?} uses delta = {column:?} ({ty}), which is not numeric",
+                        plot.name
+                    )));
                 }
             }
         }
@@ -1569,15 +1555,10 @@ pub(crate) fn check_columns(spec: &Spec, columns: &ColumnLookup) -> Vec<Diagnost
                 .find(|(column, _)| column.eq_ignore_ascii_case(&plot.x))
             {
                 if !is_numeric(ty) {
-                    diagnostics.push(Diagnostic {
-                        line: plot.line,
-                        col: plot.col,
-                        span: plot.span,
-                        message: format!(
-                            "histogram {:?} bins x = {:?} ({ty}), which is not numeric",
-                            plot.name, plot.x
-                        ),
-                    });
+                    diagnostics.push(plot.diagnostic(format!(
+                        "histogram {:?} bins x = {:?} ({ty}), which is not numeric",
+                        plot.name, plot.x
+                    )));
                 }
             }
         }
@@ -1588,29 +1569,19 @@ pub(crate) fn check_columns(spec: &Spec, columns: &ColumnLookup) -> Vec<Diagnost
                 .find(|(column, _)| column.eq_ignore_ascii_case(&plot.x))
             {
                 if is_numeric(ty) {
-                    diagnostics.push(Diagnostic {
-                        line: plot.line,
-                        col: plot.col,
-                        span: plot.span,
-                        message: format!(
+                    diagnostics.push(plot.diagnostic(format!(
                             "timeline {:?} places events by x = {:?} ({ty}), a number; x is a date, a time, or text holding one",
                             plot.name, plot.x
-                        ),
-                    });
+                        )));
                 }
             }
         }
         // A plotted y that is not a number draws nothing worth looking at.
         if plot.kind == "card" && available.is_empty() {
-            diagnostics.push(Diagnostic {
-                line: plot.line,
-                col: plot.col,
-                span: plot.span,
-                message: format!(
-                    "card {:?}: query {:?} returns no columns to show",
-                    plot.name, query.name
-                ),
-            });
+            diagnostics.push(plot.diagnostic(format!(
+                "card {:?}: query {:?} returns no columns to show",
+                plot.name, query.name
+            )));
         }
         if plot.kind != "table" {
             if let Some(y) = &plot.y {
@@ -1619,15 +1590,10 @@ pub(crate) fn check_columns(spec: &Spec, columns: &ColumnLookup) -> Vec<Diagnost
                     .find(|(column, _)| column.eq_ignore_ascii_case(y))
                 {
                     if !is_numeric(ty) {
-                        diagnostics.push(Diagnostic {
-                            line: plot.line,
-                            col: plot.col,
-                            span: plot.span,
-                            message: format!(
-                                "plot {:?} draws y = {y:?} ({ty}), which is not numeric",
-                                plot.name
-                            ),
-                        });
+                        diagnostics.push(plot.diagnostic(format!(
+                            "plot {:?} draws y = {y:?} ({ty}), which is not numeric",
+                            plot.name
+                        )));
                     }
                 }
             }
@@ -1654,7 +1620,7 @@ fn is_numeric(ty: &str) -> bool {
         "DECIMAL",
     ]
     .iter()
-    .any(|prefix| ty.starts_with(prefix))
+    .any(|p| ty == *p || (*p == "DECIMAL" && ty.starts_with("DECIMAL(") && ty.ends_with(')')))
 }
 
 /// Keep the syntax module's types reachable as one tree for callers.
@@ -1684,6 +1650,18 @@ mod tests {
     fn validate_err(source: &str) -> Vec<Diagnostic> {
         let file = syntax::parse(source).unwrap();
         validate(&file).expect_err("the spec should not validate")
+    }
+
+    #[test]
+    fn duplicate_query_sql_and_nested_numeric_types_are_rejected() {
+        let diagnostics = validate_err(r#"query "q" { sql = "SELECT 1" sql = "SELECT 2" }"#);
+        assert!(diagnostics
+            .iter()
+            .any(|d| d.message == "Duplicate attribute: sql"));
+        for ty in ["INTEGER[]", "DECIMAL(12,2)[]", "STRUCT(x INTEGER)"] {
+            assert!(!is_numeric(ty), "{ty}");
+        }
+        assert!(is_numeric("DECIMAL(12,2)"));
     }
 
     const FILTERED: &str = r#"
@@ -2204,6 +2182,15 @@ plot "p" { type = "line" query = query.q x = timestamp }
             .unwrap();
         assert_eq!((requires_y.line, requires_y.col), (8, 1));
         assert_eq!(&source[requires_y.span.0..requires_y.span.1], "plot");
+    }
+
+    #[test]
+    fn same_line_blocks_have_separate_cursor_ranges() {
+        let source = r#"query "a" {sql = "SELECT 1"}   query "b" {sql = "SELECT 2"} "#;
+        let spec = validate_ok(source);
+        let col = source.rfind("query").unwrap() + 1;
+        assert!(matches!(spec.locate(1, col), Some(Hit::Block { name, .. }) if name == "b"));
+        assert!(spec.locate(1, col - 1).is_none());
     }
 
     #[test]

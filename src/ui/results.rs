@@ -87,9 +87,6 @@ const STEP_LABEL_CHARS: usize = 36;
 const INDEX_COLUMN_HEADER: &str = "#";
 /// How many leading columns sit in front of the data columns.
 const LEADING_COLUMNS: usize = 1;
-/// Per-cell ElementIds (the hover target and the copy button) are built as `row * MAX_ID_COLUMNS +
-/// col`, so a result set is assumed to never exceed this many columns.
-const MAX_ID_COLUMNS: usize = 10_000;
 /// Room the per-cell copy button takes beside the text; every cell reserves
 /// it, hovered or not, so a fitted column must leave space for it.
 const COPY_BUTTON_WIDTH: f32 = 24.;
@@ -259,39 +256,52 @@ pub fn filter_row_indices_probe(rows: &[Vec<String>], filter: &str) -> Option<Ve
 /// column, as text otherwise — ISO dates and times sort right as text. NULL
 /// sorts last either way, and equal cells keep the query's order.
 pub(crate) fn sorted_rows(result: &QueryResult, col: usize, sort: ColumnSort) -> Vec<usize> {
-    let mut order: Vec<usize> = (0..result.rows.len()).collect();
+    use std::cmp::Ordering;
     if sort == ColumnSort::Default {
-        return order;
+        return (0..result.rows.len()).collect();
     }
-    let cell = |row: usize| {
-        result
-            .rows
-            .get(row)
-            .and_then(|r| r.get(col))
-            .map(String::as_str)
-            .filter(|cell| *cell != "NULL")
-    };
     let numeric = result
         .columns
         .get(col)
         .is_some_and(|c| c.kind == ColumnKind::Numeric);
-    let compare = |a: &str, b: &str| {
-        if numeric {
-            if let (Some(a), Some(b)) = (parse_number(a), parse_number(b)) {
-                return a.total_cmp(&b);
-            }
+    let mut keys: Vec<_> = result
+        .rows
+        .iter()
+        .enumerate()
+        .map(|(ix, row)| {
+            let cell = row
+                .get(col)
+                .map(String::as_str)
+                .filter(|&s| s != "NULL" || result.text_nulls.contains(&(ix, col)));
+            let number = if numeric {
+                cell.and_then(|s| s.parse::<f64>().ok().or_else(|| parse_number(s)))
+            } else {
+                None
+            };
+            (ix, cell, number)
+        })
+        .collect();
+    keys.sort_by(|a, b| {
+        let (Some(x), Some(y)) = (a.1, b.1) else {
+            return b.1.is_some().cmp(&a.1.is_some());
+        };
+        let order = match (a.2, b.2) {
+            (Some(n), Some(m)) => n.total_cmp(&m),
+            (Some(_), None) => Ordering::Less,
+            (None, Some(_)) => Ordering::Greater,
+            (None, None) => x.cmp(y),
+        };
+        if sort == ColumnSort::Descending {
+            order.reverse()
+        } else {
+            order
         }
-        a.cmp(b)
-    };
-    let descending = sort == ColumnSort::Descending;
-    order.sort_by(|&a, &b| match (cell(a), cell(b)) {
-        (Some(a), Some(b)) if descending => compare(b, a),
-        (Some(a), Some(b)) => compare(a, b),
-        (Some(_), None) => std::cmp::Ordering::Less,
-        (None, Some(_)) => std::cmp::Ordering::Greater,
-        (None, None) => std::cmp::Ordering::Equal,
     });
-    order
+    keys.into_iter().map(|(ix, _, _)| ix).collect()
+}
+
+fn cell_index(row: usize, column: usize, columns: usize) -> usize {
+    row * columns + column
 }
 
 pub struct ResultTableDelegate {
@@ -595,7 +605,7 @@ impl TableDelegate for ResultTableDelegate {
             .unwrap_or_default()
             .into();
         let is_null = text == "NULL";
-        let id = row_ix * MAX_ID_COLUMNS + col_ix;
+        let id = cell_index(row_ix, col_ix, self.columns.len());
         let hovered = self.hovered == Some((row_ix, col_ix));
 
         // Only the hovered cell builds its copy button. A Button with its
@@ -2238,18 +2248,26 @@ fn running_state(cx: &mut Context<ResultsPanel>) -> AnyElement {
 }
 
 /// A failed query's message, with a line on quoting the date part when
-/// the failure was SQL Server's `date_trunc(month, …)` habit.
+/// the failure was SQL Server's `date_trunc(month, …)` habit, or on single
+/// quotes when a string was written in double ones.
 fn with_date_part_hint(message: &str) -> String {
-    match crate::query::unquoted_date_part(message) {
-        Some(part) => format!(
+    if let Some(part) = crate::query::unquoted_date_part(message) {
+        return format!(
             "{message}\n\n{}",
             trf(
                 "results.failed.date_part_hint",
                 &[&part.to_ascii_lowercase()]
             )
-        ),
-        None => message.to_string(),
+        );
     }
+    if let Some(text) = crate::query::double_quoted_string(message) {
+        let quoted = format!("'{}'", text.replace('\'', "''"));
+        return format!(
+            "{message}\n\n{}",
+            trf("results.failed.double_quote_hint", &[&quoted])
+        );
+    }
+    message.to_string()
 }
 
 fn empty_state(title: &str, subtitle: Option<&str>, cx: &mut Context<ResultsPanel>) -> AnyElement {
@@ -2317,6 +2335,40 @@ mod tests {
     use crate::test_support::Opened as _;
     use gpui_kit::component::table::ColumnSort;
     use std::rc::Rc;
+
+    #[test]
+    fn wide_rows_have_distinct_cell_ids() {
+        assert_ne!(
+            super::cell_index(0, 10_000, 10_001),
+            super::cell_index(1, 0, 10_001)
+        );
+    }
+
+    #[test]
+    fn numeric_sort_orders_infinities_text_and_nulls() {
+        let result = QueryResult {
+            columns: vec![ColumnMeta {
+                name: "v".into(),
+                duck_type: "DOUBLE".into(),
+                kind: ColumnKind::Numeric,
+            }],
+            rows: ["8", "ZZ", "-inf", "inf", "NULL"]
+                .iter()
+                .map(|value| vec![value.to_string()])
+                .collect(),
+            elapsed_ms: 0,
+            truncated: false,
+            text_nulls: Default::default(),
+        };
+        assert_eq!(
+            super::sorted_rows(&result, 0, ColumnSort::Ascending),
+            [2, 0, 3, 1, 4]
+        );
+        assert_eq!(
+            super::sorted_rows(&result, 0, ColumnSort::Descending),
+            [1, 3, 0, 2, 4]
+        );
+    }
 
     #[gpui_kit::test]
     fn table_filter_can_be_applied_by_click_or_enter_and_cleared(

@@ -93,8 +93,8 @@ pub(super) fn table_info_text(table: &TableInfo) -> String {
         // A pipe in a name would end the cell early.
         text.push_str(&format!(
             "| {} | {} |\n",
-            column.name.replace('|', "\\|"),
-            column.data_type
+            crate::query::markdown_cell(&column.name),
+            crate::query::markdown_cell(&column.data_type)
         ));
     }
     text
@@ -270,14 +270,14 @@ mod tests {
             name: "orders".to_string(),
             kind: NodeKind::Table,
             estimated_rows: Some(42),
-            columns: vec![column("date", "DATE"), column("a|b", "VARCHAR")],
+            columns: vec![column("date", "DATE"), column("a|b", "ENUM('x|y')")],
         };
         assert_eq!(
             table_info_text(&table),
             "memory.main.orders (table, ~42 rows, 2 columns)\n\n\
              | column | type |\n|---|---|\n\
              | date | DATE |\n\
-             | a\\|b | VARCHAR |\n"
+             | a\\|b | ENUM('x\\|y') |\n"
         );
     }
 }

@@ -384,7 +384,7 @@ pub(crate) fn identifier_insert(name: &str) -> String {
             .map(|c| c.is_ascii_alphabetic() || c == '_')
             .unwrap_or(false)
         && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
-    if bare_safe {
+    if bare_safe && !crate::cli::is_reserved_keyword(name) {
         name.to_string()
     } else {
         crate::sql::ident(name)
@@ -610,6 +610,7 @@ mod tests {
     #[test]
     fn plain_identifiers_stay_bare() {
         assert_eq!(identifier_insert("orders"), "orders");
+        assert_eq!(identifier_insert("OrDeR"), r#""OrDeR""#);
         assert_eq!(identifier_insert("_dim_1"), "_dim_1");
     }
 

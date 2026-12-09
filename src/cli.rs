@@ -1,7 +1,9 @@
+use std::collections::HashMap;
 use std::ffi::{CStr, CString, OsString};
 use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::ptr;
+use std::sync::{LazyLock, Mutex};
 
 use duckdb::{ffi, AccessMode, Connection};
 use serde_json::json;
@@ -284,6 +286,35 @@ pub(crate) fn with_keyword_hint(error: CliError, sql: &str) -> CliError {
     }
 }
 
+static DUCKDB_KEYWORDS: LazyLock<HashMap<String, String>> = LazyLock::new(|| {
+    let mut map = HashMap::new();
+    let Ok(config) = crate::db::config().and_then(|c| c.with("threads", "1")) else {
+        return map;
+    };
+    let Ok(conn) = Connection::open_in_memory_with_flags(config) else {
+        return map;
+    };
+    if let Ok(mut stmt) =
+        conn.prepare("SELECT keyword_name, keyword_category FROM duckdb_keywords()")
+    {
+        if let Ok(rows) = stmt.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        }) {
+            for (name, category) in rows.flatten() {
+                map.insert(name, category);
+            }
+        }
+    }
+    map
+});
+
+pub(crate) fn is_reserved_keyword(name: &str) -> bool {
+    DUCKDB_KEYWORDS.is_empty()
+        || DUCKDB_KEYWORDS
+            .get(&name.to_ascii_lowercase())
+            .is_some_and(|category| category == "reserved")
+}
+
 /// The keyword a parser error in `sql` most likely trips over as a bare
 /// alias: the token the message points at, else the word just before where
 /// the parser stopped (`SELECT 1 at, 2` stops at the comma, `SELECT 1 at` at
@@ -297,22 +328,15 @@ fn keyword_alias(sql: &str, message: &str) -> Option<String> {
     if !message.contains("Parser Error: syntax error") {
         return None;
     }
-    let keywords = crate::db::config()
-        .and_then(Connection::open_in_memory_with_flags)
-        .ok()?;
-    let category = |word: &str| -> Option<String> {
-        keywords
-            .query_row(
-                "SELECT keyword_category FROM duckdb_keywords() WHERE keyword_name = lower(?1)",
-                [word],
-                |row| row.get(0),
-            )
-            .ok()
+    let category = |word: &str| {
+        DUCKDB_KEYWORDS
+            .get(&word.to_ascii_lowercase())
+            .map(String::as_str)
     };
     // The word at `start` as an alias left without its AS.
     let bare_alias = |start: usize, word: &str| -> bool {
         if !matches!(
-            category(word).as_deref(),
+            category(word),
             Some("unreserved" | "column_name" | "type_function")
         ) {
             return false;
@@ -656,6 +680,63 @@ fn parse(args: &[OsString]) -> Result<Options, CliError> {
 /// call succeeded, because a failed `duckdb_open`/`duckdb_connect` may still
 /// leave something to destroy behind. Locals drop in reverse declaration
 /// order, which is the required destroy order.
+struct ParserConfig(ffi::duckdb_config);
+
+impl Drop for ParserConfig {
+    fn drop(&mut self) {
+        unsafe {
+            if !self.0.is_null() {
+                ffi::duckdb_destroy_config(&mut self.0);
+            }
+        }
+    }
+}
+
+/// Persistent single-threaded, parse-only in-memory DuckDB session.
+/// Never executes user SQL — only feeds `duckdb_extract_statements`.
+struct ParserSession {
+    // Field order matters: `conn` drops before `_db`.
+    conn: ParserConnection,
+    _db: ParserDatabase,
+}
+
+// SAFETY: Access is serialized through `SQL_PARSER`'s `Mutex`; DuckDB
+// connections are safe to use across threads under mutual exclusion.
+unsafe impl Send for ParserSession {}
+
+impl ParserSession {
+    fn open() -> Result<Self, &'static str> {
+        unsafe {
+            let mut raw_cfg = ptr::null_mut();
+            let cfg_ok = ffi::duckdb_create_config(&mut raw_cfg);
+            let cfg = ParserConfig(raw_cfg);
+            if cfg_ok == ffi::DuckDBSuccess && !cfg.0.is_null() {
+                let _ = ffi::duckdb_set_config(cfg.0, c"threads".as_ptr(), c"1".as_ptr());
+            }
+            let mut raw_db = ptr::null_mut();
+            let opened = if !cfg.0.is_null() {
+                ffi::duckdb_open_ext(ptr::null(), &mut raw_db, cfg.0, ptr::null_mut())
+            } else {
+                ffi::duckdb_open(ptr::null(), &mut raw_db)
+            };
+            let db = ParserDatabase(raw_db);
+            if opened != ffi::DuckDBSuccess {
+                return Err("Cannot initialize SQL parser");
+            }
+            let mut raw_conn = ptr::null_mut();
+            let connected = ffi::duckdb_connect(db.0, &mut raw_conn);
+            let conn = ParserConnection(raw_conn);
+            if connected != ffi::DuckDBSuccess {
+                return Err("Cannot initialize SQL parser");
+            }
+            Ok(Self { conn, _db: db })
+        }
+    }
+}
+
+static SQL_PARSER: LazyLock<Mutex<Result<ParserSession, &'static str>>> =
+    LazyLock::new(|| Mutex::new(ParserSession::open()));
+
 struct ParserDatabase(ffi::duckdb_database);
 
 impl Drop for ParserDatabase {
@@ -693,33 +774,20 @@ impl Drop for ExtractedStatements {
 }
 
 /// Parse-only validation: this must never execute SQL. The real DuckDB parser
-/// runs on a throwaway in-memory connection, so a multi-statement script
+/// runs on a dedicated in-memory connection, so a multi-statement script
 /// (say `COPY ... TO ...; SELECT 2`) is rejected before anything has a chance
 /// to run it.
 pub(crate) fn validate_sql(sql: &str) -> Result<(), CliError> {
     let sql =
         CString::new(sql).map_err(|_| CliError::argument("SQL must not contain NUL bytes"))?;
+    let guard = SQL_PARSER.lock().unwrap_or_else(|e| e.into_inner());
+    let session = match guard.as_ref() {
+        Ok(session) => session,
+        Err(message) => return Err(CliError::failure("database", *message)),
+    };
     unsafe {
         let mut raw = ptr::null_mut();
-        let opened = ffi::duckdb_open(ptr::null(), &mut raw);
-        let database = ParserDatabase(raw);
-        if opened != ffi::DuckDBSuccess {
-            return Err(CliError::failure(
-                "database",
-                "Cannot initialize SQL parser",
-            ));
-        }
-        let mut raw = ptr::null_mut();
-        let connected = ffi::duckdb_connect(database.0, &mut raw);
-        let connection = ParserConnection(raw);
-        if connected != ffi::DuckDBSuccess {
-            return Err(CliError::failure(
-                "database",
-                "Cannot initialize SQL parser",
-            ));
-        }
-        let mut raw = ptr::null_mut();
-        let count = ffi::duckdb_extract_statements(connection.0, sql.as_ptr(), &mut raw);
+        let count = ffi::duckdb_extract_statements(session.conn.0, sql.as_ptr(), &mut raw);
         let extracted = ExtractedStatements(raw);
         if extracted.0.is_null() {
             return Err(CliError::failure("sql", "Cannot parse the SQL"));
@@ -946,7 +1014,7 @@ fn profile(args: &[OsString]) -> Result<String, CliError> {
             }
         }
     }
-    profile_target(target, database, None)
+    profile_target(target, database, None, None)
 }
 
 /// Exact per-column statistics of one relation: a data file, a workbook's
@@ -956,6 +1024,7 @@ pub(crate) fn profile_target(
     target: &str,
     database: Option<PathBuf>,
     only: Option<&[String]>,
+    catalog_relation: Option<&str>,
 ) -> Result<String, CliError> {
     let conn = open(database, false)?;
     // A target that names nothing is a mistake in the arguments, and reporting
@@ -963,8 +1032,11 @@ pub(crate) fn profile_target(
     // at their command line — it is still an argument error even though
     // resolution now needs the connection: a workbook has no table function,
     // so its first sheet is imported into the connection to be profiled.
-    let relation = crate::profile::relation_of(&conn, target)
-        .map_err(|error| CliError::argument(error.to_string()))?;
+    let relation = match catalog_relation {
+        Some(from) => from.to_owned(),
+        None => crate::profile::relation_of(&conn, target)
+            .map_err(|e| CliError::argument(e.to_string()))?,
+    };
     let all = crate::profile::describe(&conn, &relation)
         .map_err(|error| CliError::failure("sql", error))?;
     let (columns, of) = match only {

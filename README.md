@@ -14,7 +14,7 @@ No connections to set up, no schema to create, nothing uploaded.
 ![Platforms](https://img.shields.io/badge/platforms-macOS%20·%20Windows%20·%20Linux-555)
 ![Built on DuckDB 2.0](https://img.shields.io/badge/built%20on-DuckDB%202.0-fff100?labelColor=555)
 
-**[Download](#download)** · **[ducklocal.app](https://ducklocal.app/)** · **[Docs](https://ducklocal.app/docs/)** · **[中文文档](README.zh-CN.md)**
+**[Download](#download)** · **[Features](#features)** · **[For AI agents](#built-for-ai-agents)** · **[Shortcuts](#keyboard-shortcuts)** · **[Privacy](#privacy)** · **[Docs](https://ducklocal.app/docs/)** · **[ducklocal.app](https://ducklocal.app/)** · **[中文文档](README.zh-CN.md)**
 
 <img src="assets/screenshot-dashboard.png" alt="DuckLocal showing an orders dashboard with metric cards, a revenue bar chart and an orders-per-day line chart" width="100%">
 
@@ -28,15 +28,17 @@ No connections to set up, no schema to create, nothing uploaded.
 - **From a query to a dashboard.** You can turn results into charts, and save dashboards as plain-text `.dash` files that live next to your data.
 - **Agents can use it too.** The same binary runs headless and returns JSON, so AI agents can explore data and hand results back to your window.
 
+How it differs from the DuckDB UI and DBeaver, and when to pick them instead: [ducklocal.app/#compare](https://ducklocal.app/#compare).
+
 ## Download
 
-| Platform | Package |
-| --- | --- |
-| macOS 12+ (Apple silicon) | [ducklocal-macos-arm64.dmg](https://github.com/JetSquirrel/DuckLocal/releases/latest/download/ducklocal-macos-arm64.dmg) (signed and notarized) |
-| Windows x86_64 | [ducklocal-windows-x86_64.zip](https://github.com/JetSquirrel/DuckLocal/releases/latest/download/ducklocal-windows-x86_64.zip) |
-| Linux x86_64 | [ducklocal-linux-x86_64.tar.gz](https://github.com/JetSquirrel/DuckLocal/releases/latest/download/ducklocal-linux-x86_64.tar.gz) |
+| Platform | Package | Size | Before you open it |
+| --- | --- | --- | --- |
+| macOS 12+ (Apple silicon) | [ducklocal-macos-arm64.dmg](https://github.com/JetSquirrel/DuckLocal/releases/latest/download/ducklocal-macos-arm64.dmg) | 33 MB | Signed and notarized by Apple, so it opens without a warning. Includes the Quick Look previews |
+| Windows 10+ (x86_64) | [ducklocal-windows-x86_64.zip](https://github.com/JetSquirrel/DuckLocal/releases/latest/download/ducklocal-windows-x86_64.zip) | 28 MB | Not code-signed yet: on first launch SmartScreen may say *Windows protected your PC*. Choose **More info**, then **Run anyway** |
+| Linux (x86_64) | [ducklocal-linux-x86_64.tar.gz](https://github.com/JetSquirrel/DuckLocal/releases/latest/download/ducklocal-linux-x86_64.tar.gz) | 38 MB | Needs glibc 2.35 or newer (Ubuntu 22.04, Debian 12, Fedora 36 or later) and graphics drivers with Vulkan support |
 
-All releases are on the [releases page](https://github.com/JetSquirrel/DuckLocal/releases).
+Each file's SHA-256 is shown on the [release page](https://github.com/JetSquirrel/DuckLocal/releases/latest), and the release notes there say what changed. DuckLocal checks for a newer version only when you ask, and checks the download's size and SHA-256 before installing it.
 
 ## Open your data
 
@@ -62,10 +64,12 @@ ducklocal examples/orders_dashboard/dashboard.dash
 <td width="50%" valign="top">
 
 ### ⌨️ SQL editor
-- Syntax highlighting, autocompletion and formatting
+- Syntax highlighting that reads SQL the way DuckDB does: double-quoted names are names, not strings, and FROM-first queries are coloured too
+- Autocompletion and formatting
 - Multiple tabs; run with `Cmd+Enter` / `Ctrl+Enter`
+- Errors underline the spot DuckDB points at, with a tip for common slips such as a string written in double quotes
 - `EXPLAIN` for the query plan, and a profiler (`EXPLAIN ANALYZE`) that shows where time goes
-- Notebooks: a `.sql` file of SQL, Markdown, plot and dash cells (`-- %%` markers): each SQL cell with its own results, plot cells that chart them, and dash cells that hold a whole `.dash` dashboard with click-to-filter
+- Notebooks: a `.sql` file of SQL, Markdown, plot and dash cells (`-- %%` markers): each SQL cell with its own results, plot cells that chart them, and dash cells that hold a whole `.dash` dashboard with click-to-filter. Jupyter's keys work too: Esc, then <kbd>A</kbd> or <kbd>B</kbd> adds a cell
 
 </td>
 <td width="50%" valign="top">
@@ -117,6 +121,31 @@ ducklocal examples/orders_dashboard/dashboard.dash
 </tr>
 </table>
 
+## Keyboard shortcuts
+
+| Action | macOS | Windows and Linux |
+| --- | --- | --- |
+| Run the query, or the selection | <kbd>⌘</kbd> <kbd>↵</kbd> | <kbd>Ctrl</kbd> <kbd>Enter</kbd> |
+| Stop the running query | <kbd>⌘</kbd> <kbd>.</kbd> | <kbd>Ctrl</kbd> <kbd>.</kbd> |
+| Open data | <kbd>⌘</kbd> <kbd>O</kbd> | <kbd>Ctrl</kbd> <kbd>O</kbd> |
+| New / close query tab | <kbd>⌘</kbd> <kbd>T</kbd> / <kbd>⌘</kbd> <kbd>W</kbd> | <kbd>Ctrl</kbd> <kbd>T</kbd> / <kbd>Ctrl</kbd> <kbd>W</kbd> |
+| Go to tab 1–8, or the last tab | <kbd>⌘</kbd> <kbd>1</kbd> … <kbd>⌘</kbd> <kbd>9</kbd> | <kbd>Ctrl</kbd> <kbd>1</kbd> … <kbd>Ctrl</kbd> <kbd>9</kbd> |
+| Save the tab as `.sql`, or a notebook or dashboard | <kbd>⌘</kbd> <kbd>S</kbd> | <kbd>Ctrl</kbd> <kbd>S</kbd> |
+| Hide or show the sidebar | <kbd>⌘</kbd> <kbd>B</kbd> | <kbd>Ctrl</kbd> <kbd>B</kbd> |
+| Larger / smaller / default interface | <kbd>⌘</kbd> <kbd>+</kbd> / <kbd>⌘</kbd> <kbd>−</kbd> / <kbd>⌘</kbd> <kbd>0</kbd> | <kbd>Ctrl</kbd> <kbd>+</kbd> / <kbd>Ctrl</kbd> <kbd>−</kbd> / <kbd>Ctrl</kbd> <kbd>0</kbd> |
+
+In a notebook, <kbd>Esc</kbd> leaves the cell's editor for Jupyter-style command mode, where single keys act on the selected cell:
+
+| In a notebook | Keys |
+| --- | --- |
+| Add a SQL cell above / below | <kbd>Esc</kbd>, then <kbd>A</kbd> / <kbd>B</kbd> |
+| Edit the selected cell | <kbd>Enter</kbd> |
+| Select the cell above / below | <kbd>↑</kbd> / <kbd>↓</kbd>, or <kbd>K</kbd> / <kbd>J</kbd> |
+| Run a cell and move to the next | <kbd>⇧</kbd> <kbd>↵</kbd> |
+| Run a cell and add a SQL cell below | <kbd>⌥</kbd> <kbd>↵</kbd> (<kbd>Alt</kbd> <kbd>Enter</kbd> on Windows and Linux) |
+
+The menu bar lists every command with its shortcut. The [SQL editor guide](https://ducklocal.app/docs/sql-editor#keyboard-shortcuts) has the editing keys, and the [notebooks guide](https://ducklocal.app/docs/notebooks#keys) the notebook ones.
+
 ## Built for AI agents
 
 The same binary runs headless and returns structured JSON, so an AI agent can explore data without opening a window, then show you the result in the window:
@@ -161,7 +190,14 @@ There is no telemetry. [Network and privacy](docs/network-and-privacy.md) lists 
 
 ## Documentation
 
-Guides, a tutorial and troubleshooting are at **[ducklocal.app/docs](https://ducklocal.app/docs/)** (source: [JetSquirrel/ducklocal-site](https://github.com/JetSquirrel/ducklocal-site)).
+The full guides are at **[ducklocal.app/docs](https://ducklocal.app/docs/)**, in ten languages (source: [JetSquirrel/ducklocal-site](https://github.com/JetSquirrel/ducklocal-site)).
+
+| Start here | Then |
+| --- | --- |
+| [Getting started](https://ducklocal.app/docs/getting-started): install and run a first query | [SQL editor](https://ducklocal.app/docs/sql-editor): tabs, autocompletion, EXPLAIN and the profiler |
+| [10-minute tutorial](https://ducklocal.app/docs/tutorial): from a CSV to a dashboard | [Notebooks](https://ducklocal.app/docs/notebooks): SQL, notes, plots and dashboards in one `.sql` file |
+| [Data sources](https://ducklocal.app/docs/data-sources): files, folders, databases and S3 | [Dashboards](https://ducklocal.app/docs/dashboards): the `.dash` format |
+| [Troubleshooting](https://ducklocal.app/docs/troubleshooting): when something doesn't open | [CLI and agent skill](https://ducklocal.app/docs/cli): every command and option |
 
 ## Development
 
@@ -188,6 +224,20 @@ For a smaller binary, build with `cargo build --profile compact --locked` (outpu
 To regenerate the committed Windows icon, run `python scripts/make-icons.py --windows` (requires Pillow). Normal builds need neither Python nor Pillow. MSVC builds need the Visual Studio C++ tools and the Windows SDK. Run `cargo test --release perf_g_ -- --nocapture --test-threads=1` to compare category-chart allocations, and `perf_h_` to compare long-text column fitting.
 
 </details>
+
+## Feedback
+
+Bug reports and ideas are welcome in [GitHub Issues](https://github.com/JetSquirrel/DuckLocal/issues). For a file that won't open, include the DuckLocal version from the status bar, your system, and the error it shows.
+
+## Built with
+
+| Project | Used for |
+| --- | --- |
+| [DuckDB](https://duckdb.org/), through [duckdb-rs](https://github.com/duckdb/duckdb-rs) | The SQL engine, the file readers and extensions |
+| [gpui-kit](https://crates.io/crates/gpui-kit) | The native interface, drawn with GPUI, and the SQL grammar DuckLocal's highlighting starts from |
+| [calamine](https://github.com/tafia/calamine) | Reading Excel and OpenDocument spreadsheets |
+| [sqlformat](https://crates.io/crates/sqlformat) | SQL formatting |
+| [OpenStreetMap](https://www.openstreetmap.org/copyright) | The optional base map under map charts |
 
 ## License
 

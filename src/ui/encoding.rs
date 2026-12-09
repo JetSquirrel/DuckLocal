@@ -111,7 +111,24 @@ impl Encoding {
     /// result that does not fit leaves the chart on Auto, without being
     /// forgotten.
     pub fn applies_to(&self, columns: &[ColumnMeta]) -> bool {
-        let once = |name: &str| columns.iter().filter(|c| c.name == name).count() == 1;
+        let once = |name: &str| {
+            ![
+                BAND_COLUMN,
+                BANDS_COLUMN,
+                SERIES_COLUMN,
+                "__ducklocal_x_total",
+                "__ducklocal_s_total",
+                "__ducklocal_s_rank",
+            ]
+            .iter()
+            .any(|reserved| name.eq_ignore_ascii_case(reserved))
+                && columns
+                    .iter()
+                    .filter(|c| c.name.eq_ignore_ascii_case(name))
+                    .count()
+                    == 1
+                && columns.iter().any(|c| c.name == name)
+        };
         if !once(&self.x) {
             return false;
         }
@@ -345,8 +362,7 @@ fn query_block(name: &str, sql: &str) -> String {
     while sql.lines().any(|line| line.trim() == delimiter) {
         delimiter.push('_');
     }
-    let body: String = sql.lines().map(|line| format!("    {line}\n")).collect();
-    format!("query \"{name}\" {{\n  sql = <<{delimiter}\n{body}    {delimiter}\n}}")
+    format!("query \"{name}\" {{\n  sql = <<{delimiter}\n{sql}\n{delimiter}\n}}")
 }
 
 /// A column name as a `.dash` value: bare when it can be, a string when not.
@@ -391,6 +407,13 @@ mod tests {
     }
 
     #[test]
+    fn pasted_query_keeps_whitespace_inside_string_literals() {
+        let sql = "SELECT 'a\r\n b'\nSQL";
+        let block = super::query_block("chart", sql);
+        assert!(block.contains(&format!("<<SQL_\n{sql}\nSQL_")));
+    }
+
+    #[test]
     fn a_first_pick_starts_from_autos_columns() {
         let columns = [
             column("city", ColumnKind::Text),
@@ -431,7 +454,7 @@ mod tests {
         // A trailing comment, a line that is the heredoc's delimiter, and a
         // string literal spanning lines: the statement must survive as is.
         let statement = "SELECT 'north' AS \"Sales region\", 'a' AS sku, 2.5 AS amount, \
-                         '\nSQL\n  x' AS note -- why";
+                         '\r\nSQL\n  x' AS note -- why";
         let encoding = Encoding {
             x: "Sales region".into(),
             y: Some("amount".into()),
@@ -477,6 +500,14 @@ mod tests {
             series: None,
         };
         assert!(encoding.applies_to(&columns));
+        let duplicate = [
+            column("city", ColumnKind::Text),
+            column("CITY", ColumnKind::Text),
+            column("amount", ColumnKind::Numeric),
+        ];
+        assert!(!encoding.applies_to(&duplicate));
+        let reserved = [column("__DUCKLOCAL_BAND", ColumnKind::Text)];
+        assert!(!Encoding::starting(&reserved).unwrap().applies_to(&reserved));
         encoding.y = Some("city".into());
         assert!(!encoding.applies_to(&columns), "y must be a number");
         encoding.y = None;

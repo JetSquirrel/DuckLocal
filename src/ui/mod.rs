@@ -24,6 +24,7 @@ mod sidebar_builder_tests;
 mod sidebar_metrics_tests;
 #[cfg(test)]
 mod sidebar_select_tests;
+pub mod sql_highlight;
 pub mod status_bar;
 pub mod theme;
 pub mod tiles;
@@ -132,6 +133,21 @@ pub fn init(cx: &mut App) {
         bind(SAVE_DATABASE_KEYSTROKE, SaveDatabase, None, cx),
         bind("secondary-.", StopQuery, None, cx),
         bind("secondary-q", Quit, None, cx),
+        // A notebook's Jupyter keys. ⌥↵ runs the cell and opens a new one
+        // under it; Esc leaves the cell's editor for the notebook, where
+        // A and B (handled by the notebook itself) add a cell above or below.
+        bind(
+            "alt-enter",
+            notebook::RunAndInsertBelow,
+            Some(notebook::NOTEBOOK_KEY_CONTEXT),
+            cx,
+        ),
+        bind(
+            "escape",
+            notebook::EnterCommandMode,
+            Some(notebook::NOTEBOOK_KEY_CONTEXT),
+            cx,
+        ),
     ];
     cx.bind_keys(bindings);
     let tabs: Vec<_> = (1..=9)

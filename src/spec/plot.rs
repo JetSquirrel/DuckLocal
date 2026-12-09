@@ -311,6 +311,11 @@ const LABEL_PAD: f32 = 8.;
 const MIN_GUTTER: f32 = 40.;
 const MAX_GUTTER_SHARE: f32 = 0.4;
 
+fn label_gutter(label: f32, width: f32) -> f32 {
+    let max = (width * MAX_GUTTER_SHARE).max(0.);
+    (label + LABEL_PAD).clamp(MIN_GUTTER.min(max), max)
+}
+
 /// How a bar plot lies in a given box.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Layout {
@@ -456,7 +461,7 @@ impl GroupedBars {
             return Layout::Columns;
         }
         Layout::Rows {
-            gutter: (band + LABEL_PAD).clamp(MIN_GUTTER, width * MAX_GUTTER_SHARE),
+            gutter: label_gutter(band, width),
             room: value + LABEL_PAD,
         }
     }
@@ -1012,7 +1017,7 @@ impl Heatmap {
             .iter()
             .map(|name| label_width(name))
             .fold(0., f32::max);
-        let gutter = (widest + LABEL_PAD).clamp(MIN_GUTTER, width * MAX_GUTTER_SHARE);
+        let gutter = label_gutter(widest, width);
         let bottom = axis_gap();
         let columns = self.points.len().max(1) as f32;
         let rows = self.series.len().max(1) as f32;
@@ -1432,7 +1437,8 @@ impl SeriesPlot {
     fn scales(&self, bounds: Bounds<Pixels>, axis: &ValueAxis) -> (XScale, ScaleLinear<f64>) {
         let height = bounds.size.height.as_f32() - axis_gap();
         let width = bounds.size.width.as_f32();
-        let range = [axis.gutter.min(width) + X_INSET, width - X_INSET];
+        let left = (axis.gutter + X_INSET).min(width);
+        let range = [left, (width - X_INSET).max(left)];
         let x = match &self.xs {
             Some(xs) => XScale::Numbers {
                 scale: ScaleLinear::new(xs.iter().copied().chain(self.x_ticks(width)), range),
@@ -1812,6 +1818,14 @@ mod tests {
     use crate::spec::prepare::PlotPoint;
     use gpui_kit::{point, px, size, Bounds, SharedString, TextAlign};
     use std::sync::Arc;
+
+    #[test]
+    fn narrow_label_gutters_stay_inside_the_plot() {
+        for pixels in 0..=100 {
+            let width = pixels as f32;
+            assert!((0.0..=width).contains(&super::label_gutter(200., width)));
+        }
+    }
 
     #[test]
     fn a_click_finds_the_band_under_it() {

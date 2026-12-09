@@ -99,8 +99,8 @@ struct Relation {
     kind: &'static str,
     from: String,
     path: Option<String>,
-    /// What `--stats` profiles: a file's path as shown, or a table's name.
-    target: String,
+    /// Each catalog identifier quoted separately for the profile SQL.
+    catalog_relation: Option<String>,
     rows: Option<i64>,
     columns: Vec<(String, String)>,
     /// Why its columns could not be read: the file is there but DuckDB could
@@ -303,7 +303,12 @@ fn profile(
     database: Option<PathBuf>,
     only: Option<&[String]>,
 ) -> Result<String, CliError> {
-    let output = crate::cli::profile_target(&relation.target, database, only)?;
+    let output = crate::cli::profile_target(
+        &relation.name,
+        database,
+        only,
+        relation.catalog_relation.as_deref(),
+    )?;
     let Some(hint) = wrapped_records(relation) else {
         return Ok(output);
     };
@@ -432,7 +437,7 @@ fn file_relation(connection: &duckdb::Connection, file: &str, cwd: &Path) -> Rel
             name: shown.clone(),
             kind: "workbook",
             from: String::new(),
-            target: shown.clone(),
+            catalog_relation: None,
             path: Some(shown),
             rows: None,
             columns: Vec::new(),
@@ -480,7 +485,7 @@ fn file_relation(connection: &duckdb::Connection, file: &str, cwd: &Path) -> Rel
         } else {
             literal
         },
-        target: shown.clone(),
+        catalog_relation: None,
         path: Some(shown),
         rows: if empty { Some(0) } else { rows },
         columns,
@@ -501,6 +506,11 @@ fn glob_relation(
 ) -> Option<Relation> {
     let first = files.first()?;
     let reader = crate::db::data_file_reader(first)?;
+    if crate::db::data_file_reader(pattern) != Some(reader)
+        || files.len() >= crate::sources::MAX_FILES
+    {
+        return None;
+    }
     if files
         .iter()
         .any(|file| crate::db::data_file_reader(file) != Some(reader))
@@ -538,7 +548,7 @@ fn glob_relation(
         } else {
             crate::sql::literal(&shown)
         },
-        target: shown.clone(),
+        catalog_relation: None,
         path: Some(shown),
         rows,
         columns,
@@ -581,7 +591,13 @@ fn database_relations(connection: &duckdb::Connection) -> Result<Vec<Relation>, 
                     .collect::<Vec<_>>()
                     .join("."),
                 path: None,
-                target: parts.join("."),
+                catalog_relation: Some(
+                    parts
+                        .iter()
+                        .map(|part| crate::sql::ident(part))
+                        .collect::<Vec<_>>()
+                        .join("."),
+                ),
                 rows: table.estimated_rows,
                 columns: table
                     .columns
@@ -603,7 +619,7 @@ fn quote(name: &str) -> String {
         .next()
         .is_some_and(|c| c.is_ascii_lowercase() || c == '_')
         && chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_');
-    if plain {
+    if plain && !crate::cli::is_reserved_keyword(name) {
         name.to_string()
     } else {
         crate::sql::ident(name)
@@ -636,7 +652,7 @@ mod tests {
             kind: "table",
             from: name.into(),
             path: None,
-            target: name.into(),
+            catalog_relation: None,
             rows,
             columns: Vec::new(),
             error: None,
