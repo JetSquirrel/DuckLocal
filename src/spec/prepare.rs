@@ -133,6 +133,10 @@ pub struct PreparedPlot {
     pub text: Option<SharedString>,
     /// Grid columns the plot spans, default applied.
     pub width: u8,
+    /// The grid column it starts at and the grid rows it stands, as the
+    /// spec says them (see `grid.rs`).
+    pub left: Option<u8>,
+    pub height: Option<u8>,
     /// Whether `x` is a date or time column: its bands are points in time,
     /// in order, whose labels may be thinned — a category's never are.
     pub time_axis: bool,
@@ -389,6 +393,8 @@ pub(crate) fn prepare<R: std::borrow::Borrow<QueryResult>>(
         tone: plot.tone.clone(),
         text: None,
         width: plot.width(),
+        left: plot.left,
+        height: plot.height,
         time_axis: false,
         x_values: None,
         x_is_time: false,
@@ -847,6 +853,8 @@ pub(crate) fn prepare<R: std::borrow::Borrow<QueryResult>>(
         tone: plot.tone.clone(),
         text: None,
         width: plot.width(),
+        left: plot.left,
+        height: plot.height,
         time_axis,
         x_is_time: x_values.is_some(),
         x_values,
@@ -1641,6 +1649,8 @@ mod tests {
             caption: None,
             text: None,
             width: None,
+            left: None,
+            height: None,
             line: 1,
             col: 1,
             span: (0, 4),

@@ -338,6 +338,8 @@ fn completion_inside_a_plot_offers_its_attributes() {
             "title",
             "description",
             "width",
+            "left",
+            "height",
             "lat",
             "lng",
             "color",

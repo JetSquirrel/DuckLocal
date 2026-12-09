@@ -23,6 +23,10 @@
 //!   `tooltip` the columns shown on hover;
 //! * `width` is how many of the dashboard's twelve columns a plot spans —
 //!   plots fill a row left to right and wrap; 12 unless a card, which is 3;
+//! * `left` is the column a plot starts at, 0 to 11, and `height` how many
+//!   grid rows it stands, 1 to 100 (see `grid.rs`): a plot that says where it
+//!   stands is dropped there, under whatever already stands in its columns,
+//!   rather than after the plot before it. Dragging a plot writes both;
 //! * a `filter` block names a plot a click picks a value on — a `bar` (its
 //!   bars) or a `table` (its rows) — and optionally the `column` whose value
 //!   is picked (a bar's `x` when left out; a table must name one); a query
@@ -86,6 +90,9 @@ pub(crate) const TONES: &[&str] = &["accent", "good", "warning", "critical"];
 
 /// The dashboard's grid: a row is this many columns wide.
 pub(crate) const GRID_COLUMNS: u8 = 12;
+
+/// The most grid rows a plot's `height` may say.
+pub(crate) const GRID_HEIGHT_MAX: u8 = 100;
 
 /// How a map's `size` may scale its points.
 pub(crate) const SIZE_SCALES: &[&str] = &["sqrt", "log"];
@@ -193,6 +200,11 @@ pub(crate) struct Plot {
     pub caption: Option<String>,
     /// Grid columns spanned as written; `Plot::width` applies the default.
     pub width: Option<u8>,
+    /// The grid column the plot starts at, as written; `None` follows the
+    /// plot before it.
+    pub left: Option<u8>,
+    /// Grid rows the plot stands, as written; `None` takes its kind's height.
+    pub height: Option<u8>,
     /// Line and column of the block's kind keyword.
     pub line: usize,
     pub col: usize,
@@ -965,6 +977,8 @@ fn plot(block: &Block, diagnostics: &mut Vec<Diagnostic>) -> Option<Plot> {
     let mut text = None;
     let mut caption = None;
     let mut width = None;
+    let mut left = None;
+    let mut height = None;
     let mut seen: HashSet<&str> = HashSet::new();
     for attr in &block.attrs {
         if !seen.insert(attr.name.as_str()) {
@@ -1057,6 +1071,21 @@ fn plot(block: &Block, diagnostics: &mut Vec<Diagnostic>) -> Option<Plot> {
             },
             "caption" => caption = column(attr, diagnostics),
             "width" => width = grid_width(attr, diagnostics),
+            "left" => {
+                left = grid_number(attr, 0, GRID_COLUMNS - 1, diagnostics, || {
+                    format!(
+                        "left is the grid column the plot starts at: a whole number from 0 to {}",
+                        GRID_COLUMNS - 1
+                    )
+                })
+            }
+            "height" => {
+                height = grid_number(attr, 1, GRID_HEIGHT_MAX, diagnostics, || {
+                    format!(
+                        "height is how many grid rows the plot stands: a whole number from 1 to {GRID_HEIGHT_MAX}"
+                    )
+                })
+            }
             "description" => match &attr.value {
                 Value::Heredoc(words) => description = Some(words.trim().to_string()),
                 _ => description = string(attr, diagnostics),
@@ -1064,7 +1093,7 @@ fn plot(block: &Block, diagnostics: &mut Vec<Diagnostic>) -> Option<Plot> {
             other => diagnostics.push(Diagnostic::at_attr(
                 attr,
                 format!(
-                    "A plot block holds type, query, x, y, series, title, description, width, format, for a map lat, lng, color, size, size_scale, tooltip, for a card value, note, tone, delta, delta_format, down_is_good, for a timeline caption, and for a text panel text; unknown attribute: {other}{}",
+                    "A plot block holds type, query, x, y, series, title, description, width, left, height, format, for a map lat, lng, color, size, size_scale, tooltip, for a card value, note, tone, delta, delta_format, down_is_good, for a timeline caption, and for a text panel text; unknown attribute: {other}{}",
                     did_you_mean(other, super::complete::PLOT_ATTRS)
                 ),
             )),
@@ -1081,7 +1110,11 @@ fn plot(block: &Block, diagnostics: &mut Vec<Diagnostic>) -> Option<Plot> {
     for attr in &block.attrs {
         let name = attr.name.as_str();
         let misplaced = if is_text {
-            (!matches!(name, "type" | "title" | "text" | "width")).then(|| {
+            (!matches!(
+                name,
+                "type" | "title" | "text" | "width" | "left" | "height"
+            ))
+            .then(|| {
                 format!(
                     "A text panel holds a title and text, and draws no query; it takes no {name}"
                 )
@@ -1091,8 +1124,10 @@ fn plot(block: &Block, diagnostics: &mut Vec<Diagnostic>) -> Option<Plot> {
                 "text is for text panels; this plot is a {kind_name} (its label is title)"
             ))
         } else if is_timeline {
-            (!matches!(name, "type" | "query" | "title" | "description" | "width")
-                && !TIMELINE_ATTRS.contains(&name))
+            (!matches!(
+                name,
+                "type" | "query" | "title" | "description" | "width" | "left" | "height"
+            ) && !TIMELINE_ATTRS.contains(&name))
             .then(|| {
                 format!(
                     "A timeline places events by x (a time column), in lanes by series, captioned by caption, with tooltip columns; it takes no {name}"
@@ -1143,6 +1178,17 @@ fn plot(block: &Block, diagnostics: &mut Vec<Diagnostic>) -> Option<Plot> {
             diagnostics.push(Diagnostic::at_attr(
                 attr,
                 format!("{name} shapes a card's change; set delta to the column holding it"),
+            ));
+        }
+    }
+    if let (Some(start), Some(attr)) = (left, block.attrs.iter().find(|a| a.name == "left")) {
+        let span = width.unwrap_or(if is_card { 3 } else { GRID_COLUMNS });
+        if start + span > GRID_COLUMNS {
+            diagnostics.push(Diagnostic::at_attr(
+                attr,
+                format!(
+                    "left {start} and width {span} run past the grid's {GRID_COLUMNS} columns: left plus width is at most {GRID_COLUMNS}"
+                ),
             ));
         }
     }
@@ -1212,6 +1258,8 @@ fn plot(block: &Block, diagnostics: &mut Vec<Diagnostic>) -> Option<Plot> {
         text,
         caption,
         width,
+        left,
+        height,
         line: block.line,
         col: block.col,
         span: block.kind_span,
@@ -1234,6 +1282,28 @@ fn grid_width(attr: &Attr, diagnostics: &mut Vec<Diagnostic>) -> Option<u8> {
                     "width is how many of the dashboard's {GRID_COLUMNS} columns the plot spans: a whole number from 1 to {GRID_COLUMNS}"
                 ),
             ));
+            None
+        }
+    }
+}
+
+/// A whole number from `min` to `max`, or `None` and `message` said at the
+/// attribute.
+fn grid_number(
+    attr: &Attr,
+    min: u8,
+    max: u8,
+    diagnostics: &mut Vec<Diagnostic>,
+    message: impl FnOnce() -> String,
+) -> Option<u8> {
+    let parsed = match &attr.value {
+        Value::Number(text) => text.parse::<u8>().ok(),
+        _ => None,
+    };
+    match parsed {
+        Some(n) if (min..=max).contains(&n) => Some(n),
+        _ => {
+            diagnostics.push(Diagnostic::at_attr(attr, message()));
             None
         }
     }
@@ -2751,6 +2821,45 @@ source "extra" { path = "x.csv" }
             has("Duplicate name: \"extra\"; sources and views share"),
             "{messages:?}"
         );
+    }
+
+    #[test]
+    fn plots_say_where_they_stand_and_mistakes_are_said() {
+        let spec = validate_ok(
+            r#"
+query "q" { sql = "SELECT 1 AS n" }
+plot "a" { type = "bar" query = query.q x = n y = n width = 6 left = 6 height = 10 }
+plot "b" { type = "card" query = query.q left = 9 height = 4 }
+plot "c" { type = "text" title = "Notes" left = 0 height = 2 }
+plot "d" { type = "timeline" query = query.q x = n left = 0 height = 8 }
+"#,
+        );
+        let stands: Vec<(Option<u8>, Option<u8>)> =
+            spec.plots.iter().map(|p| (p.left, p.height)).collect();
+        assert_eq!(
+            stands,
+            [
+                (Some(6), Some(10)),
+                (Some(9), Some(4)),
+                (Some(0), Some(2)),
+                (Some(0), Some(8))
+            ]
+        );
+        let diagnostics = validate_err(
+            r#"
+query "q" { sql = "SELECT 1 AS n" }
+plot "a" { type = "bar" query = query.q x = n y = n left = 12 }
+plot "b" { type = "bar" query = query.q x = n y = n height = 0 }
+plot "c" { type = "bar" query = query.q x = n y = n width = 6 left = 7 }
+plot "d" { type = "card" query = query.q left = 10 }
+plot "e" { type = "bar" query = query.q x = n y = n height = "4" }
+"#,
+        );
+        let messages: Vec<&str> = diagnostics.iter().map(|d| d.message.as_str()).collect();
+        let count = |needle: &str| messages.iter().filter(|m| m.contains(needle)).count();
+        assert_eq!(count("left is the grid column"), 1, "{messages:?}");
+        assert_eq!(count("height is how many grid rows"), 2, "{messages:?}");
+        assert_eq!(count("run past the grid's 12 columns"), 2, "{messages:?}");
     }
 
     #[test]

@@ -413,6 +413,9 @@ pub(crate) struct Block {
     pub name_span: (usize, usize),
     /// The line of the closing brace: with `line`, the block's extent.
     pub end_line: usize,
+    /// The closing brace's span: where an edit adds an attribute to a block
+    /// that has none, and where the block's text ends.
+    pub close_span: (usize, usize),
     pub attrs: Vec<Attr>,
 }
 
@@ -424,6 +427,9 @@ pub(crate) struct Attr {
     pub col: usize,
     pub name_span: (usize, usize),
     pub value: Value,
+    /// The value's byte span, from its first token to its last: what an edit
+    /// that changes the value replaces.
+    pub value_span: (usize, usize),
     /// References the value holds, in source order, each segment with its own
     /// span — `query.latency` resolves at the segment under the cursor.
     pub refs: Vec<RefSite>,
@@ -509,6 +515,7 @@ fn parse_block(tokens: &[Token], pos: usize) -> Result<(Block, usize), SyntaxErr
                     kind_span: kind.span,
                     name_span,
                     end_line: token.line,
+                    close_span: token.span,
                     attrs,
                 },
                 pos + 1,
@@ -524,6 +531,7 @@ fn parse_block(tokens: &[Token], pos: usize) -> Result<(Block, usize), SyntaxErr
             col: attr.col,
             name_span: attr.span,
             value,
+            value_span: (tokens[pos].span.0, tokens[next - 1].span.1),
             refs,
         });
         pos = next;

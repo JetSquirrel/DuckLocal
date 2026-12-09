@@ -497,6 +497,8 @@ fn attr_doc(name: &str) -> Option<&'static str> {
         "title" => "**title**\n\nOptional: the plot's title; a `card`'s label; a `text` panel's heading.",
         "description" => "**description**\n\nOptional: what the plot shows and how to read it — where the numbers come from, what counts. Shown on hovering the ⓘ beside the title, so it takes no room on the card. A string, or a heredoc for a paragraph.",
         "width" => "**width**\n\nOptional: how many of the dashboard's 12 columns the plot spans, 1 to 12. Plots fill a row left to right and wrap. Default 12, or 3 for a `card`.",
+        "left" => "**left**\n\nOptional: the grid column the plot starts at, 0 to 11; `left` plus `width` is at most 12. A plot with `left` drops to the top of its columns, under whatever stands there already. Dragging a plot on the dashboard writes it.",
+        "height" => "**height**\n\nOptional: how many grid rows the plot stands, 1 to 100; a row is 30 pixels. Default: its kind's height. Resizing a plot on the dashboard writes it.",
         "value" => "**value**\n\nOptional, for a `card`: the column it shows, from the query's first row. Left out, the first column.",
         "note" => "**note**\n\nOptional, for a `card`: the line under its value. A string is shown as written (`note = \"All riders\"`); a bare identifier names a column, whose value in the card's row is shown (`note = busiest_day`).",
         "tone" => "**tone**\n\nOptional, for a `card`: `\"accent\"`, `\"good\"`, `\"warning\"` or `\"critical\"` — a coloured rule across the card's top and its value in that hue. Let the card's title say what the colour means.",
