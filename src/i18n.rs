@@ -1032,6 +1032,12 @@ static STRINGS: &[(&str, &str, &str)] = &[
         "Copy a query block and a plot block; paste them into a dashboard to keep this chart",
     ),
     ("notify.chart.dash_copied", "已复制 .dash 块", "Copied the .dash blocks"),
+    ("chart.add_dash", "加到仪表盘", "Add to dashboard"),
+    (
+        "chart.add_dash.tooltip",
+        "把这张图作为 query 块和 plot 块加到一个仪表盘里",
+        "Add this chart to a dashboard as a query block and a plot block",
+    ),
     ("chart.pie.title", "{} 占比（按 {}）", "Share of {} by {}"),
     ("chart.pie.total", "合计 {}", "{} total"),
     (
@@ -1492,6 +1498,20 @@ static STRINGS: &[(&str, &str, &str)] = &[
     ),
     ("dashboard.sql.copy", "复制", "Copy"),
     ("dashboard.sql.open", "在查询页打开", "Open in a query tab"),
+    ("dashboard.sql.notebook", "在笔记本中打开", "Open in a notebook"),
+    (
+        "dashboard.sql.notebook_tooltip",
+        "把这张图的 SQL 和图表作为单元格加到笔记本末尾，并运行",
+        "Add this plot's SQL and chart to the end of a notebook as cells, and run them",
+    ),
+    ("destination.new_notebook", "新建笔记本", "New notebook"),
+    ("destination.new_dashboard", "新建仪表盘…", "New dashboard…"),
+    ("dashboard.new.suggested_name", "dashboard.dash", "dashboard.dash"),
+    (
+        "notify.dash_blocks_added",
+        "已加到仪表盘源码末尾，保存（⌘S / Ctrl+S）后显示",
+        "Added to the end of the dashboard's source. Save (⌘S / Ctrl+S) to draw it",
+    ),
     ("dashboard.table.copy_cell", "复制单元格", "Copy cell"),
     ("dashboard.table.copy_row", "复制整行", "Copy row"),
     ("dashboard.table.copy_column", "复制整列", "Copy column"),

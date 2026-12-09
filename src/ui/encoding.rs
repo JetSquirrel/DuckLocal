@@ -241,17 +241,25 @@ impl Encoding {
     /// This pick as `.dash` blocks to paste into a dashboard: a query that
     /// groups `statement` — the result's SQL, one statement — and a plot of
     /// it drawn as `kind`, titled `title`. The query groups plainly, without
-    /// the chart's caps: a dashboard plot applies its own.
-    pub fn dash(&self, statement: &str, kind: &str, title: &str, ordered: bool) -> String {
+    /// the chart's caps: a dashboard plot applies its own. Both blocks are
+    /// called `name`, which must be free in the dashboard they go into.
+    pub fn dash(
+        &self,
+        name: &str,
+        statement: &str,
+        kind: &str,
+        title: &str,
+        ordered: bool,
+    ) -> String {
         let x = ident(&self.x);
         // A histogram bins the rows themselves: its query hands them over,
         // and its plot names x alone.
         if kind == "histogram" {
             let sql = format!("SELECT {x}\nFROM (\n{statement}\n)\nWHERE {x} IS NOT NULL");
             return format!(
-                "{}\n\nplot \"chart\" {{\n  type  = \"histogram\"\n  query = query.chart\n  \
+                "{}\n\nplot \"{name}\" {{\n  type  = \"histogram\"\n  query = query.{name}\n  \
                  x     = {}\n  title = {}\n}}\n",
-                query_block(&sql),
+                query_block(name, &sql),
                 dash_value(&self.x),
                 dash_string(title),
             );
@@ -279,9 +287,9 @@ impl Encoding {
         );
         let mut text = format!(
             "{query}\n\n\
-             plot \"chart\" {{\n  type   = \"{kind}\"\n  query  = query.chart\n  \
+             plot \"{name}\" {{\n  type   = \"{kind}\"\n  query  = query.{name}\n  \
              x      = {x}\n  y      = {y}\n",
-            query = query_block(&sql),
+            query = query_block(name, &sql),
             x = dash_value(&self.x),
             y = dash_value(&self.value_name()),
         );
@@ -349,16 +357,16 @@ pub(crate) fn dash_kind(kind: ChartKind, temporal: bool, split: bool) -> &'stati
 
 /// `sql` as the `.dash` query block `chart`. The heredoc's closing indent
 /// comes off every line, so the statement reads back exactly as written.
-fn query_block(sql: &str) -> String {
+fn query_block(name: &str, sql: &str) -> String {
     let mut delimiter = "SQL".to_string();
     while sql.lines().any(|line| line.trim() == delimiter) {
         delimiter.push('_');
     }
-    format!("query \"chart\" {{\n  sql = <<{delimiter}\n{sql}\n{delimiter}\n}}")
+    format!("query \"{name}\" {{\n  sql = <<{delimiter}\n{sql}\n{delimiter}\n}}")
 }
 
 /// A column name as a `.dash` value: bare when it can be, a string when not.
-fn dash_value(name: &str) -> String {
+pub(crate) fn dash_value(name: &str) -> String {
     let mut chars = name.chars();
     let bare = chars
         .next()
@@ -372,7 +380,7 @@ fn dash_value(name: &str) -> String {
     }
 }
 
-fn dash_string(text: &str) -> String {
+pub(crate) fn dash_string(text: &str) -> String {
     let escaped = text
         .replace('\\', "\\\\")
         .replace('"', "\\\"")
@@ -401,7 +409,7 @@ mod tests {
     #[test]
     fn pasted_query_keeps_whitespace_inside_string_literals() {
         let sql = "SELECT 'a\r\n b'\nSQL";
-        let block = super::query_block(sql);
+        let block = super::query_block("chart", sql);
         assert!(block.contains(&format!("<<SQL_\n{sql}\nSQL_")));
     }
 
@@ -425,7 +433,7 @@ mod tests {
     /// `encoding.dash` parsed and validated as a `.dash` file, with its query
     /// run against `statement`: the columns the plot names must come back.
     fn round_trip(encoding: &Encoding, statement: &str, kind: &str) -> Vec<String> {
-        let text = encoding.dash(statement, kind, "A \"quoted\" title", false);
+        let text = encoding.dash("chart", statement, kind, "A \"quoted\" title", false);
         let file = crate::spec::model::parse(&text).unwrap_or_else(|e| panic!("{e:?}\n{text}"));
         let spec = crate::spec::model::validate(&file).unwrap_or_else(|e| panic!("{e:?}\n{text}"));
         assert_eq!(spec.plots[0].kind, kind);

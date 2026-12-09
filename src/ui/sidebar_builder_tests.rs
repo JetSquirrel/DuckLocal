@@ -2,6 +2,7 @@
 //! metrics and fields compile to one query, the query opens in a tab, and a
 //! condition the model cannot answer is refused before anything runs.
 
+use crate::test_support::Opened as _;
 use gpui_kit::component::input::InputEvent;
 use gpui_kit::component::{Theme, ThemeMode};
 use gpui_kit::test::TestWindowExt;
@@ -68,7 +69,10 @@ fn ticked_metrics_and_fields_open_as_one_query(cx: &mut TestAppContext) {
         crate::ui::init(cx);
         Theme::change(ThemeMode::Light, None, cx);
     });
-    let mut parts: Option<(Entity<Sidebar>, Entity<Workspace>)> = None;
+    let parts = std::rc::Rc::new(std::cell::RefCell::new(
+        None::<(Entity<Sidebar>, Entity<Workspace>)>,
+    ));
+    let built = parts.clone();
     let (window, _) = cx
         .update(|cx| {
             gpui_kit::open_window(
@@ -80,18 +84,19 @@ fn ticked_metrics_and_fields_open_as_one_query(cx: &mut TestAppContext) {
                     ..Default::default()
                 },
                 cx,
-                |window, cx| {
+                move |window, cx| {
                     let state = cx.new(AppState::new);
                     let workspace = cx.new(|cx| Workspace::new(state.clone(), window, cx));
                     let sidebar =
                         cx.new(|cx| Sidebar::new(state.clone(), workspace.clone(), window, cx));
-                    parts = Some((sidebar.clone(), workspace));
+                    *built.borrow_mut() = Some((sidebar.clone(), workspace));
                     sidebar
                 },
             )
         })
+        .opened(cx)
         .expect("open test window");
-    let (sidebar, workspace) = parts.unwrap();
+    let (sidebar, workspace) = parts.take().unwrap();
     cx.update(|cx| {
         sidebar.update(cx, |sidebar, cx| {
             sidebar.set_recents(

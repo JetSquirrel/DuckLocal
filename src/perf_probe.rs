@@ -288,6 +288,7 @@ fn perf_f_wide_pivot() {
 /// way hovering a chart repaints it: every pointer move draws the plot again
 /// from the cached `ChartData`.
 mod paint {
+    use crate::test_support::Opened as _;
     use std::rc::Rc;
 
     use gpui_kit::component::{Theme, ThemeMode};
@@ -332,9 +333,10 @@ mod paint {
                         ..Default::default()
                     },
                     cx,
-                    |_, cx| cx.new(|_| Harness { data, kind }),
+                    move |_, cx| cx.new(|_| Harness { data, kind }),
                 )
             })
+            .opened(cx)
             .unwrap();
         cx.update_window(window, |_, window, cx| {
             // Warm the text and path caches, as a chart on screen has.

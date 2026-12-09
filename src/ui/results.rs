@@ -181,6 +181,29 @@ fn display_columns(text: &str) -> usize {
 /// A result's statement as the relation an overview reads, `( … )`, with the
 /// closing paren on a line of its own so a trailing line comment ends before
 /// it.
+/// A chart's picks over the statement they draw, as what writes the `.dash`
+/// blocks that keep the chart — under whichever name the dashboard they go
+/// into has free.
+struct ChartDash {
+    encoding: Encoding,
+    statement: String,
+    /// The `.dash` plot type the pick draws as.
+    kind: &'static str,
+    title: String,
+    ordered: bool,
+}
+
+impl ChartDash {
+    /// What the blocks are called when nothing else needs the name: on the
+    /// clipboard, and in a dashboard that has no `chart` yet.
+    const NAME: &'static str = "chart";
+
+    fn text(&self, name: &str) -> String {
+        self.encoding
+            .dash(name, &self.statement, self.kind, &self.title, self.ordered)
+    }
+}
+
 fn overview_relation(statement: &str) -> String {
     format!("(\n{statement}\n)")
 }
@@ -742,13 +765,13 @@ impl ResultsPanel {
         if let Some(sql) = &self.rows_sql {
             summary["sql"] = json!(sql);
         }
-        if let Some((encoding, kind, dash)) = self.chart_dash() {
+        if let Some(dash) = self.chart_dash() {
             summary["chart"] = json!({
-                "type": kind,
-                "x": encoding.x,
-                "y": encoding.value_name(),
-                "split": encoding.series,
-                "dash": dash,
+                "type": dash.kind,
+                "x": dash.encoding.x,
+                "y": dash.encoding.value_name(),
+                "split": dash.encoding.series,
+                "dash": dash.text(ChartDash::NAME),
             });
         }
         summary
@@ -985,9 +1008,8 @@ impl ResultsPanel {
     }
 
     /// The chart's column picks, when there are some the current result
-    /// fits: the pick, the `.dash` plot type it draws as, and the `.dash`
-    /// blocks that keep it.
-    fn chart_dash(&self) -> Option<(&Encoding, &'static str, String)> {
+    /// fits, as what writes the `.dash` blocks that keep them.
+    fn chart_dash(&self) -> Option<ChartDash> {
         let ResultView::Rows(result) = &self.view else {
             return None;
         };
@@ -1015,8 +1037,13 @@ impl ResultsPanel {
             Some(split) => trf("chart.title.split", &[&value, &encoding.x, split]),
             None => trf("chart.title.by", &[&value, &encoding.x]),
         };
-        let text = encoding.dash(statement, kind, &title, encoding.x_is_ordered(columns));
-        Some((encoding, kind, text))
+        Some(ChartDash {
+            encoding: encoding.clone(),
+            statement: statement.to_string(),
+            kind,
+            title,
+            ordered: encoding.x_is_ordered(columns),
+        })
     }
 
     /// Map the result's columns onto the chart, or back to Auto.
@@ -1678,8 +1705,10 @@ impl ResultsPanel {
                                 .label(tr("chart.copy_dash"))
                                 .tooltip(tr("chart.copy_dash.tooltip"))
                                 .on_click(cx.listener(|this, _, window, cx| {
-                                    if let Some((_, _, text)) = this.chart_dash() {
-                                        cx.write_to_clipboard(ClipboardItem::new_string(text));
+                                    if let Some(dash) = this.chart_dash() {
+                                        cx.write_to_clipboard(ClipboardItem::new_string(
+                                            dash.text(ChartDash::NAME),
+                                        ));
                                         window.push_notification(
                                             Notification::info(tr("notify.chart.dash_copied")),
                                             cx,
@@ -1687,6 +1716,45 @@ impl ResultsPanel {
                                     }
                                 })),
                         )
+                        .child({
+                            // The same blocks, straight into a dashboard: an
+                            // open one's source, or a new file.
+                            let panel = cx.entity().downgrade();
+                            Button::new("chart-add-dash")
+                                .ghost()
+                                .compact()
+                                .xsmall()
+                                .icon(AssetIconName::LayoutDashboard)
+                                .label(tr("chart.add_dash"))
+                                .tooltip(tr("chart.add_dash.tooltip"))
+                                .dropdown_caret(true)
+                                .dropdown_menu(move |menu, window, cx| {
+                                    let panel = panel.clone();
+                                    crate::ui::workspace::destination_menu(
+                                        menu,
+                                        crate::ui::workspace::TabKind::Dashboard,
+                                        window,
+                                        cx,
+                                        move |workspace, to, window, cx| {
+                                            let Some(dash) = panel
+                                                .upgrade()
+                                                .and_then(|panel| panel.read(cx).chart_dash())
+                                            else {
+                                                return;
+                                            };
+                                            workspace.update(cx, |workspace, cx| {
+                                                workspace.send_to_dashboard(
+                                                    to,
+                                                    ChartDash::NAME,
+                                                    |name| dash.text(name),
+                                                    window,
+                                                    cx,
+                                                )
+                                            });
+                                        },
+                                    )
+                                })
+                        })
                     }),
             )
             .child(div().flex_1().min_h_0().child(body))
@@ -2264,6 +2332,7 @@ mod tests {
         MAX_FIT_WIDTH, MIN_FIT_WIDTH,
     };
     use crate::query::{ColumnKind, ColumnMeta, QueryResult};
+    use crate::test_support::Opened as _;
     use gpui_kit::component::table::ColumnSort;
     use std::rc::Rc;
 
@@ -2309,14 +2378,16 @@ mod tests {
         use gpui_kit::test::TestWindowExt;
         use gpui_kit::AppContext;
 
-        let (window, panel) = cx.update(|cx| {
-            gpui_kit::init(cx);
-            Theme::change(ThemeMode::Light, None, cx);
-            gpui_kit::open_window(Default::default(), cx, |window, cx| {
-                cx.new(|cx| super::ResultsPanel::new(window, cx))
+        let (window, panel) = cx
+            .update(|cx| {
+                gpui_kit::init(cx);
+                Theme::change(ThemeMode::Light, None, cx);
+                gpui_kit::open_window(Default::default(), cx, |window, cx| {
+                    cx.new(|cx| super::ResultsPanel::new(window, cx))
+                })
             })
-            .unwrap()
-        });
+            .opened(cx)
+            .unwrap();
         let rows = |cx: &gpui_kit::App| panel.read(cx).table.read(cx).delegate().visible_count();
         cx.update_window(window, |_, window, cx| {
             let result = QueryResult {
@@ -2512,6 +2583,7 @@ web"
 
 #[cfg(test)]
 mod profile_render_tests {
+    use crate::test_support::Opened as _;
     use gpui_kit::component::{Theme, ThemeMode};
     use gpui_kit::test::TestWindowExt;
     use gpui_kit::{
@@ -2556,6 +2628,7 @@ mod profile_render_tests {
                     |window, cx| cx.new(|cx| ResultsPanel::new(window, cx)),
                 )
             })
+            .opened(cx)
             .expect("open test window");
 
         cx.update_window(window, |_, window, cx| {
@@ -2610,6 +2683,7 @@ mod profile_render_tests {
                     |window, cx| cx.new(|cx| ResultsPanel::new(window, cx)),
                 )
             })
+            .opened(cx)
             .expect("open test window");
         cx.update_window(window, |_, window, cx| {
             panel.update(cx, |panel, cx| {

@@ -6,6 +6,7 @@
 //! and the switch must re-render the button's label, which rides entirely on
 //! `cx.refresh_windows()` since no entity notifies on a language change.
 
+use crate::test_support::Opened as _;
 use std::cell::Cell;
 use std::rc::Rc;
 use std::sync::Mutex;
@@ -77,6 +78,7 @@ fn clicking_toggle_language_switches_language_and_relabels_the_button(cx: &mut T
                 },
             )
         })
+        .opened(cx)
         .expect("open test window");
 
     cx.update_window(window, |_, window, cx| {
@@ -130,7 +132,7 @@ fn pressing_toggle_language_does_not_bubble_to_ancestors(cx: &mut TestAppContext
                     ..Default::default()
                 },
                 cx,
-                |_, cx| {
+                move |_, cx| {
                     let state = cx.new(AppState::new);
                     cx.new(|cx| Harness {
                         title_bar: cx.new(|cx| TitleBarView::new(state, cx)),
@@ -139,6 +141,7 @@ fn pressing_toggle_language_does_not_bubble_to_ancestors(cx: &mut TestAppContext
                 },
             )
         })
+        .opened(cx)
         .expect("open test window");
 
     cx.update_window(window, |_, window, cx| {
@@ -195,6 +198,7 @@ fn switching_language_relabels_the_sidebar_groups(cx: &mut TestAppContext) {
                 },
             )
         })
+        .opened(cx)
         .expect("open test window");
 
     cx.update_window(window, |_, window, cx| {
@@ -255,6 +259,7 @@ fn clicking_opens_a_menu(trigger: &'static str, cx: &mut TestAppContext) {
                 },
             )
         })
+        .opened(cx)
         .expect("open test window");
 
     cx.update_window(window, |_, window, cx| {

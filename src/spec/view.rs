@@ -51,7 +51,7 @@ use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::chart::AreaChart;
 use gpui_kit::component::input::{CompletionProvider, Editor, EditorState, Rope, RopeExt, TabSize};
 use gpui_kit::component::label::Label;
-use gpui_kit::component::menu::{PopupMenu, PopupMenuItem};
+use gpui_kit::component::menu::{DropdownMenu, PopupMenu, PopupMenuItem};
 use gpui_kit::component::notification::Notification;
 use gpui_kit::component::popover::Popover;
 use gpui_kit::component::resizable::{resizable_panel, resize_handle_appearance, v_resizable};
@@ -259,6 +259,9 @@ pub struct Dashboard {
     /// Each plot's definition as last drawn — its block and its query's SQL —
     /// to tell which plots an edit on disk changed.
     plot_prints: HashMap<String, String>,
+    /// Each plot's block as last drawn, as written: what "Open in a
+    /// notebook" carries over as a plot cell.
+    plot_blocks: HashMap<String, String>,
     /// The change an agent proposes and nobody has decided on yet, and why
     /// the file beside the spec could not be read, if it could not.
     proposal: Option<Proposal>,
@@ -379,6 +382,7 @@ impl Dashboard {
             window_active: Rc::new(Cell::new(false)),
             external_reload: false,
             plot_prints: HashMap::new(),
+            plot_blocks: HashMap::new(),
             proposal: None,
             proposal_error: None,
             proposal_stale: false,
@@ -1088,6 +1092,7 @@ impl Dashboard {
                             this.keep_presence_fresh(cx);
                         }
                         this.plot_prints = prints;
+                        this.plot_blocks = run.blocks;
                         // A pick whose filter is gone from the spec goes too.
                         let spec = this.spec.clone();
                         this.picks.retain(|name, _| {
@@ -1649,11 +1654,9 @@ impl Dashboard {
     /// The SQL a plot's query last ran — sources and the current picks
     /// included, so it runs as it stands in a query tab — or, before it has
     /// run, the query as written.
-    fn render_sql(&mut self, ix: usize, cx: &mut Context<Self>) -> AnyElement {
+    fn plot_sql(&self, ix: usize) -> String {
         let plot = &self.plots[ix];
-        let title = plot.title.clone();
-        let sql = self
-            .outcomes
+        self.outcomes
             .get(&plot.query)
             .map(|(sql, _)| sql.clone())
             .or_else(|| {
@@ -1664,11 +1667,48 @@ impl Dashboard {
                         .map(|q| q.sql.clone())
                 })
             })
-            .unwrap_or_default();
-        let sql = sql.trim().to_string();
-        let styles = self
-            .sql_styles
-            .styles(&plot.query, &sql, &cx.theme().highlight_theme);
+            .unwrap_or_default()
+            .trim()
+            .to_string()
+    }
+
+    /// Plot `ix` as notebook cells: its SQL as `plot_sql` gives it, in a
+    /// cell named after its query, and — for a chart a notebook can draw —
+    /// a plot cell of its block, drawing that cell. A table is the SQL
+    /// cell's own result, so it brings no plot cell.
+    pub fn notebook_cells(&self, ix: usize) -> Vec<crate::notebook::Cell> {
+        let Some(plot) = self.plots.get(ix) else {
+            return Vec::new();
+        };
+        let name = Some(plot.query.clone()).filter(|name| crate::notebook::is_cell_name(name));
+        let mut cells = vec![crate::notebook::Cell {
+            kind: crate::notebook::CellKind::Sql,
+            source: self.plot_sql(ix),
+            name: name.clone(),
+        }];
+        let drawn = match (&name, plot.kind.as_str()) {
+            (_, "table" | "text") | (None, _) => None,
+            (Some(name), _) => self
+                .plot_blocks
+                .get(&plot.name)
+                .and_then(|block| crate::notebook::plot::from_dash_block(block, name, &plot.title)),
+        };
+        if let Some(source) = drawn {
+            cells.push(crate::notebook::Cell {
+                kind: crate::notebook::CellKind::Plot,
+                source,
+                name: None,
+            });
+        }
+        cells
+    }
+
+    fn render_sql(&mut self, ix: usize, cx: &mut Context<Self>) -> AnyElement {
+        let title = self.plots[ix].title.clone();
+        let sql = self.plot_sql(ix);
+        let styles =
+            self.sql_styles
+                .styles(&self.plots[ix].query, &sql, &cx.theme().highlight_theme);
         let copied = sql.clone();
         let opened = sql.clone();
         let tab_title = title.clone();
@@ -1712,7 +1752,38 @@ impl Dashboard {
                                     title: tab_title.clone(),
                                 })
                             })),
-                    ),
+                    )
+                    // A notebook's own dash cell already opens its SQL in
+                    // that notebook; a dashboard tab sends it to any.
+                    .when(self.inline.is_none(), |this| {
+                        let dashboard = cx.entity().downgrade();
+                        this.child(
+                            Button::new(("dashboard-sql-notebook", ix))
+                                .xsmall()
+                                .ghost()
+                                .label(tr("dashboard.sql.notebook"))
+                                .tooltip(tr("dashboard.sql.notebook_tooltip"))
+                                .dropdown_caret(true)
+                                .dropdown_menu(move |menu, window, cx| {
+                                    let dashboard = dashboard.clone();
+                                    crate::ui::workspace::destination_menu(
+                                        menu,
+                                        crate::ui::workspace::TabKind::Notebook,
+                                        window,
+                                        cx,
+                                        move |workspace, to, window, cx| {
+                                            let Some(dashboard) = dashboard.upgrade() else {
+                                                return;
+                                            };
+                                            let cells = dashboard.read(cx).notebook_cells(ix);
+                                            workspace.update(cx, |workspace, cx| {
+                                                workspace.send_to_notebook(to, cells, window, cx)
+                                            });
+                                        },
+                                    )
+                                }),
+                        )
+                    }),
             )
             .child(
                 div()
@@ -2169,40 +2240,91 @@ impl Dashboard {
     /// with completion, and never reset under the user's hands: a re-read
     /// pushes to it only when the text actually differs. A file that cannot
     /// be read shows its error here rather than replacing the tab.
+    /// The source editor holding the spec as last read — built the first
+    /// time it is asked for, and given the text again only when a re-read
+    /// changed it. `None` while the file has not been read, or could not be.
+    fn synced_source_editor(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<Entity<EditorState>> {
+        let Some(Ok(text)) = &self.source else {
+            return None;
+        };
+        let text = text.clone();
+        let editor = self
+            .source_editor
+            .get_or_insert_with(|| {
+                cx.new(|cx| {
+                    let mut state = EditorState::new(window, cx)
+                        .language(crate::spec::highlight::LANGUAGE)
+                        .line_number(true)
+                        .tab_size(TabSize {
+                            tab_size: 2,
+                            hard_tabs: false,
+                        });
+                    state.lsp_mut().completion_provider = Some(Rc::new(SpecCompletionProvider));
+                    // Installed before the editor first renders, so the
+                    // component's tree-sitter factory — which has no `.dash`
+                    // grammar — never takes the slot.
+                    state.set_highlighter_factory(crate::spec::highlight::factory(), cx);
+                    state
+                })
+            })
+            .clone();
+        if self.editor_version != self.source_version {
+            // Pushing back what the editor already shows would only reset its
+            // cursor — after a save, that is exactly the text on disk.
+            if editor.read(cx).value().as_str() != text.as_str() {
+                editor.update(cx, |state, cx| state.set_value(text, window, cx));
+            }
+            self.editor_version = self.source_version;
+        }
+        Some(editor)
+    }
+
+    /// Add `make(name)` — `.dash` blocks under `name`, a name built from
+    /// `base` that no block of the spec has yet — to the end of the source,
+    /// and show it there: the tab holds an unsaved edit, and the file takes
+    /// it only when saved. Answers why it could not, when the spec would not
+    /// read.
+    pub fn append_blocks(
+        &mut self,
+        base: &str,
+        make: impl FnOnce(&str) -> String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        // The buffer is the person's work when dirty; otherwise the file as
+        // it is now is what the blocks go after.
+        if !self.is_dirty(cx) {
+            self.read_source();
+        }
+        if let Some(Err(message)) = &self.source {
+            return Err(message.clone());
+        }
+        let editor = self
+            .synced_source_editor(window, cx)
+            .ok_or_else(|| tr("dashboard.spec_failed").to_string())?;
+        let current = editor.read(cx).value().to_string();
+        let blocks = make(&free_block_name(&current, base));
+        let text = format!("{}\n\n{}\n", current.trim_end(), blocks.trim_end());
+        let end = text.len();
+        editor.update(cx, |state, cx| {
+            state.set_value(text, window, cx);
+            state.set_selected_range(end..end, cx);
+        });
+        self.showing_source = true;
+        cx.notify();
+        Ok(())
+    }
+
     fn render_source(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let body = match &self.source {
             Some(Ok(_)) => {
-                if self.source_editor.is_none() {
-                    self.source_editor = Some(cx.new(|cx| {
-                        let mut state = EditorState::new(window, cx)
-                            .language(crate::spec::highlight::LANGUAGE)
-                            .line_number(true)
-                            .tab_size(TabSize {
-                                tab_size: 2,
-                                hard_tabs: false,
-                            });
-                        state.lsp_mut().completion_provider = Some(Rc::new(SpecCompletionProvider));
-                        // Installed before the editor first renders, so the
-                        // component's tree-sitter factory — which has no
-                        // `.dash` grammar — never takes the slot.
-                        state.set_highlighter_factory(crate::spec::highlight::factory(), cx);
-                        state
-                    }));
-                }
-                let editor = self.source_editor.clone().expect("built just above");
-                if self.editor_version != self.source_version {
-                    let text = match &self.source {
-                        Some(Ok(text)) => text.clone(),
-                        _ => unreachable!("matched above"),
-                    };
-                    // Pushing back what the editor already shows would only
-                    // reset its cursor — after a save, that is exactly the
-                    // text on disk.
-                    if editor.read(cx).value().as_str() != text.as_str() {
-                        editor.update(cx, |state, cx| state.set_value(text, window, cx));
-                    }
-                    self.editor_version = self.source_version;
-                }
+                let editor = self
+                    .synced_source_editor(window, cx)
+                    .expect("the source was read");
                 div()
                     .size_full()
                     .child(Editor::new(&editor).h(relative(1.)).bordered(false))
@@ -3153,12 +3275,25 @@ impl Render for Dashboard {
     }
 }
 
-/// Each plot's definition as text — its block as written and its query's
-/// SQL — so two runs can tell which plots an edit changed. Where a block sits
-/// in the file is no part of it: an edit above it moves it, not changes it.
-fn plot_prints(spec: &Spec, source: &str) -> HashMap<String, String> {
-    // A block runs from its keyword to the next block's: the spans the model
-    // keeps mark only where each starts.
+/// `base`, or `base_2`, `base_3`…: the first that no block of `source` is
+/// called. Read off the text rather than the spec, so a buffer that does not
+/// parse yet still keeps its names; a word that is merely quoted somewhere
+/// costs a suffix, never a clash.
+fn free_block_name(source: &str, base: &str) -> String {
+    let taken = |name: &str| source.contains(&format!("\"{name}\""));
+    if !taken(base) {
+        return base.to_string();
+    }
+    (2..)
+        .map(|n| format!("{base}_{n}"))
+        .find(|name| !taken(name))
+        .expect("some suffix is free")
+}
+
+/// Each plot's block as written, from its keyword to the next block's: the
+/// spans the model keeps mark only where each starts. What comes between —
+/// a comment heading the next block — comes with it.
+fn plot_blocks(spec: &Spec, source: &str) -> HashMap<String, String> {
     let mut starts: Vec<usize> = spec
         .sources
         .iter()
@@ -3181,6 +3316,22 @@ fn plot_prints(spec: &Spec, source: &str) -> HashMap<String, String> {
                 .find(|&next| next > start)
                 .unwrap_or(source.len());
             let block = source.get(start..end).unwrap_or_default().trim_end();
+            (plot.name.clone(), block.to_string())
+        })
+        .collect()
+}
+
+/// Each plot's definition as text — its block as written and its query's
+/// SQL — so two runs can tell which plots an edit changed. Where a block sits
+/// in the file is no part of it: an edit above it moves it, not changes it.
+fn plot_prints(spec: &Spec, blocks: &HashMap<String, String>) -> HashMap<String, String> {
+    spec.plots
+        .iter()
+        .map(|plot| {
+            let block = blocks
+                .get(&plot.name)
+                .map(String::as_str)
+                .unwrap_or_default();
             let sql = spec
                 .queries
                 .iter()
@@ -3303,7 +3454,9 @@ fn pulse(ongoing: bool) -> Animation {
 struct Run {
     spec_error: Option<String>,
     spec: Option<Arc<Spec>>,
-    /// Each plot's definition as text (see `plot_prints`).
+    /// Each plot's block as written (see `plot_blocks`), and its definition
+    /// as text (see `plot_prints`).
+    blocks: HashMap<String, String>,
     prints: HashMap<String, String>,
     plots: Vec<PreparedPlot>,
     results: HashMap<String, Arc<QueryResult>>,
@@ -3336,15 +3489,17 @@ fn load(path: &Path, inline: Option<&str>, picks: &HashMap<String, Pick>, reuse:
         })?;
         Ok((spec, source))
     })();
-    let (spec, prints) = match spec {
+    let (spec, blocks, prints) = match spec {
         Ok((spec, source)) => {
-            let prints = plot_prints(&spec, &source);
-            (spec, prints)
+            let blocks = plot_blocks(&spec, &source);
+            let prints = plot_prints(&spec, &blocks);
+            (spec, blocks, prints)
         }
         Err(spec_error) => {
             return Run {
                 spec_error: Some(spec_error),
                 spec: None,
+                blocks: HashMap::new(),
                 prints: HashMap::new(),
                 plots: Vec::new(),
                 results: HashMap::new(),
@@ -3429,6 +3584,7 @@ fn load(path: &Path, inline: Option<&str>, picks: &HashMap<String, Pick>, reuse:
     Run {
         spec_error: None,
         spec: Some(Arc::new(spec)),
+        blocks,
         prints,
         plots,
         results,
@@ -4413,6 +4569,7 @@ filter "channel" { plot = plot.channels multiple = true }
     mod proposals {
         use super::super::Dashboard;
         use crate::spec::proposal::{self, Status};
+        use crate::test_support::Opened as _;
         use gpui_kit::component::{Theme, ThemeMode};
         use gpui_kit::test::TestWindowExt;
         use gpui_kit::{
@@ -4468,6 +4625,7 @@ filter "channel" { plot = plot.channels multiple = true }
                     |_, cx| cx.new(|cx| Dashboard::new(1, path, cx)),
                 )
             })
+            .opened(cx)
             .expect("open test window")
         }
 
@@ -4847,7 +5005,7 @@ filter "seen" { plot = plot.times }
         let prints = |source: &str| {
             let file = crate::spec::model::parse(source).unwrap();
             let spec = crate::spec::model::validate(&file).unwrap();
-            super::plot_prints(&spec, source)
+            super::plot_prints(&spec, &super::plot_blocks(&spec, source))
         };
         let spec = |title: &str, sql: &str| {
             format!(
