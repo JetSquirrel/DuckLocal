@@ -82,17 +82,34 @@ fn now() -> String {
 /// Written whole and renamed into place, so nothing ever reads half a file and
 /// a failed write leaves the old one as it was.
 pub(crate) fn write_whole(path: &Path, bytes: &[u8]) -> Result<(), String> {
-    let mut name = path.file_name().map(OsString::from).unwrap_or_default();
-    name.push(".writing");
-    let temporary = path.with_file_name(name);
-    std::fs::write(&temporary, bytes)
-        .and_then(|()| std::fs::rename(&temporary, path))
-        .map_err(|e| {
-            // Not when it is a folder in the way: that is not ours to remove.
-            if temporary.is_file() {
-                let _ = std::fs::remove_file(&temporary);
+    use std::io::{ErrorKind, Write};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
+    let mut temporary = with_suffix(path, ".writing");
+    let mut file = loop {
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temporary)
+        {
+            Ok(file) => break file,
+            // Another writer or an interrupted write owns this name. Never
+            // truncate or remove that file while publishing our replacement.
+            Err(err) if err.kind() == ErrorKind::AlreadyExists && !temporary.is_dir() => {
+                let serial = NEXT_TEMP.fetch_add(1, Ordering::Relaxed);
+                temporary = with_suffix(path, &format!(".writing.{}.{serial}", std::process::id()));
             }
-            format!("{}: {e}", path.display())
+            Err(err) => return Err(format!("{}: {err}", path.display())),
+        }
+    };
+    let written = file.write_all(bytes).and_then(|()| file.sync_all());
+    drop(file);
+    written
+        .and_then(|()| std::fs::rename(&temporary, path))
+        .map_err(|err| {
+            let _ = std::fs::remove_file(&temporary);
+            format!("{}: {err}", path.display())
         })
 }
 
@@ -652,6 +669,16 @@ mod tests {
         assert!(matches!(outcome, Err(ApplyError::Io(_))), "{outcome:?}");
         assert_eq!(std::fs::read_to_string(&spec).unwrap(), GOOD);
         assert!(load(&spec).unwrap().unwrap().is_pending());
+    }
+
+    #[test]
+    fn a_concurrent_staging_file_is_left_untouched() {
+        let spec = scratch("other_writer");
+        let pending = with_suffix(&spec, ".writing");
+        std::fs::write(&pending, b"other writer").unwrap();
+        write_whole(&spec, BETTER.as_bytes()).unwrap();
+        assert_eq!(std::fs::read_to_string(&spec).unwrap(), BETTER);
+        assert_eq!(std::fs::read_to_string(pending).unwrap(), "other writer");
     }
 
     #[test]

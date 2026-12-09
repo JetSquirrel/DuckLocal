@@ -64,6 +64,9 @@ fn resolve_one(raw: &str, sources: &mut Sources, seen: &mut BTreeSet<String>) {
             sources.problems.push(trf("error.glob_no_match", &[&path]));
         }
         for file in matches {
+            if sources.truncated {
+                break;
+            }
             add_file(file, sources, seen);
         }
         return;
@@ -71,13 +74,8 @@ fn resolve_one(raw: &str, sources: &mut Sources, seen: &mut BTreeSet<String>) {
 
     match std::fs::metadata(&path) {
         Ok(meta) if meta.is_dir() => {
-            let mut found = Vec::new();
-            collect_data_files(Path::new(&path), &mut found);
-            if found.is_empty() {
+            if !sources.truncated && !collect_data_files(Path::new(&path), sources, seen) {
                 sources.problems.push(trf("error.no_data_files", &[&path]));
-            }
-            for file in found {
-                add_file(file, sources, seen);
             }
         }
         // A file that is not a data file is a database to open: one the user
@@ -86,6 +84,12 @@ fn resolve_one(raw: &str, sources: &mut Sources, seen: &mut BTreeSet<String>) {
         Ok(_) => {
             if db::is_data_file(&path) {
                 add_file(path, sources, seen);
+            } else if let Some(existing) = &sources.database {
+                if canonical_file_path(existing).ok() != canonical_file_path(&path).ok() {
+                    sources
+                        .problems
+                        .push(trf("error.multiple_databases", &[existing, &path]));
+                }
             } else {
                 sources.database = Some(path);
             }
@@ -140,9 +144,9 @@ pub(crate) fn natural_str_cmp(a: &str, b: &str) -> std::cmp::Ordering {
 /// Hidden entries are skipped, and so are symlinks: a link back up the tree
 /// would not terminate, and the linked-to directory is normally walked where
 /// it actually lives.
-fn collect_data_files(dir: &Path, out: &mut Vec<String>) {
+fn collect_data_files(dir: &Path, sources: &mut Sources, seen: &mut BTreeSet<String>) -> bool {
     let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
+        return false;
     };
     let mut paths: Vec<PathBuf> = entries
         .flatten()
@@ -151,16 +155,22 @@ fn collect_data_files(dir: &Path, out: &mut Vec<String>) {
         .collect();
     paths.sort_by(|a, b| natural_cmp(a, b));
 
+    let mut found = false;
     for path in paths {
+        if sources.truncated {
+            break;
+        }
         let Ok(file_type) = std::fs::symlink_metadata(&path).map(|meta| meta.file_type()) else {
             continue;
         };
         if file_type.is_dir() {
-            collect_data_files(&path, out);
+            found |= collect_data_files(&path, sources, seen);
         } else if file_type.is_file() && db::is_data_file(&path.to_string_lossy()) {
-            out.push(path.to_string_lossy().to_string());
+            found = true;
+            add_file(path.to_string_lossy().into_owned(), sources, seen);
         }
     }
+    found
 }
 
 fn is_hidden(path: &Path) -> bool {
@@ -211,7 +221,8 @@ fn add_file(path: String, sources: &mut Sources, seen: &mut BTreeSet<String>) {
 /// the shell normally expands them before DuckLocal starts, so this matters
 /// for the quoted form (`ducklocal './data/*.csv'`) and for dropped paths.
 pub(crate) fn is_pattern(path: &str) -> bool {
-    path.contains('*') || path.contains('?')
+    let tail = path.strip_prefix(r"\\?\").unwrap_or(path);
+    tail.contains('*') || tail.contains('?')
 }
 
 /// Expand a pattern in every path component against the filesystem.
@@ -264,7 +275,7 @@ fn glob(pattern: &str) -> Vec<String> {
     }
 
     dirs.into_iter()
-        .filter(|path| path.is_file())
+        .filter(|path| db::is_data_file(&path.to_string_lossy()) && path.is_file())
         .map(|path| path.to_string_lossy().to_string())
         .collect()
 }
@@ -326,6 +337,31 @@ mod tests {
         assert!(!match_pattern("*.csv", "costs.parquet"));
         assert!(!match_pattern("costs.csv", "costs.csv.gz"));
         assert!(!match_pattern("?.csv", "a1.csv"));
+    }
+
+    #[test]
+    fn broad_patterns_ignore_non_data_and_databases_are_unambiguous() {
+        let dir = scratch("multiple_databases");
+        let a = dir.join("a.duckdb");
+        let b = dir.join("b.duckdb");
+        for path in [&a, &b, &dir.join("c.csv")] {
+            touch(path);
+        }
+        let db = resolve(&[
+            a.to_string_lossy().into_owned(),
+            b.to_string_lossy().into_owned(),
+        ]);
+        assert_eq!(db.database.as_deref(), a.to_str());
+        assert_eq!(db.problems.len(), 1);
+        assert_eq!(
+            resolve(&[dir.join("*").to_string_lossy().into_owned()])
+                .files
+                .len(),
+            1
+        );
+        assert!(!is_pattern(r"\\?\Volume{abc}\a.csv"));
+        assert!(is_pattern(r"\\?\Volume{abc}\*.csv"));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

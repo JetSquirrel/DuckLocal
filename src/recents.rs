@@ -57,19 +57,16 @@ fn upsert(documents: &mut Vec<RecentDocument>, document: RecentDocument) {
 /// Record an opening. The title is remembered with the path so the sidebar
 /// can name an entry without re-reading the document.
 pub fn add(path: &Path, kind: RecentKind, title: &str) {
-    let mut documents = list();
-    upsert(
-        &mut documents,
-        RecentDocument {
-            path: path.to_string_lossy().into_owned(),
-            kind,
-            title: title.to_string(),
-        },
-    );
-    let json = serde_json::to_string(&documents).unwrap_or_else(|_| "[]".to_string());
-    if let Err(error) = crate::history::set_setting(SETTING, &json) {
-        tracing::warn!("Could not remember the recent document: {error}");
-    }
+    update(|documents| {
+        upsert(
+            documents,
+            RecentDocument {
+                path: path.to_string_lossy().into_owned(),
+                kind,
+                title: title.to_string(),
+            },
+        )
+    });
 }
 
 /// The list, most recent first. A value this build cannot read is an empty
@@ -79,13 +76,20 @@ pub fn list() -> Vec<RecentDocument> {
         Ok(Some(json)) => parse(&json),
         _ => Vec::new(),
     };
+    normalize(documents)
+}
+
+fn normalize(documents: Vec<RecentDocument>) -> Vec<RecentDocument> {
     // A list written before entries were compared as files may name one
     // file twice; the more recent spelling stays.
-    let mut kept: Vec<RecentDocument> = Vec::with_capacity(documents.len());
+    let mut kept: Vec<RecentDocument> = Vec::with_capacity(documents.len().min(MAX));
     for document in documents {
         let path = Path::new(&document.path);
         if !kept.iter().any(|k| same_file(Path::new(&k.path), path)) {
             kept.push(document);
+            if kept.len() == MAX {
+                break;
+            }
         }
     }
     kept
@@ -105,11 +109,17 @@ fn parse(json: &str) -> Vec<RecentDocument> {
 /// Drop one path — the document is gone, so offering it would be a broken
 /// promise.
 pub fn remove(path: &str) {
-    let mut documents = list();
-    documents.retain(|d| d.path != path);
-    let json = serde_json::to_string(&documents).unwrap_or_else(|_| "[]".to_string());
-    if let Err(error) = crate::history::set_setting(SETTING, &json) {
-        tracing::warn!("Could not drop the recent document: {error}");
+    update(|documents| documents.retain(|d| !same_file(Path::new(&d.path), Path::new(path))));
+}
+
+fn update(change: impl FnOnce(&mut Vec<RecentDocument>)) {
+    if let Err(error) = crate::history::with_connection(|conn| {
+        let mut documents = crate::history::get_setting_of(conn, SETTING)?
+            .map_or_else(Vec::new, |json| normalize(parse(&json)));
+        change(&mut documents);
+        crate::history::set_setting_of(conn, SETTING, &serde_json::to_string(&documents)?)
+    }) {
+        tracing::warn!("Could not update recent documents: {error}");
     }
 }
 
@@ -123,6 +133,26 @@ mod tests {
             kind: RecentKind::Dashboard,
             title: path.to_string(),
         }
+    }
+
+    #[test]
+    fn concurrent_opens_and_an_oversized_legacy_list() {
+        let _guard = crate::db::connection_guard();
+        crate::history::with_test_history(|| {
+            let legacy: Vec<_> = (0..MAX + 5)
+                .map(|i| document(&format!("/old-{i}")))
+                .collect();
+            crate::history::set_setting(SETTING, &serde_json::to_string(&legacy).unwrap()).unwrap();
+            assert_eq!(list().len(), MAX);
+            std::thread::scope(|scope| {
+                for name in ["one.dash", "two.sql"] {
+                    scope.spawn(move || add(Path::new(name), RecentKind::Dashboard, name));
+                }
+            });
+            let latest = list();
+            assert!(latest.iter().take(2).any(|d| d.path == "one.dash"));
+            assert!(latest.iter().take(2).any(|d| d.path == "two.sql"));
+        });
     }
 
     #[test]

@@ -72,14 +72,23 @@ impl ChartKind {
 pub struct PieSlice {
     name: SharedString,
     value: f32,
+    amount: f64,
     /// Palette slot; `None` for the folded "other" slice.
     slot: Option<usize>,
 }
 
 impl PieSlice {
+    pub(crate) fn total_weight(slices: &[Arc<Self>]) -> f64 {
+        slices.iter().map(|slice| f64::from(slice.value)).sum()
+    }
+
     #[cfg(test)]
     pub(crate) fn value(&self) -> f32 {
         self.value
+    }
+
+    pub(crate) fn share(&self, total_weight: f64) -> f64 {
+        f64::from(self.value) / total_weight * 100.
     }
 
     pub(crate) fn name(&self) -> &SharedString {
@@ -87,7 +96,7 @@ impl PieSlice {
     }
 
     pub(crate) fn amount(&self) -> f64 {
-        self.value as f64
+        self.amount
     }
 
     /// Palette slot; `None` for the folded "other" slice.
@@ -619,36 +628,80 @@ impl ChartData {
 /// The first series as pie slices, largest first, the smallest folded into
 /// "other" past `MAX_SLICES`; plus how many rows had no positive value.
 pub(crate) fn pie_slices(rows: &[Arc<PlotPoint>]) -> (Vec<Arc<PieSlice>>, usize) {
-    let mut positive: Vec<(SharedString, f64)> = rows
+    let mut positive: Vec<(usize, f64)> = rows
         .iter()
-        .filter(|r| r.values[0] > 0.)
-        .map(|r| (r.band.clone(), r.values[0]))
+        .enumerate()
+        .filter_map(|(ix, r)| {
+            let v = *r.values.first()?;
+            (v.is_finite() && v > 0.).then_some((ix, v))
+        })
         .collect();
     let skipped = rows.len() - positive.len();
-    positive.sort_by(|a, b| b.1.total_cmp(&a.1));
+    if positive.is_empty() {
+        return (Vec::new(), skipped);
+    }
+    let cmp = |a: &(usize, f64), b: &(usize, f64)| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0));
     let folded = positive.len() > MAX_SLICES;
     let kept = if folded {
-        MAX_SLICES - 1
+        let k = MAX_SLICES - 1;
+        positive.select_nth_unstable_by(k, cmp);
+        positive[..k].sort_unstable_by(cmp);
+        k
     } else {
+        positive.sort_unstable_by(cmp);
         positive.len()
     };
-    let rest: f64 = positive[kept..].iter().map(|(_, v)| v).sum();
-    let mut slices: Vec<Arc<PieSlice>> = positive
-        .into_iter()
-        .take(kept)
+    let largest = positive[0].1;
+    let rest_ratio: f64 = positive[kept..].iter().map(|(_, v)| v / largest).sum();
+    let raw_rest: f64 = positive[kept..].iter().map(|(_, value)| value).sum();
+    let rest = if raw_rest.is_finite() {
+        raw_rest
+    } else {
+        f64::MAX
+    };
+    let total_f64: f64 =
+        positive[..kept].iter().map(|(_, v)| *v).sum::<f64>() + if folded { raw_rest } else { 0. };
+    // Keep exact f32 values when all kept slices fit without overflow or
+    // underflow to 0.0_f32; otherwise scale proportionally against `largest`.
+    let min_kept = positive[kept - 1].1;
+    let fits_f32 = total_f64.is_finite()
+        && total_f64 <= f32::MAX as f64 * 0.5
+        && min_kept >= f32::MIN_POSITIVE as f64
+        && (!folded || rest >= f32::MIN_POSITIVE as f64);
+    let to_f32 = |v: f64| -> f32 {
+        let scaled = if fits_f32 {
+            v as f32
+        } else {
+            ((v / largest) * 1e6) as f32
+        };
+        if scaled > 0.0 && scaled.is_finite() {
+            scaled
+        } else {
+            f32::MIN_POSITIVE
+        }
+    };
+    let mut slices: Vec<Arc<PieSlice>> = positive[..kept]
+        .iter()
         .enumerate()
-        .map(|(slot, (name, value))| {
+        .map(|(slot, &(ix, amount))| {
             Arc::new(PieSlice {
-                name,
-                value: value as f32,
+                name: rows[ix].band.clone(),
+                value: to_f32(amount),
+                amount,
                 slot: Some(slot),
             })
         })
         .collect();
     if folded {
+        let rest_f32 = if fits_f32 {
+            rest as f32
+        } else {
+            ((rest_ratio * 1e6) as f32).max(f32::MIN_POSITIVE)
+        };
         slices.push(Arc::new(PieSlice {
             name: tr("chart.map.other").into(),
-            value: rest as f32,
+            value: rest_f32,
+            amount: rest,
             slot: None,
         }));
     }
@@ -1063,11 +1116,12 @@ pub(crate) fn pie_parts(
         Some(name) if *name != slice.name => color(slice).opacity(UNPICKED_SLICE),
         _ => color(slice),
     };
-    let total: f64 = slices.iter().map(|s| s.value as f64).sum();
+    let weight = PieSlice::total_weight(slices);
+    let total = slices.iter().map(|s| s.amount).sum::<f64>();
     let legend = slices
         .iter()
         .map(|s| {
-            let share = s.value as f64 / total * 100.;
+            let share = s.share(weight);
             // A real slice too thin for one decimal is not nothing.
             let share = if share > 0. && share < 0.05 {
                 "<0.1%".to_string()
@@ -1093,8 +1147,8 @@ pub(crate) fn pie_parts(
     }
     let chart = chart
         .tooltip_name(|s: &Arc<PieSlice>| s.name.clone())
-        .tooltip_value(move |_: &Arc<PieSlice>, value: f32, share: f32| {
-            format!("{} ({share:.1}%)", full_text(format, value as f64)).into()
+        .tooltip_value(move |slice: &Arc<PieSlice>, _: f32, share: f32| {
+            format!("{} ({share:.1}%)", full_text(format, slice.amount)).into()
         })
         .name(series)
         .id(id)
@@ -1508,6 +1562,25 @@ mod tests {
         assert_eq!(data.resolve(ChartKind::Map), ChartKind::Area);
         assert_eq!(data.resolve(ChartKind::Pie), ChartKind::Area);
         assert_eq!(data.resolve(ChartKind::Line), ChartKind::Line);
+    }
+
+    #[test]
+    fn extreme_pie_values_keep_finite_shares_and_amounts() {
+        let data = ChartData::prepare(&result(
+            vec![
+                column("name", ColumnKind::Text),
+                column("count", ColumnKind::Numeric),
+            ],
+            vec![vec!["large", "1e308"], vec!["tiny", "1e-308"]],
+        ));
+        assert_eq!(data.pie.len(), 2);
+        let weight = super::PieSlice::total_weight(&data.pie);
+        for slice in &data.pie {
+            assert!(slice.value.is_finite() && slice.value > 0.);
+            assert!(slice.share(weight).is_finite());
+        }
+        assert_eq!(data.pie[0].amount(), 1e308);
+        assert!((data.pie[0].share(weight) - 100.).abs() < 1e-6);
     }
 
     #[test]

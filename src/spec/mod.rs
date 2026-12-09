@@ -535,7 +535,7 @@ pub(crate) fn validate_query_sql(sql: &str) -> Result<(), String> {
     let sql = &filter::neutral(sql);
     crate::cli::validate_sql(sql).map_err(|error| error.message().to_string())?;
     let leading = sql
-        .trim_start()
+        .trim_start_matches(crate::sql::sql_space)
         .split(|c: char| !c.is_ascii_alphabetic())
         .next()
         .unwrap_or("")

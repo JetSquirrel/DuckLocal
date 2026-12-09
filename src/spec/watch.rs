@@ -8,7 +8,6 @@ use std::time::{Duration, Instant, SystemTime};
 
 /// How often the file is stamped.
 pub const POLL_INTERVAL: Duration = Duration::from_millis(250);
-
 /// How long the file has to sit still before a change is acted on. An editor
 /// that writes through a rename lands inside one window.
 pub const DEBOUNCE: Duration = Duration::from_millis(200);
@@ -19,26 +18,34 @@ pub struct FileStamp {
     pub path: PathBuf,
     pub len: u64,
     pub modified: Option<SystemTime>,
+    digest: Option<[u8; 32]>,
 }
 
 impl FileStamp {
     /// Stamp one file. A missing or unreadable file stamps as `len` zero and
     /// no mtime, so it appearing later is a change like any other.
     pub fn capture(path: &Path) -> Self {
-        let metadata = std::fs::metadata(path).ok();
+        use sha2::{Digest, Sha256};
+        let meta = std::fs::metadata(path).ok();
+        let file = meta
+            .as_ref()
+            .filter(|m| m.is_file())
+            .and_then(|_| std::fs::File::open(path).ok());
+        let digest = file.and_then(|mut file| {
+            let mut hash = Sha256::new();
+            std::io::copy(&mut file, &mut hash).ok()?;
+            Some(hash.finalize().into())
+        });
         Self {
             path: path.to_path_buf(),
-            len: metadata.as_ref().map(|data| data.len()).unwrap_or(0),
-            modified: metadata.and_then(|data| data.modified().ok()),
+            digest,
+            len: meta.as_ref().map_or(0, |d| d.len()),
+            modified: meta.and_then(|d| d.modified().ok()),
         }
     }
 }
 
-/// Turns a stream of "did the stamp change" answers into one reload.
-///
-/// Reports `true` once the file has been unchanged for [`DEBOUNCE`] since the
-/// last change, and never twice for one burst: a first change is the burst, so
-/// nothing fires until the stamp comes back the same twice.
+/// Fires `true` once a file has remained unchanged for [`DEBOUNCE`] after a change burst.
 #[derive(Debug, Default)]
 pub struct Debounce {
     changed_at: Option<Instant>,
@@ -102,6 +109,24 @@ mod tests {
         fn drop(&mut self) {
             std::fs::remove_dir_all(&self.0).ok();
         }
+    }
+
+    #[test]
+    fn equal_sized_edits_with_the_same_mtime_change_the_stamp() {
+        let dir = TempDir::new("same_mtime");
+        let path = dir.path().join("q.dash");
+        dir.write("q.dash", "abc");
+        let before = FileStamp::capture(&path);
+        dir.write("q.dash", "xyz");
+        std::fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(before.modified.unwrap())
+            .unwrap();
+        let after = FileStamp::capture(&path);
+        assert_eq!(after.modified, before.modified);
+        assert_ne!(before, after);
     }
 
     #[test]

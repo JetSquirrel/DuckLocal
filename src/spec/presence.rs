@@ -67,27 +67,31 @@ pub struct Update {
     pub plots: Vec<String>,
 }
 
+const AGENT_ENVS: &[(&[&str], &str)] = &[
+    (&["CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT"], "Claude"),
+    (&["CODEX_SANDBOX", "CODEX_HOME"], "Codex"),
+    (&["CURSOR_AGENT", "CURSOR_TRACE_ID"], "Cursor"),
+    (&["GEMINI_CLI"], "Gemini"),
+];
+
 /// The name the window shows for whoever runs this command: `DUCKLOCAL_AGENT`
 /// when set, else the agent the environment gives away, else "Agent".
 pub fn agent_name() -> String {
     if let Some(name) = std::env::var("DUCKLOCAL_AGENT")
         .ok()
-        .filter(|name| !name.trim().is_empty())
+        .filter(|n| !n.trim().is_empty())
     {
         return name.trim().to_string();
     }
-    let set = |name: &str| std::env::var_os(name).is_some();
-    if set("CLAUDECODE") || set("CLAUDE_CODE_ENTRYPOINT") {
-        "Claude".into()
-    } else if set("CODEX_SANDBOX") || set("CODEX_HOME") {
-        "Codex".into()
-    } else if set("CURSOR_AGENT") || set("CURSOR_TRACE_ID") {
-        "Cursor".into()
-    } else if set("GEMINI_CLI") {
-        "Gemini".into()
-    } else {
-        "Agent".into()
-    }
+    AGENT_ENVS
+        .iter()
+        .find_map(|(vars, name)| {
+            vars.iter()
+                .any(|v| std::env::var_os(v).is_some())
+                .then_some(*name)
+        })
+        .unwrap_or("Agent")
+        .to_string()
 }
 
 /// Tell the running window, if there is one, what this command is doing to
@@ -105,8 +109,7 @@ pub fn announce(spec: &std::path::Path, activity: Activity, plots: Vec<String>) 
     });
 }
 
-/// Marks the whole dashboard as being checked while it lives, and takes the
-/// mark off when dropped — whichever way the check ends.
+/// RAII guard announcing `Checking` on start and `Idle` on drop.
 pub struct Checking<'a> {
     spec: &'a std::path::Path,
 }
@@ -126,11 +129,13 @@ impl Drop for Checking<'_> {
 
 /// An agent's work on a dashboard ends this long after its last command.
 pub const QUIET_ENDS: Duration = Duration::from_secs(30);
+pub const CHECK_TIMEOUT: Duration = Duration::from_secs(120);
 /// How long a finished agent's name stays up, once nothing waits on the
 /// person.
 pub const DONE_LINGERS: Duration = Duration::from_secs(10);
 /// How long a changed plot must be in plain view before it counts as seen.
 pub const SEEN_AFTER: Duration = Duration::from_millis(1500);
+pub const MAX_LOG_ENTRIES: usize = 64;
 /// How long after an agent was last heard from an edit on disk is still
 /// credited to it: an agent thinks between its commands.
 const EDIT_CREDIT: Duration = Duration::from_secs(120);
@@ -168,9 +173,7 @@ pub struct Session {
     last_heard: Instant,
     /// When it finished, by going quiet or by saying so.
     done_at: Option<Instant>,
-    /// A `check` is under way: its closing `idle` ends the check, not the
-    /// session.
-    checking: bool,
+    checking_since: Option<Instant>,
     pub log: Vec<Entry>,
 }
 
@@ -180,7 +183,7 @@ impl Session {
             agent: agent.to_string(),
             last_heard: now,
             done_at: None,
-            checking: false,
+            checking_since: None,
             log: Vec::new(),
         }
     }
@@ -205,11 +208,15 @@ impl Session {
         ) = (self.log.last_mut(), &did)
         {
             for plot in more {
-                if !seen.contains(plot) {
+                if !seen.contains(plot) && seen.len() < MAX_LOG_ENTRIES {
                     seen.push(plot.clone());
                 }
             }
             return;
+        }
+        if self.log.len() >= MAX_LOG_ENTRIES {
+            let excess = self.log.len() + 1 - MAX_LOG_ENTRIES;
+            self.log.drain(..excess);
         }
         self.log.push(Entry {
             at: chrono::Local::now(),
@@ -260,17 +267,26 @@ impl Presence {
         match update.activity {
             Activity::Checking => {
                 if update.plots.is_empty() {
-                    session.checking = true;
+                    session.checking_since = Some(now);
                     session.note(Did::Checked);
+                } else if session.checking_since.is_some() {
+                    session.checking_since = Some(now);
                 }
             }
             Activity::Reading => {
+                session.checking_since = None;
                 if !update.plots.is_empty() {
-                    session.note(Did::Read(update.plots.clone()));
+                    session.note(Did::Read(
+                        update.plots.iter().take(MAX_LOG_ENTRIES).cloned().collect(),
+                    ));
                 }
             }
-            Activity::Replying => session.note(Did::Replied(update.plots.clone())),
+            Activity::Replying => {
+                session.checking_since = None;
+                session.note(Did::Replied(update.plots.clone()));
+            }
             Activity::Editing => {
+                session.checking_since = None;
                 for plot in &update.plots {
                     self.editing.insert(plot.clone(), update.agent.clone());
                 }
@@ -280,9 +296,8 @@ impl Presence {
                     self.editing.retain(|plot, agent| {
                         *agent != update.agent || !update.plots.contains(plot)
                     });
-                } else if session.checking {
-                    // A check's own end: the agent is still at work.
-                    session.checking = false;
+                } else if session.checking_since.is_some() {
+                    session.checking_since = None;
                 } else {
                     session.done_at = Some(now);
                     let agent = update.agent.clone();
@@ -326,6 +341,7 @@ impl Presence {
             return;
         }
         session.heard(now);
+        session.checking_since = None;
         session.note(Did::Edited {
             changed: changed.len(),
             added: added.len(),
@@ -333,18 +349,18 @@ impl Presence {
         });
         let agent = session.agent.clone();
         self.editing.retain(|_, who| *who != agent);
-        let mut mark = |plot: &String, change| {
-            self.changes.insert(
-                plot.clone(),
-                ChangeMark {
-                    agent: agent.clone(),
-                    change,
-                    seen_for: Duration::ZERO,
-                },
-            );
-        };
-        changed.iter().for_each(|plot| mark(plot, Change::Changed));
-        added.iter().for_each(|plot| mark(plot, Change::Added));
+        for (plots, change) in [(changed, Change::Changed), (added, Change::Added)] {
+            for plot in plots {
+                self.changes.insert(
+                    plot.clone(),
+                    ChangeMark {
+                        agent: agent.clone(),
+                        change,
+                        seen_for: Duration::ZERO,
+                    },
+                );
+            }
+        }
         for (plot, title) in removed {
             self.changes.remove(plot);
             self.removed.retain(|r| &r.plot != plot);
@@ -362,8 +378,14 @@ impl Presence {
     pub fn tick(&mut self, now: Instant, waiting: usize) -> bool {
         let mut moved = false;
         for session in &mut self.sessions {
+            if session
+                .checking_since
+                .is_some_and(|s| now.duration_since(s) >= CHECK_TIMEOUT)
+            {
+                session.checking_since = None;
+            }
             if session.done_at.is_none()
-                && !session.checking
+                && session.checking_since.is_none()
                 && now.duration_since(session.last_heard) >= QUIET_ENDS
             {
                 session.done_at = Some(now);
@@ -376,11 +398,11 @@ impl Presence {
             .filter(|s| s.done_at.is_some())
             .map(|s| s.agent.clone())
             .collect();
-        let before = self.editing.len();
+        let before_edit = self.editing.len();
         self.editing.retain(|_, agent| !finished.contains(agent));
-        moved |= before != self.editing.len();
+        moved |= before_edit != self.editing.len();
         let last = self.sessions.len().saturating_sub(1);
-        let before = self.sessions.len();
+        let before_sess = self.sessions.len();
         let mut ix = 0;
         self.sessions.retain(|s| {
             let keep = match s.done_at {
@@ -391,7 +413,7 @@ impl Presence {
             ix += 1;
             keep
         });
-        moved || before != self.sessions.len()
+        moved || before_sess != self.sessions.len()
     }
 
     /// The changed plots that were in plain view for `elapsed` count it
@@ -412,51 +434,44 @@ impl Presence {
     pub fn dismiss_removed(&mut self) {
         self.removed.clear();
     }
-
     pub fn sessions(&self) -> &[Session] {
         &self.sessions
     }
-
     pub fn is_working(&self) -> bool {
         self.sessions.iter().any(Session::is_working)
     }
-
     /// The agent about to edit this plot, if one said so.
     pub fn editing(&self, plot: &str) -> Option<&str> {
         self.editing.get(plot).map(String::as_str)
     }
-
-    /// Plots an agent is about to add: named in `--doing editing` but not in
-    /// `existing`, with who is adding them, in name order.
-    pub fn adding(&self, existing: &[String]) -> Vec<(String, String)> {
-        let mut adding: Vec<(String, String)> = self
-            .editing
-            .iter()
-            .filter(|(plot, _)| !existing.contains(plot))
-            .map(|(plot, agent)| (plot.clone(), agent.clone()))
-            .collect();
-        adding.sort();
-        adding
-    }
-
     pub fn change(&self, plot: &str) -> Option<&ChangeMark> {
         self.changes.get(plot)
     }
-
     pub fn has_changes(&self) -> bool {
         !self.changes.is_empty()
     }
-
     pub fn removed(&self) -> &[Removed] {
         &self.removed
     }
-
     /// Whether there is nothing to show, and so nothing to tick for.
     pub fn is_empty(&self) -> bool {
         self.sessions.is_empty()
             && self.editing.is_empty()
             && self.changes.is_empty()
             && self.removed.is_empty()
+    }
+
+    /// Plots an agent is about to add: named in `--doing editing` but not in
+    /// `existing`, with who is adding them, in name order.
+    pub fn adding(&self, existing: &[String]) -> Vec<(String, String)> {
+        let mut adding: Vec<_> = self
+            .editing
+            .iter()
+            .filter(|(plot, _)| !existing.contains(plot))
+            .map(|(p, a)| (p.clone(), a.clone()))
+            .collect();
+        adding.sort();
+        adding
     }
 }
 
@@ -480,54 +495,44 @@ Output: {delivered}: false when no window is running, which is not an
 error. Exit 2 for arguments, or (reading, idle) a plot the spec lacks.
 ";
 
-const SPEC: &[FlagSpec] = &[
+const fn flag(name: &'static str) -> FlagSpec {
     FlagSpec {
-        name: "--doing",
+        name,
         takes_value: true,
-    },
-    FlagSpec {
-        name: "--plot",
-        takes_value: true,
-    },
-    FlagSpec {
-        name: "--agent",
-        takes_value: true,
-    },
-];
+    }
+}
+
+const SPEC: &[FlagSpec] = &[flag("--doing"), flag("--plot"), flag("--agent")];
 
 /// `ducklocal presence FILE --doing ACTIVITY [--plot NAME ...]`.
 pub fn run(args: &[OsString]) -> Result<String, CliError> {
-    let mut file: Option<PathBuf> = None;
-    let mut activity = None;
+    let (mut file, mut activity, mut agent) = (None::<PathBuf>, None, None);
     let mut plots = Vec::new();
-    let mut agent = None;
     for arg in parse_args("presence", args, SPEC, &["--agent"])? {
-        let text = |value: Option<OsString>| value.map(|v| v.to_string_lossy().into_owned());
+        let text = |v: Option<OsString>| v.map(|v| v.to_string_lossy().into_owned());
         match arg {
-            Arg::Flag("--doing", value) => {
-                let value = text(value).unwrap_or_default();
+            Arg::Flag("--doing", v) => {
+                let value = text(v).unwrap_or_default();
                 activity = Some(Activity::parse(&value).ok_or_else(|| {
                     CliError::argument(format!("--doing {value:?}: say reading, editing or idle"))
                 })?);
             }
-            // One flag, a comma-separated list: the argument walker takes
-            // each option once.
-            Arg::Flag("--plot", value) => plots.extend(
-                text(value)
+            Arg::Flag("--plot", v) => plots.extend(
+                text(v)
                     .unwrap_or_default()
                     .split(',')
                     .map(str::trim)
-                    .filter(|plot| !plot.is_empty())
+                    .filter(|p| !p.is_empty())
                     .map(String::from),
             ),
-            Arg::Flag("--agent", value) => agent = text(value),
-            Arg::Positional(value) => {
+            Arg::Flag("--agent", v) => agent = text(v),
+            Arg::Positional(v) => {
                 if file.is_some() {
                     return Err(CliError::argument("Name one .dash file"));
                 }
-                file = Some(PathBuf::from(value));
+                file = Some(PathBuf::from(v));
             }
-            Arg::Flag(..) => unreachable!("presence declares every flag it matches"),
+            Arg::Flag(..) => unreachable!(),
         }
     }
     let file = file.ok_or_else(|| CliError::argument("Name the .dash file you are working on"))?;
@@ -540,7 +545,7 @@ pub fn run(args: &[OsString]) -> Result<String, CliError> {
     // holds a place for it.
     if !plots.is_empty() && activity != Activity::Editing {
         let known = super::comments::plot_names(&source);
-        if let Some(missing) = plots.iter().find(|plot| !known.contains(plot)) {
+        if let Some(missing) = plots.iter().find(|p| !known.contains(p)) {
             return Err(CliError::argument(format!(
                 "{}: no plot named {missing:?}",
                 file.display()
@@ -708,6 +713,17 @@ mod tests {
     }
 
     #[test]
+    fn first_read_has_a_bounded_plot_list() {
+        let mut presence = Presence::default();
+        let mut read = update(Activity::Reading, &[]);
+        read.plots = (0..500).map(|n| format!("p{n}")).collect();
+        presence.apply(&read, Instant::now());
+        assert!(
+            matches!(&presence.sessions()[0].log[0].did, Did::Read(names) if names.len() == super::MAX_LOG_ENTRIES)
+        );
+    }
+
+    #[test]
     fn reads_in_a_row_are_one_line_of_the_log() {
         let now = Instant::now();
         let mut presence = Presence::default();
@@ -717,5 +733,56 @@ mod tests {
             presence.sessions()[0].log[0].did,
             Did::Read(names(&["a", "b"]))
         );
+    }
+
+    #[test]
+    fn a_stuck_check_times_out_and_session_expires() {
+        let now = Instant::now();
+        let mut presence = Presence::default();
+        presence.apply(&update(Activity::Checking, &[]), now);
+        // Still checking past QUIET_ENDS but before CHECK_TIMEOUT.
+        assert!(!presence.tick(now + QUIET_ENDS + Duration::from_secs(5), 0));
+        assert!(presence.is_working());
+        // Once CHECK_TIMEOUT elapses without closing idle, the session finishes
+        // and then expires after DONE_LINGERS so the timer can stop.
+        let timed_out = now + CHECK_TIMEOUT;
+        assert!(presence.tick(timed_out, 0));
+        assert!(!presence.is_working());
+        assert!(presence.tick(timed_out + DONE_LINGERS, 0));
+        assert!(presence.is_empty());
+    }
+
+    #[test]
+    fn another_activity_clears_stale_checking_flag() {
+        let now = Instant::now();
+        let mut presence = Presence::default();
+        // Check started, closing idle was lost, then agent moved on to reading.
+        presence.apply(&update(Activity::Checking, &[]), now);
+        presence.apply(
+            &update(Activity::Reading, &["revenue"]),
+            now + Duration::from_secs(2),
+        );
+        // A manual idle now ends the session immediately instead of being swallowed.
+        presence.apply(&update(Activity::Idle, &[]), now + Duration::from_secs(3));
+        assert!(!presence.is_working());
+    }
+
+    #[test]
+    fn session_log_is_capped_at_max_entries() {
+        let now = Instant::now();
+        let mut presence = Presence::default();
+        for i in 0..(MAX_LOG_ENTRIES + 25) {
+            let activity = if i % 2 == 0 {
+                Activity::Replying
+            } else {
+                Activity::Reading
+            };
+            presence.apply(&update(activity, &[&format!("p{i}")]), now);
+        }
+        let log = &presence.sessions()[0].log;
+        assert_eq!(log.len(), MAX_LOG_ENTRIES);
+        // Most recent entry is preserved at the tail (88 is even -> Replying).
+        let last = format!("p{}", MAX_LOG_ENTRIES + 24);
+        assert_eq!(log.last().unwrap().did, Did::Replied(vec![last]));
     }
 }

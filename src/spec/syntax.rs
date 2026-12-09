@@ -86,27 +86,19 @@ impl SyntaxError {
     }
 }
 
-/// The 1-based column of a byte offset: characters back to the last newline.
-/// Columns count characters, not bytes, so a `数据库` wide name still lines up
-/// with what an editor shows. Files are small; scanning the line is cheap.
-fn col_at(source: &str, offset: usize) -> usize {
-    source[..offset]
-        .chars()
-        .rev()
-        .take_while(|&c| c != '\n')
-        .count()
-        + 1
-}
-
 pub(crate) fn lex(source: &str) -> Result<Vec<Token>, SyntaxError> {
-    let mut tokens = Vec::new();
+    let mut tokens = Vec::with_capacity(source.len() / 6);
     let mut chars = source.char_indices().peekable();
-    let mut line = 1;
+    let mut line = 1usize;
+    let mut col = 1usize;
     while let Some(&(start, ch)) = chars.peek() {
         match ch {
             _ if ch.is_whitespace() => {
                 if ch == '\n' {
                     line += 1;
+                    col = 1;
+                } else {
+                    col += 1;
                 }
                 chars.next();
             }
@@ -114,155 +106,144 @@ pub(crate) fn lex(source: &str) -> Result<Vec<Token>, SyntaxError> {
                 for (_, c) in chars.by_ref() {
                     if c == '\n' {
                         line += 1;
+                        col = 1;
                         break;
                     }
+                    col += 1;
                 }
             }
             '/' if matches!(chars.clone().nth(1), Some((_, '/'))) => {
                 chars.next();
                 chars.next();
+                col += 2;
                 for (_, c) in chars.by_ref() {
                     if c == '\n' {
                         line += 1;
+                        col = 1;
                         break;
                     }
+                    col += 1;
                 }
             }
-            '{' => {
+            '{' | '}' | '[' | ']' | '=' | ',' | '.' => {
+                let kind = match ch {
+                    '{' => TokenKind::LBrace,
+                    '}' => TokenKind::RBrace,
+                    '[' => TokenKind::LBracket,
+                    ']' => TokenKind::RBracket,
+                    '=' => TokenKind::Equals,
+                    ',' => TokenKind::Comma,
+                    _ => TokenKind::Dot,
+                };
                 tokens.push(Token {
-                    kind: TokenKind::LBrace,
+                    kind,
                     line,
-                    col: col_at(source, start),
+                    col,
                     span: (start, start + 1),
                 });
                 chars.next();
-            }
-            '}' => {
-                tokens.push(Token {
-                    kind: TokenKind::RBrace,
-                    line,
-                    col: col_at(source, start),
-                    span: (start, start + 1),
-                });
-                chars.next();
-            }
-            '[' => {
-                tokens.push(Token {
-                    kind: TokenKind::LBracket,
-                    line,
-                    col: col_at(source, start),
-                    span: (start, start + 1),
-                });
-                chars.next();
-            }
-            ']' => {
-                tokens.push(Token {
-                    kind: TokenKind::RBracket,
-                    line,
-                    col: col_at(source, start),
-                    span: (start, start + 1),
-                });
-                chars.next();
-            }
-            '=' => {
-                tokens.push(Token {
-                    kind: TokenKind::Equals,
-                    line,
-                    col: col_at(source, start),
-                    span: (start, start + 1),
-                });
-                chars.next();
-            }
-            ',' => {
-                tokens.push(Token {
-                    kind: TokenKind::Comma,
-                    line,
-                    col: col_at(source, start),
-                    span: (start, start + 1),
-                });
-                chars.next();
-            }
-            '.' => {
-                tokens.push(Token {
-                    kind: TokenKind::Dot,
-                    line,
-                    col: col_at(source, start),
-                    span: (start, start + 1),
-                });
-                chars.next();
+                col += 1;
             }
             '"' => {
                 let start_line = line;
-                let col = col_at(source, start);
+                let start_col = col;
                 chars.next();
-                let mut text = String::new();
-                let mut closed = false;
+                col += 1;
+                let content_start = start + 1;
+                let mut escaped: Option<String> = None;
+                let mut close_offset = None;
                 while let Some((offset, c)) = chars.next() {
+                    col += 1;
                     match c {
                         '"' => {
-                            closed = true;
+                            close_offset = Some(offset);
                             break;
                         }
                         '\n' => {
                             return Err(SyntaxError::new(
                                 start_line,
-                                col,
+                                start_col,
                                 (start, offset),
                                 "A string ends at its line; use a heredoc for long text",
                             ));
                         }
-                        '\\' => match chars.next() {
-                            Some((_, 'n')) => text.push('\n'),
-                            Some((_, 't')) => text.push('\t'),
-                            Some((_, '"')) => text.push('"'),
-                            Some((_, '\\')) => text.push('\\'),
-                            Some((escape, other)) => {
-                                return Err(SyntaxError::new(
-                                    start_line,
-                                    col,
-                                    (start, escape + other.len_utf8()),
-                                    format!("Unknown escape: \\{other}"),
-                                ));
+                        '\\' => {
+                            let buf = escaped.get_or_insert_with(|| {
+                                String::from(&source[content_start..offset])
+                            });
+                            match chars.next() {
+                                Some((_, 'n')) => {
+                                    col += 1;
+                                    buf.push('\n');
+                                }
+                                Some((_, 't')) => {
+                                    col += 1;
+                                    buf.push('\t');
+                                }
+                                Some((_, '"')) => {
+                                    col += 1;
+                                    buf.push('"');
+                                }
+                                Some((_, '\\')) => {
+                                    col += 1;
+                                    buf.push('\\');
+                                }
+                                Some((escape, other)) => {
+                                    return Err(SyntaxError::new(
+                                        start_line,
+                                        start_col,
+                                        (start, escape + other.len_utf8()),
+                                        format!("Unknown escape: \\{other}"),
+                                    ));
+                                }
+                                None => break,
                             }
-                            None => break,
-                        },
-                        _ => text.push(c),
+                        }
+                        _ => {
+                            if let Some(buf) = &mut escaped {
+                                buf.push(c);
+                            }
+                        }
                     }
                 }
-                if !closed {
+                let Some(close_offset) = close_offset else {
                     return Err(SyntaxError::new(
                         start_line,
-                        col,
+                        start_col,
                         (start, source.len()),
                         "Unterminated string",
                     ));
-                }
-                let end = chars.peek().map(|&(i, _)| i).unwrap_or(source.len());
+                };
+                let text =
+                    escaped.unwrap_or_else(|| source[content_start..close_offset].to_string());
                 tokens.push(Token {
                     kind: TokenKind::Str(text),
                     line: start_line,
-                    col,
-                    span: (start, end),
+                    col: start_col,
+                    span: (start, close_offset + 1),
                 });
             }
             '<' if matches!(chars.clone().nth(1), Some((_, '<'))) => {
                 let start_line = line;
-                let col = col_at(source, start);
+                let start_col = col;
                 chars.next();
                 chars.next();
-                let mut delimiter = String::new();
+                col += 2;
+                let delim_start = start + 2;
                 while let Some(&(_, c)) = chars.peek() {
                     if c.is_ascii_alphanumeric() || c == '_' {
-                        delimiter.push(c);
                         chars.next();
+                        col += 1;
                     } else {
                         break;
                     }
                 }
+                let delim_end = chars.peek().map(|&(i, _)| i).unwrap_or(source.len());
+                let delimiter = &source[delim_start..delim_end];
                 if delimiter.is_empty() {
                     return Err(SyntaxError::new(
                         start_line,
-                        col,
+                        start_col,
                         (start, start + 2),
                         "A heredoc needs a delimiter: <<SQL",
                     ));
@@ -271,86 +252,96 @@ pub(crate) fn lex(source: &str) -> Result<Vec<Token>, SyntaxError> {
                 for (offset, c) in chars.by_ref() {
                     if c == '\n' {
                         line += 1;
+                        col = 1;
                         break;
                     }
                     if !c.is_whitespace() {
                         return Err(SyntaxError::new(
                             start_line,
-                            col,
+                            start_col,
                             (start, offset + c.len_utf8()),
                             "Nothing may follow a heredoc delimiter on its line",
                         ));
                     }
+                    col += 1;
                 }
-                let mut lines: Vec<String> = Vec::new();
-                let mut current = String::new();
+                let mut lines: Vec<&str> = Vec::new();
+                let mut line_start = chars.peek().map(|&(i, _)| i).unwrap_or(source.len());
                 let mut closing_indent = None;
                 let mut end = None;
                 for (offset, c) in chars.by_ref() {
                     if c == '\n' {
                         line += 1;
+                        col = 1;
+                        let current = &source[line_start..offset];
                         if current.trim() == delimiter {
                             closing_indent = Some(current.len() - current.trim_start().len());
                             end = Some(offset);
                             break;
                         }
-                        lines.push(std::mem::take(&mut current));
+                        lines.push(current);
+                        line_start = offset + 1;
                     } else {
-                        current.push(c);
+                        col += 1;
                     }
                 }
                 // A delimiter on the file's last line needs no newline after it.
-                if closing_indent.is_none() && current.trim() == delimiter {
-                    closing_indent = Some(current.len() - current.trim_start().len());
-                    end = Some(source.len());
+                if closing_indent.is_none() {
+                    let current = &source[line_start..];
+                    if current.trim() == delimiter {
+                        closing_indent = Some(current.len() - current.trim_start().len());
+                        end = Some(source.len());
+                    }
                 }
                 let Some(indent) = closing_indent else {
                     return Err(SyntaxError::new(
                         start_line,
-                        col,
+                        start_col,
                         (start, source.len()),
                         format!("Unterminated heredoc: no line is exactly {delimiter}"),
                     ));
                 };
-                // HCL's `<<-` rule as the only rule: the closing line's
-                // indentation comes off every content line that carries it, so
-                // SQL can sit at the block's indent without owning it.
-                let text = lines
-                    .iter()
-                    .map(|l| {
-                        if indent == 0 {
-                            l.clone()
-                        } else if l.len() >= indent && l.bytes().take(indent).all(|b| b == b' ') {
-                            l[indent..].to_string()
-                        } else {
-                            l.trim_start().to_string()
-                        }
-                    })
-                    .collect::<Vec<_>>()
-                    .join("\n");
+                // HCL's `<<-` rule: strip the closing line's indentation from
+                // every content line that carries it.
+                let capacity: usize = lines.iter().map(|l| l.len() + 1).sum();
+                let mut text = String::with_capacity(capacity);
+                for (i, l) in lines.iter().enumerate() {
+                    if i > 0 {
+                        text.push('\n');
+                    }
+                    let stripped = if indent == 0 {
+                        *l
+                    } else if l.len() >= indent && l.as_bytes()[..indent].iter().all(|&b| b == b' ')
+                    {
+                        &l[indent..]
+                    } else {
+                        l.trim_start()
+                    };
+                    text.push_str(stripped);
+                }
                 tokens.push(Token {
                     kind: TokenKind::Heredoc(text),
                     line: start_line,
-                    col,
+                    col: start_col,
                     span: (start, end.unwrap_or(source.len())),
                 });
             }
             _ if ch.is_ascii_alphabetic() || ch == '_' => {
                 let start_line = line;
-                let mut word = String::new();
+                let start_col = col;
                 while let Some(&(_, c)) = chars.peek() {
                     if c.is_ascii_alphanumeric() || c == '_' {
-                        word.push(c);
                         chars.next();
+                        col += 1;
                     } else {
                         break;
                     }
                 }
                 let end = chars.peek().map(|&(i, _)| i).unwrap_or(source.len());
                 tokens.push(Token {
-                    kind: TokenKind::Ident(word),
+                    kind: TokenKind::Ident(source[start..end].to_string()),
                     line: start_line,
-                    col: col_at(source, start),
+                    col: start_col,
                     span: (start, end),
                 });
             }
@@ -359,29 +350,29 @@ pub(crate) fn lex(source: &str) -> Result<Vec<Token>, SyntaxError> {
                     && matches!(chars.clone().nth(1), Some((_, c)) if c.is_ascii_digit())) =>
             {
                 let start_line = line;
-                let mut word = String::new();
+                let start_col = col;
                 chars.next();
-                word.push(ch);
+                col += 1;
                 while let Some(&(_, c)) = chars.peek() {
                     if c.is_ascii_digit() || c == '.' {
-                        word.push(c);
                         chars.next();
+                        col += 1;
                     } else {
                         break;
                     }
                 }
                 let end = chars.peek().map(|&(i, _)| i).unwrap_or(source.len());
                 tokens.push(Token {
-                    kind: TokenKind::Number(word),
+                    kind: TokenKind::Number(source[start..end].to_string()),
                     line: start_line,
-                    col: col_at(source, start),
+                    col: start_col,
                     span: (start, end),
                 });
             }
             other => {
                 return Err(SyntaxError::new(
                     line,
-                    col_at(source, start),
+                    col,
                     (start, start + other.len_utf8()),
                     format!("Unexpected character: {other:?}"),
                 ));
@@ -413,6 +404,7 @@ pub(crate) struct Block {
     pub name_span: (usize, usize),
     /// The line of the closing brace: with `line`, the block's extent.
     pub end_line: usize,
+    pub end_col: usize,
     /// The closing brace's span: where an edit adds an attribute to a block
     /// that has none, and where the block's text ends.
     pub close_span: (usize, usize),
@@ -515,6 +507,7 @@ fn parse_block(tokens: &[Token], pos: usize) -> Result<(Block, usize), SyntaxErr
                     kind_span: kind.span,
                     name_span,
                     end_line: token.line,
+                    end_col: token.col,
                     close_span: token.span,
                     attrs,
                 },
@@ -571,14 +564,29 @@ fn expect(tokens: &[Token], pos: usize, kind: TokenKind, what: &str) -> Result<u
     }
 }
 
+/// Guard against stack overflow on pathologically nested lists (`[[[...]]]`).
+const MAX_VALUE_DEPTH: usize = 64;
+
 fn parse_value(
     tokens: &[Token],
     pos: usize,
     refs: &mut Vec<RefSite>,
 ) -> Result<(Value, usize), SyntaxError> {
+    parse_value_depth(tokens, pos, refs, 0)
+}
+
+fn parse_value_depth(
+    tokens: &[Token],
+    pos: usize,
+    refs: &mut Vec<RefSite>,
+    depth: usize,
+) -> Result<(Value, usize), SyntaxError> {
     let token = tokens
         .get(pos)
         .ok_or_else(|| SyntaxError::at_end(tokens, "An attribute needs a value after `=`"))?;
+    if depth > MAX_VALUE_DEPTH {
+        return Err(SyntaxError::at(token, "Value nesting is too deep"));
+    }
     match &token.kind {
         TokenKind::Str(text) => Ok((Value::Str(text.clone()), pos + 1)),
         TokenKind::Heredoc(text) => Ok((Value::Heredoc(text.clone()), pos + 1)),
@@ -626,7 +634,7 @@ fn parse_value(
                 if !values.is_empty() {
                     next = expect(tokens, next, TokenKind::Comma, "`,` between list values")?;
                 }
-                let (value, after) = parse_value(tokens, next, refs)?;
+                let (value, after) = parse_value_depth(tokens, next, refs, depth + 1)?;
                 values.push(value);
                 next = after;
             }
@@ -641,6 +649,13 @@ mod tests {
 
     fn parse_ok(source: &str) -> File {
         parse(source).unwrap_or_else(|e| panic!("line {}: {}", e.line, e.message))
+    }
+
+    #[test]
+    fn nesting_limit_returns_a_diagnostic() {
+        let n = MAX_VALUE_DEPTH + 2;
+        let source = format!("plot \"p\" {{ x = {}1{} }}", "[".repeat(n), "]".repeat(n));
+        assert!(parse(&source).unwrap_err().message.contains("nesting"));
     }
 
     #[test]

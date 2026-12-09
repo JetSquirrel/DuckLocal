@@ -134,8 +134,8 @@ pub(crate) fn expand(sql: &str, sources: &[Source], views: &[View], base: &Path)
             )
         })
         .chain(used_views.iter().map(|view| {
-            let inner = view.sql.trim().trim_end_matches(';');
-            let (keyword, _) = leading_word(skip_comments(inner));
+            let inner = statement_body(&view.sql);
+            let keyword = leading_word(inner);
             // The newline before the parenthesis keeps a trailing `--`
             // comment from swallowing it.
             match keyword.to_ascii_lowercase().as_str() {
@@ -147,27 +147,39 @@ pub(crate) fn expand(sql: &str, sources: &[Source], views: &[View], base: &Path)
         .collect::<Vec<_>>()
         .join(",\n");
 
-    let body = skip_comments(sql);
-    let (keyword, rest) = leading_word(body);
-    match keyword.to_ascii_lowercase().as_str() {
-        // Join the query's own CTE list; RECURSIVE applies to the whole list,
-        // so it stays in front.
-        "with" => {
-            let (next, after) = leading_word(rest.trim_start());
-            if next.eq_ignore_ascii_case("recursive") {
-                format!("WITH RECURSIVE {ctes},\n{}", after.trim_start())
-            } else {
-                format!("WITH {ctes},\n{}", rest.trim_start())
-            }
+    let body = statement_body(sql);
+    let keyword = leading_word(body);
+    if keyword.eq_ignore_ascii_case("select") || keyword.eq_ignore_ascii_case("from") {
+        return format!("WITH {ctes}\n{body}");
+    }
+    if keyword.eq_ignore_ascii_case("with") {
+        // Preserve the top-level projection, including duplicate result column
+        // names. DuckDB renames those on entry to a derived table.
+        let rest = body[keyword.len()..].trim_start_matches(crate::sql::sql_space);
+        let mut next = rest;
+        while let Some(end) = crate::sql::comment_end(next, 0) {
+            next = next[end..].trim_start_matches(crate::sql::sql_space);
         }
-        "select" | "from" => format!("WITH {ctes}\n{body}"),
-        // SHOW, DESCRIBE, SUMMARIZE, VALUES, PIVOT, TABLE: statements a CTE
-        // cannot lead, but a subquery can hold. The newline before the
-        // parenthesis keeps a trailing `--` comment from swallowing it.
-        _ => {
-            let inner = body.trim_end().trim_end_matches(';');
-            format!("WITH {ctes}\nSELECT * FROM (\n{inner}\n)")
+        let word = leading_word(next);
+        let merged = if word.eq_ignore_ascii_case("recursive") {
+            let tail = next[word.len()..].trim_start_matches(crate::sql::sql_space);
+            format!("WITH RECURSIVE {ctes},\n{tail}")
+        } else {
+            format!("WITH {ctes},\n{rest}")
+        };
+        // The parser detects duplicate CTE names, including quoted names and
+        // case variations. In that case the user's WITH needs its own scope.
+        if crate::cli::validate_sql(&merged).is_ok() {
+            return merged;
         }
+    }
+    format!("WITH {ctes}\nSELECT * FROM (\n{body}\n)")
+}
+
+fn statement_body(sql: &str) -> &str {
+    match crate::script::split(sql).as_slice() {
+        [piece] if piece.kind == crate::script::PieceKind::Sql => &sql[piece.range.clone()],
+        _ => sql,
     }
 }
 
@@ -188,34 +200,12 @@ fn words(sql: &str) -> Vec<&str> {
         .collect()
 }
 
-/// `sql` past its leading whitespace and comments, both `--` and `/* */`.
-fn skip_comments(sql: &str) -> &str {
-    let mut rest = sql.trim_start();
-    loop {
-        if let Some(after) = rest.strip_prefix("--") {
-            rest = after
-                .find('\n')
-                .map(|ix| &after[ix + 1..])
-                .unwrap_or("")
-                .trim_start();
-        } else if let Some(after) = rest.strip_prefix("/*") {
-            rest = after
-                .find("*/")
-                .map(|ix| &after[ix + 2..])
-                .unwrap_or("")
-                .trim_start();
-        } else {
-            return rest;
-        }
-    }
-}
-
-/// The leading ASCII word of `text` and what follows it.
-fn leading_word(text: &str) -> (&str, &str) {
+/// The first identifier of a statement after the script scanner removed leading trivia.
+fn leading_word(text: &str) -> &str {
     let end = text
-        .find(|c: char| !c.is_ascii_alphabetic())
+        .find(|c| !crate::sql::identifier_char(c))
         .unwrap_or(text.len());
-    text.split_at(end)
+    &text[..end]
 }
 
 #[cfg(test)]
@@ -347,12 +337,42 @@ mod tests {
     }
 
     #[test]
+    fn expansion_preserves_cte_projection_names_and_shadowing() {
+        let views = [view("orders", "SELECT 1 AS x")];
+        let conn = duckdb::Connection::open_in_memory().unwrap();
+        for local in ["recursive_name", "\"元数据\""] {
+            let sql = format!("WiTh /* comment */ {local} AS (FROM orders) SELECT x AS a, x AS a FROM {local}; -- done");
+            let expanded = expand(&sql, &[], &views, root());
+            let mut stmt = conn.prepare(&expanded).unwrap();
+            let mut rows = stmt.query([]).unwrap();
+            let row = rows.next().unwrap().unwrap();
+            assert_eq!(row.get::<_, i32>(0).unwrap(), 1);
+            assert_eq!(row.as_ref().column_names(), ["a", "a"]);
+        }
+        let sql = "WiTh /* header */ ReCuRsIvE t(n) AS (FROM orders UNION ALL SELECT n+1 FROM t WHERE n<2) SELECT max(n) FROM t";
+        assert_eq!(
+            conn.query_row(&expand(sql, &[], &views, root()), [], |r| r
+                .get::<_, i32>(0))
+                .unwrap(),
+            2
+        );
+
+        let sql = r#"WITH "ORDERS" AS (SELECT x+1 AS x FROM orders) SELECT x FROM orders"#;
+        assert_eq!(
+            conn.query_row(&expand(sql, &[], &views, root()), [], |r| r
+                .get::<_, i32>(0))
+                .unwrap(),
+            2
+        );
+    }
+
+    #[test]
     fn statements_a_cte_cannot_lead_are_wrapped() {
         let path = root().join("abs").join("o.json");
         let sources = [source("orders", &path.to_string_lossy())];
         assert_eq!(
             expand("SUMMARIZE orders; -- all of it", &sources, &[], root()),
-            format!("WITH \"orders\" AS (SELECT * FROM read_json_auto('{}'))\nSELECT * FROM (\nSUMMARIZE orders; -- all of it\n)", path.display())
+            format!("WITH \"orders\" AS (SELECT * FROM read_json_auto('{}'))\nSELECT * FROM (\nSUMMARIZE orders\n)", path.display())
         );
     }
 

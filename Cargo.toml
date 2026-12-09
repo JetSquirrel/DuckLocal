@@ -1,6 +1,6 @@
 [package]
 name = "ducklocal"
-version = "0.6.1"
+version = "0.7.0"
 edition = "2021"
 description = "A local-first workspace for querying and exploring your data, built natively on DuckDB"
 license = "Apache-2.0"
@@ -22,6 +22,9 @@ members = ["quicklook"]
 # `tree-sitter-sql`: the SQL editor and the SQL in `.dash` heredocs are the only
 # code DuckLocal highlights, so it links that one grammar rather than the set.
 gpui-kit = { version = "0.13.0", features = ["tree-sitter-sql"] }
+# The parse tree the SQL highlighter hands back, to find what the grammar
+# could not read (DuckDB's FROM-first queries). Same version gpui-kit uses.
+tree-sitter = "0.27"
 duckdb = { version = "1.20001.0", features = ["bundled", "json", "parquet"] }
 calamine = { version = "0.36", features = ["dates"] }
 smol = "2"
@@ -62,6 +65,7 @@ scroll-bench = ["gpui-kit/profiler"]
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
+    "Win32_Security_Authorization",
     "Win32_Storage_FileSystem",
     "Win32_System_Console",
     "Win32_System_Registry",

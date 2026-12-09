@@ -1097,13 +1097,7 @@ fn group_thousands(cell: &str) -> String {
         Some(frac) => round_fraction(int, frac),
         None => (int.to_string(), String::new()),
     };
-    let mut grouped = String::with_capacity(int.len() + int.len() / 3);
-    for (ix, ch) in int.chars().enumerate() {
-        if ix > 0 && (int.len() - ix) % 3 == 0 {
-            grouped.push(',');
-        }
-        grouped.push(ch);
-    }
+    let grouped = super::format::insert_commas(&int);
     if frac.is_empty() {
         format!("{sign}{grouped}")
     } else {
@@ -1126,12 +1120,29 @@ fn round_fraction(int: &str, frac: &str) -> (String, String) {
     } else {
         2
     };
-    let Ok(value) = format!("{int}.{frac}").parse::<f64>() else {
-        return (int.to_string(), frac.to_string());
+    let (kept, discarded) = frac.split_at(places);
+    let mut digits = format!("{int}{kept}").into_bytes();
+    // Round decimal ties to even, preserving every integer digit through the carry.
+    let round_up = match discarded.as_bytes().split_first() {
+        Some((&b'5', tail)) => tail.iter().any(|&d| d != b'0') || digits[digits.len() - 1] % 2 == 1,
+        Some((&first, _)) => first > b'5',
+        None => false,
     };
-    let rounded = format!("{value:.places$}");
-    let (int, frac) = rounded.split_once('.').unwrap_or((&rounded, ""));
-    (int.to_string(), frac.trim_end_matches('0').to_string())
+    if round_up {
+        if let Some(i) = digits.iter().rposition(|&digit| digit < b'9') {
+            digits[i] += 1;
+            digits[i + 1..].fill(b'0');
+        } else {
+            digits.fill(b'0');
+            digits.insert(0, b'1');
+        }
+    }
+    let rounded = String::from_utf8(digits).expect("decimal digits are ASCII");
+    let (whole, fraction) = rounded.split_at(rounded.len() - places);
+    (
+        whole.to_string(),
+        fraction.trim_end_matches('0').to_string(),
+    )
 }
 
 /// Why a `map` with no `lat` or `lng` has nothing to place.
@@ -2259,6 +2270,14 @@ mod tests {
 
     #[test]
     fn only_plain_numbers_are_grouped() {
+        assert_eq!(
+            group_thousands("9007199254740993.125"),
+            "9,007,199,254,740,993.12"
+        );
+        assert_eq!(
+            group_thousands("999999999999999999.995"),
+            "1,000,000,000,000,000,000"
+        );
         assert_eq!(group_thousands("1234567.891"), "1,234,567.89");
         // A float's noise is rounded away; a decimal's own digits are kept.
         assert_eq!(group_thousands("11439704.020000005"), "11,439,704.02");

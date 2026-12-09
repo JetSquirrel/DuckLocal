@@ -92,21 +92,17 @@ pub fn install_command() -> Result<Installed> {
         bail!(crate::i18n::tr("setup.error.move_to_applications"));
     }
     let link = link_path()?;
-    // Replace a link (an older copy's, most likely), never a real file: that
-    // is somebody else's `ducklocal`, a package manager's perhaps.
-    if let Ok(meta) = std::fs::symlink_metadata(&link) {
-        if !meta.file_type().is_symlink() {
-            bail!(crate::i18n::trf(
-                "setup.error.not_ours",
-                &[&link.display().to_string()]
-            ));
-        }
-    }
     match link_directly(&exe, &link) {
         Ok(()) => {}
         #[cfg(target_os = "macos")]
         Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
             link_as_administrator(&exe, &link)?
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            bail!(crate::i18n::trf(
+                "setup.error.not_ours",
+                &[&link.display().to_string()]
+            ));
         }
         Err(e) => return Err(e).context(format!("Cannot create {}", link.display())),
     }
@@ -123,12 +119,16 @@ fn link_directly(exe: &Path, link: &Path) -> std::io::Result<()> {
     if let Some(dir) = link.parent() {
         std::fs::create_dir_all(dir)?;
     }
-    match std::fs::remove_file(link) {
-        Ok(()) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => return Err(e),
+    match std::os::unix::fs::symlink(exe, link) {
+        Err(error)
+            if error.kind() == std::io::ErrorKind::AlreadyExists
+                && std::fs::read_link(link).is_ok()
+                && same_file(link, exe) =>
+        {
+            Ok(())
+        }
+        result => result,
     }
-    std::os::unix::fs::symlink(exe, link)
 }
 
 /// `/usr/local/bin` belongs to root on a Mac without Homebrew there: ask for
@@ -144,7 +144,7 @@ fn link_as_administrator(exe: &Path, link: &Path) -> Result<()> {
             "on run argv",
             "-e",
             "do shell script \"mkdir -p \" & quoted form of (item 3 of argv) & \
-             \" && ln -sfn \" & quoted form of (item 1 of argv) & \" \" & \
+             \" && /usr/bin/perl -e 'symlink($ARGV[0], $ARGV[1]) or die $!' -- \" & quoted form of (item 1 of argv) & \" \" & \
              quoted form of (item 2 of argv) with prompt \"DuckLocal wants to add \
              the ducklocal command to your terminal.\" with administrator privileges",
             "-e",
@@ -214,15 +214,43 @@ pub fn install_command() -> Result<Installed> {
     // Appended to the user's Path, not the machine's: no administrator
     // needed, and new terminals see it. The folder travels in the
     // environment, never spliced into the script, so no quoting can break it.
+    if dir.contains(';') {
+        bail!("A directory containing ';' cannot be added to Path");
+    }
     powershell(
-        "$dir = $env:DUCKLOCAL_DIR; \
-         $p = [Environment]::GetEnvironmentVariable('Path', 'User'); \
-         if (-not $p) { $p = '' }; \
-         if (-not (($p -split ';') -contains $dir)) { \
-           [Environment]::SetEnvironmentVariable('Path', ($p.TrimEnd(';') + ';' + $dir).TrimStart(';'), 'User') \
-         }",
+        r#"
+        $ErrorActionPreference = 'Stop'
+        $key = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey('Environment')
+        try {
+            $path = $key.GetValue('Path', $null, 'DoNotExpandEnvironmentNames')
+            $kind = if ($null -eq $path) { 'String' } else { $key.GetValueKind('Path') }
+            if ($kind -notin 'String','ExpandString') { throw 'Unexpected registry type for user Path' }
+            $dir = $env:DUCKLOCAL_DIR.TrimEnd('\')
+            foreach ($entry in ($path -split ';')) {
+                $value = if ($kind -eq 'ExpandString') { [Environment]::ExpandEnvironmentVariables($entry) } else { $entry }
+                if ($value.Trim('"').TrimEnd('\') -ieq $dir) { return }
+            }
+            $separator = if ($path -and !$path.EndsWith(';')) { ';' } else { '' }
+            $key.SetValue('Path', "$path$separator$env:DUCKLOCAL_DIR", $kind)
+        } finally { $key.Close() }
+    "#,
         Some(&dir),
     )?;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        SendMessageTimeoutW, HWND_BROADCAST, SMTO_ABORTIFHUNG, WM_SETTINGCHANGE,
+    };
+    let environment: Vec<u16> = "Environment".encode_utf16().chain(Some(0)).collect();
+    unsafe {
+        SendMessageTimeoutW(
+            HWND_BROADCAST,
+            WM_SETTINGCHANGE,
+            0,
+            environment.as_ptr() as isize,
+            SMTO_ABORTIFHUNG,
+            1000,
+            std::ptr::null_mut(),
+        );
+    }
     Ok(Installed {
         path: exe,
         needs_path: false,
@@ -287,8 +315,18 @@ pub fn claude_skill_status() -> SkillStatus {
     let Ok(dir) = claude_skill_dir() else {
         return SkillStatus::NotInstalled;
     };
+    skill_status_at(dir)
+}
+
+fn skill_status_at(dir: PathBuf) -> SkillStatus {
     match std::fs::read_to_string(dir.join("SKILL.md")) {
-        Ok(text) if text == SKILL => SkillStatus::Current(dir),
+        Ok(text)
+            if text == SKILL
+                && std::fs::read_to_string(dir.join("references/cli.md"))
+                    .is_ok_and(|reference| reference == SKILL_CLI_REFERENCE) =>
+        {
+            SkillStatus::Current(dir)
+        }
         Ok(_) => SkillStatus::Outdated(dir),
         Err(_) => SkillStatus::NotInstalled,
     }
@@ -351,7 +389,15 @@ mod tests {
             std::fs::read_to_string(dir.join("SKILL.md")).unwrap(),
             SKILL
         );
-        assert!(dir.join("references/cli.md").exists());
+        assert!(matches!(
+            skill_status_at(dir.clone()),
+            SkillStatus::Current(_)
+        ));
+        std::fs::remove_file(dir.join("references/cli.md")).unwrap();
+        assert!(matches!(
+            skill_status_at(dir.clone()),
+            SkillStatus::Outdated(_)
+        ));
         assert_eq!(
             std::fs::read_to_string(dir.join("notes.md")).unwrap(),
             "mine"
@@ -376,8 +422,12 @@ mod tests {
         let link = dir.join("bin/ducklocal");
         link_directly(&executable().unwrap(), &link).unwrap();
         assert!(same_file(&link, &executable().unwrap()));
-        // Re-linking replaces the old link rather than failing on it.
+        // Installing twice is idempotent; a real file in the slot is preserved.
         link_directly(&executable().unwrap(), &link).unwrap();
+        std::fs::remove_file(&link).unwrap();
+        std::fs::write(&link, b"existing").unwrap();
+        assert!(link_directly(&executable().unwrap(), &link).is_err());
+        assert_eq!(std::fs::read(&link).unwrap(), b"existing");
         std::fs::remove_dir_all(&dir).ok();
     }
 }

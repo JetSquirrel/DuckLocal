@@ -44,8 +44,14 @@ pub fn from_json(json: &str) -> QueryTabs {
 }
 
 /// Write the open query tabs, replacing what was there.
-pub fn remember(tabs: &QueryTabs) {
-    if let Err(error) = crate::history::set_setting(SETTING, &to_json(tabs)) {
+pub fn remember(tabs: &QueryTabs, revision: &std::sync::atomic::AtomicU64, ticket: u64) {
+    let json = to_json(tabs);
+    if let Err(error) = crate::history::with_connection(|conn| {
+        if revision.load(std::sync::atomic::Ordering::SeqCst) == ticket {
+            crate::history::set_setting_of(conn, SETTING, &json)?;
+        }
+        Ok(())
+    }) {
         tracing::warn!("Could not remember the open query tabs: {error}");
     }
 }
@@ -65,6 +71,24 @@ pub fn restore() -> QueryTabs {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_older_write_cannot_replace_the_final_snapshot() {
+        let _guard = crate::db::connection_guard();
+        crate::history::with_test_history(|| {
+            let revision = std::sync::atomic::AtomicU64::new(2);
+            let last = QueryTabs {
+                tabs: vec![QueryTabState {
+                    title: "Final".into(),
+                    sql: "SELECT 2".into(),
+                }],
+                active: Some(0),
+            };
+            remember(&last, &revision, 2);
+            remember(&QueryTabs::default(), &revision, 1);
+            assert_eq!(restore(), last);
+        });
+    }
 
     #[test]
     fn a_remembered_set_reads_back_and_drops_an_active_tab_past_the_end() {

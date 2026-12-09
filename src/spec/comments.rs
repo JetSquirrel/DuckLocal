@@ -78,13 +78,19 @@ impl Comments {
 
     /// Start a thread on `plot`; returns its id.
     pub fn add(&mut self, plot: &str, author: Author, text: &str) -> String {
-        let next = self
+        let max_id = self
             .threads
             .iter()
             .filter_map(|t| t.id.strip_prefix('c')?.parse::<u64>().ok())
-            .max()
-            .unwrap_or(0)
-            + 1;
+            .max();
+        let next = match max_id {
+            None => 1,
+            Some(m) => m.checked_add(1).unwrap_or_else(|| {
+                (1u64..)
+                    .find(|n| !self.threads.iter().any(|t| t.id == format!("c{n}")))
+                    .unwrap_or(1)
+            }),
+        };
         let id = format!("c{next}");
         self.threads.push(Thread {
             id: id.clone(),
@@ -149,7 +155,7 @@ pub fn load(spec: &Path) -> Result<Comments, String> {
 pub fn save(spec: &Path, comments: &Comments) -> Result<(), String> {
     let path = path_for(spec);
     let text = serde_json::to_string_pretty(comments).map_err(|e| e.to_string())?;
-    std::fs::write(&path, text + "\n").map_err(|e| format!("{}: {e}", path.display()))
+    super::proposal::write_whole(&path, (text + "\n").as_bytes())
 }
 
 /// Load, change, save: every write starts from what is on disk now.
@@ -184,45 +190,23 @@ FILE`, then answer each thread with --reply ID --text \"what changed\"
 its number, 1. --add starts a thread on a PLOT the spec has.
 ";
 
+const fn flag(name: &'static str, takes_value: bool) -> FlagSpec {
+    FlagSpec { name, takes_value }
+}
+
 const SPEC: &[FlagSpec] = &[
-    FlagSpec {
-        name: "--all",
-        takes_value: false,
-    },
-    FlagSpec {
-        name: "--reply",
-        takes_value: true,
-    },
-    FlagSpec {
-        name: "--text",
-        takes_value: true,
-    },
-    FlagSpec {
-        name: "--resolve",
-        takes_value: false,
-    },
-    FlagSpec {
-        name: "--reopen",
-        takes_value: true,
-    },
-    FlagSpec {
-        name: "--add",
-        takes_value: true,
-    },
+    flag("--all", false),
+    flag("--reply", true),
+    flag("--text", true),
+    flag("--resolve", false),
+    flag("--reopen", true),
+    flag("--add", true),
 ];
 
 /// `ducklocal comments FILE [...]`.
 pub fn run(args: &[OsString]) -> Result<String, CliError> {
-    // `--resolve` takes the thread id when it is the action, and is a bare
-    // switch beside `--reply`; the walker knows only one shape per flag, so
-    // a positional after a bare `--resolve` is its id.
-    let mut file = None;
-    let mut all = false;
-    let mut reply = None;
-    let mut text = None;
-    let mut resolve = false;
-    let mut reopen = None;
-    let mut add = None;
+    let (mut all, mut resolve) = (false, false);
+    let (mut reply, mut text, mut reopen, mut add) = (None, None, None, None);
     let mut positionals = Vec::new();
     for arg in parse_args("comments", args, SPEC, &["--text"])? {
         let value = |v: Option<OsString>| v.map(|v| v.to_string_lossy().into_owned());
@@ -234,21 +218,21 @@ pub fn run(args: &[OsString]) -> Result<String, CliError> {
             Arg::Flag("--reopen", v) => reopen = value(v).map(thread_id),
             Arg::Flag("--add", v) => add = value(v),
             Arg::Positional(v) => positionals.push(v),
-            Arg::Flag(..) => unreachable!("comments declares every flag it matches"),
+            Arg::Flag(..) => unreachable!(),
         }
     }
-    let mut positionals = positionals.into_iter();
-    if let Some(first) = positionals.next() {
-        file = Some(PathBuf::from(first));
-    }
-    let resolve_id = match positionals.next() {
+    let mut pos = positionals.into_iter();
+    let file = pos
+        .next()
+        .map(PathBuf::from)
+        .ok_or_else(|| CliError::argument("Name the .dash file the comments are on"))?;
+    let resolve_id = match pos.next() {
         Some(id) if resolve && reply.is_none() => {
             Some(thread_id(id.to_string_lossy().into_owned()))
         }
         Some(_) => return Err(CliError::argument("Name one .dash file")),
         None => None,
     };
-    let file = file.ok_or_else(|| CliError::argument("Name the .dash file the comments are on"))?;
     if !file.is_file() {
         return Err(CliError::failure(
             "io",
@@ -259,7 +243,7 @@ pub fn run(args: &[OsString]) -> Result<String, CliError> {
     // would sit on no plot in the window; `presence` refuses it the same way.
     if let Some(plot) = &add {
         let known = std::fs::read_to_string(&file)
-            .map(|source| plot_names(&source))
+            .map(|s| plot_names(&s))
             .unwrap_or_default();
         if !known.is_empty() && !known.contains(plot) {
             return Err(
@@ -273,27 +257,24 @@ pub fn run(args: &[OsString]) -> Result<String, CliError> {
             .filter(|t| !t.trim().is_empty())
             .ok_or_else(|| CliError::argument("Missing --text: what the comment says"))
     };
-    let failed = |message: String| {
-        if message.starts_with("No comment thread") {
-            CliError::argument(message).with_hint(format!(
+    let failed = |msg: String| {
+        if msg.starts_with("No comment thread") {
+            CliError::argument(msg).with_hint(format!(
                 "List the threads with `ducklocal comments {} --all`",
                 file.display()
             ))
         } else {
-            CliError::failure("io", message)
+            CliError::failure("io", msg)
         }
     };
 
-    // The window marks the plot a reply or a new thread is on, and the
-    // plots whose open threads a listing reads.
-    let thread_plot = |id: &str| {
-        load(&file)
-            .ok()
-            .and_then(|c| c.threads.into_iter().find(|t| t.id == id))
-            .map(|t| t.plot)
-    };
     let marked: Vec<String> = match (&reply, &add) {
-        (Some(id), _) => thread_plot(id).into_iter().collect(),
+        (Some(id), _) => load(&file)
+            .ok()
+            .and_then(|c| c.threads.into_iter().find(|t| &t.id == id))
+            .map(|t| t.plot)
+            .into_iter()
+            .collect(),
         (None, Some(plot)) => vec![plot.clone()],
         (None, None) if !resolve && reopen.is_none() => {
             let mut plots: Vec<String> = load(&file)
@@ -322,7 +303,7 @@ pub fn run(args: &[OsString]) -> Result<String, CliError> {
 
     let changed = if let Some(id) = reply {
         let text = need_text()?;
-        let (_, comments) = update(&file, |c| {
+        let (_, c) = update(&file, |c| {
             c.reply(&id, Author::Agent, &text)?;
             if resolve {
                 c.set_resolved(&id, true)?;
@@ -330,20 +311,26 @@ pub fn run(args: &[OsString]) -> Result<String, CliError> {
             Ok(())
         })
         .map_err(failed)?;
-        Some((id, comments))
+        Some((id, c))
     } else if resolve {
         let id = resolve_id
             .ok_or_else(|| CliError::argument("Name the thread to resolve: --resolve ID"))?;
-        let (_, comments) = update(&file, |c| c.set_resolved(&id, true)).map_err(failed)?;
-        Some((id, comments))
+        Some((
+            id.clone(),
+            update(&file, |c| c.set_resolved(&id, true))
+                .map_err(failed)?
+                .1,
+        ))
     } else if let Some(id) = reopen {
-        let (_, comments) = update(&file, |c| c.set_resolved(&id, false)).map_err(failed)?;
-        Some((id, comments))
+        Some((
+            id.clone(),
+            update(&file, |c| c.set_resolved(&id, false))
+                .map_err(failed)?
+                .1,
+        ))
     } else if let Some(plot) = add {
         let text = need_text()?;
-        let (id, comments) =
-            update(&file, |c| Ok(c.add(&plot, Author::Agent, &text))).map_err(failed)?;
-        Some((id, comments))
+        Some(update(&file, |c| Ok(c.add(&plot, Author::Agent, &text))).map_err(failed)?)
     } else {
         if text.is_some() {
             return Err(CliError::argument("--text goes with --reply or --add"));
@@ -353,27 +340,22 @@ pub fn run(args: &[OsString]) -> Result<String, CliError> {
 
     let source = std::fs::read_to_string(&file).unwrap_or_default();
     let plots = plot_sites(&source);
-    let describe = |thread: &Thread| {
-        let site = plots.iter().find(|p| p.name == thread.plot);
+    let describe = |t: &Thread| {
+        let site = plots.iter().find(|p| p.name == t.plot);
         json!({
-            "id": thread.id,
-            "plot": thread.plot,
+            "id": t.id, "plot": t.plot,
             "plot_title": site.and_then(|s| s.title.clone()),
             "plot_query": site.and_then(|s| s.query.clone()),
             "plot_lines": site.map(|s| [s.line, s.end_line]),
             "plot_missing": site.is_none(),
-            "resolved": thread.resolved,
-            "comments": thread.comments,
+            "resolved": t.resolved, "comments": t.comments,
         })
     };
     let out = match changed {
-        Some((id, comments)) => {
-            let thread = comments.threads.iter().find(|t| t.id == id);
-            json!({ "thread": thread.map(describe) })
-        }
+        Some((id, c)) => json!({ "thread": c.threads.iter().find(|t| t.id == id).map(describe) }),
         None => {
-            let comments = load(&file).map_err(|e| CliError::failure("io", e))?;
-            let threads: Vec<_> = comments
+            let c = load(&file).map_err(|e| CliError::failure("io", e))?;
+            let threads: Vec<_> = c
                 .threads
                 .iter()
                 .filter(|t| all || !t.resolved)
@@ -382,7 +364,7 @@ pub fn run(args: &[OsString]) -> Result<String, CliError> {
             json!({
                 "file": file.display().to_string(),
                 "comments_file": path_for(&file).display().to_string(),
-                "open": comments.threads.iter().filter(|t| !t.resolved).count(),
+                "open": c.threads.iter().filter(|t| !t.resolved).count(),
                 "threads": threads,
             })
         }
@@ -413,10 +395,7 @@ fn thread_id(id: String) -> String {
 }
 
 pub(crate) fn plot_names(source: &str) -> Vec<String> {
-    plot_sites(source)
-        .into_iter()
-        .map(|site| site.name)
-        .collect()
+    plot_sites(source).into_iter().map(|s| s.name).collect()
 }
 
 fn plot_sites(source: &str) -> Vec<PlotSite> {
@@ -482,6 +461,15 @@ mod tests {
     }
 
     #[test]
+    fn exhausted_comment_ids_reuse_a_free_number() {
+        let mut comments = Comments::default();
+        comments.add("plot", Author::User, "keep");
+        comments.add("plot", Author::User, "max");
+        comments.threads[1].id = format!("c{}", u64::MAX);
+        assert_eq!(comments.add("plot", Author::User, "new"), "c2");
+    }
+
+    #[test]
     fn the_file_round_trips() {
         let dir = std::env::temp_dir().join(format!("ducklocal_comments_{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -491,6 +479,17 @@ mod tests {
         let loaded = load(&spec).unwrap();
         assert_eq!(loaded.threads[0].id, id);
         assert_eq!(loaded.threads[0].comments[0].author, Author::User);
+
+        // Overwriting atomically updates the file and leaves no temp files behind.
+        update(&spec, |c| c.reply(&id, Author::Agent, "done")).unwrap();
+        let reloaded = load(&spec).unwrap();
+        assert_eq!(reloaded.threads[0].comments.len(), 2);
+        let entries: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(entries, vec!["d.dash.comments.json"]);
         std::fs::remove_dir_all(&dir).ok();
     }
 }

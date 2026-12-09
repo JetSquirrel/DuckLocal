@@ -97,57 +97,29 @@ pub(crate) fn placeholders(sql: &str) -> Vec<Placeholder> {
     let bytes = sql.as_bytes();
     let mut found = Vec::new();
     let mut i = 0;
-    let ident = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
     while i < bytes.len() {
-        match bytes[i] {
-            quote @ (b'\'' | b'"') => {
-                // A doubled quote inside is an escaped one; either way the
-                // scan resumes after the closing quote.
+        if let Some(end) = crate::sql::quoted_or_comment_end(sql, i) {
+            i = end;
+        } else if bytes[i] == b'$'
+            && crate::sql::token_start(sql, i)
+            && bytes
+                .get(i + 1)
+                .is_some_and(|b| b.is_ascii_alphabetic() || *b == b'_')
+        {
+            let start = i;
+            i += 2;
+            while bytes
+                .get(i)
+                .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_')
+            {
                 i += 1;
-                while i < bytes.len() {
-                    if bytes[i] == quote {
-                        if bytes.get(i + 1) == Some(&quote) {
-                            i += 2;
-                            continue;
-                        }
-                        break;
-                    }
-                    i += 1;
-                }
-                i += 1;
             }
-            b'-' if bytes.get(i + 1) == Some(&b'-') => {
-                i = sql[i..].find('\n').map_or(bytes.len(), |end| i + end + 1);
-            }
-            b'/' if bytes.get(i + 1) == Some(&b'*') => {
-                i = sql[i + 2..]
-                    .find("*/")
-                    .map_or(bytes.len(), |end| i + 2 + end + 2);
-            }
-            b'$' => {
-                let start = i;
-                let mut end = i + 1;
-                while end < bytes.len() && ident(bytes[end]) {
-                    end += 1;
-                }
-                let tag = &sql[start..end];
-                if bytes.get(end) == Some(&b'$') {
-                    // `$$ … $$` or `$tag$ … $tag$`: a string; skip past its end.
-                    let close = format!("{tag}$");
-                    i = sql[end + 1..]
-                        .find(&close)
-                        .map_or(bytes.len(), |at| end + 1 + at + close.len());
-                } else if end > start + 1 && !bytes[start + 1].is_ascii_digit() {
-                    found.push(Placeholder {
-                        name: sql[start + 1..end].to_string(),
-                        range: start..end,
-                    });
-                    i = end;
-                } else {
-                    i = end.max(start + 1);
-                }
-            }
-            _ => i += 1,
+            found.push(Placeholder {
+                name: sql[start + 1..i].to_owned(),
+                range: start..i,
+            });
+        } else {
+            i += 1;
         }
     }
     found
@@ -187,6 +159,10 @@ mod tests {
     #[test]
     fn placeholders_are_found_outside_strings_and_comments() {
         assert_eq!(
+            neutral("FROM a$tag$b WHERE $1 = price$usd AND $region"),
+            "FROM a$tag$b WHERE $1 = price$usd AND TRUE"
+        );
+        assert_eq!(
             names("SELECT * FROM t WHERE $channel AND ($region OR x = 1)"),
             ["channel", "region"]
         );
@@ -195,6 +171,15 @@ mod tests {
             ["yes"]
         );
         assert_eq!(names("SELECT 'it''s $x' WHERE $ok"), ["ok"]);
+        assert_eq!(
+            names("SELECT\u{2003}$数据$ $hidden $数据$ WHERE\u{00a0}$region"),
+            ["region"]
+        );
+        assert_eq!(
+            names(concat!("SELECT\u{2003}", r"E'it\'s $hidden' WHERE $ok")),
+            ["ok"]
+        );
+        assert!(names("SELECT 城市$tag$值, a\u{1680}$hidden").is_empty());
         // Positional parameters and a lone dollar are not filters.
         assert!(names("SELECT $1, $ FROM t").is_empty());
     }

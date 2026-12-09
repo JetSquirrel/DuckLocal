@@ -132,7 +132,8 @@ pub(super) fn build_tree_items(
         let schema_items: Vec<TreeItem> = schemas
             .into_iter()
             .map(|(schema, tables)| {
-                let schema_id: SharedString = format!("schema:{}.{schema}", db.name).into();
+                let schema_id: SharedString =
+                    catalog_node_id("schema", &[&db.name, &schema]).into();
                 meta.insert(
                     schema_id.clone(),
                     SchemaNodeMeta::new(
@@ -335,65 +336,49 @@ fn file_tree_item(
     // value, and says less than leaving the space empty.
     let detail: Option<SharedString> = file.row_count.map(|n| format_rows(n).into());
     let table = catalog
-        .iter()
+        .first()
+        .into_iter()
         .flat_map(|db| db.tables.iter())
-        .find(|table| table.name == file.view_name);
-    let table_ref = table.map(|table| TableRef {
-        database: table.database.clone(),
-        schema: table.schema.clone(),
-        name: table.name.clone(),
-        is_view: true,
-    });
+        .find(|table| table.schema == "main" && table.name.eq_ignore_ascii_case(&file.view_name));
     meta.insert(
         file_id.clone(),
         SchemaNodeMeta {
-            kind: SchemaNodeKind::File,
-            detail,
             file: Some(FileRef {
                 id: file.id,
                 view_name: file.view_name.clone(),
             }),
-            database: None,
-            table: table_ref.clone(),
-            column: None,
-            s3_uri: None,
-            doc: None,
-            semantic_model: None,
-            metric: None,
+            table: table.map(table_ref),
             hint: file_hint(&file.path, &file.view_name, duplicate),
             tooltip: Some(crate::db::compact_home(&file.path).into()),
+            ..SchemaNodeMeta::new(SchemaNodeKind::File, detail)
         },
     );
 
-    let columns: Vec<TreeItem> = table
+    let columns = table
         .map(|table| {
-            table
-                .columns
-                .iter()
-                .map(|column| {
-                    let column_id: SharedString =
-                        format!("file-col:{}:{}", file.id, column.name).into();
-                    meta.insert(
-                        column_id.clone(),
-                        SchemaNodeMeta {
-                            column: table_ref.clone().map(|table| ColumnRef {
-                                table,
-                                name: column.name.clone(),
-                                data_type: column.data_type.clone(),
-                            }),
-                            ..SchemaNodeMeta::new(
-                                SchemaNodeKind::Column,
-                                Some(column.data_type.clone().into()),
-                            )
-                        },
-                    );
-                    TreeItem::new(column_id, column.name.clone())
-                })
-                .collect()
+            column_tree_items(table, meta, |column| {
+                format!("file-col:{}:{column}", file.id)
+            })
         })
         .unwrap_or_default();
-
     TreeItem::new(file_id, file.view_name.clone()).children(columns)
+}
+
+fn catalog_node_id(kind: &str, components: &[&str]) -> String {
+    let mut id = format!("{kind}:");
+    for (index, component) in components.iter().enumerate() {
+        if index > 0 {
+            id.push('.');
+        }
+        for c in component.chars() {
+            match c {
+                '.' => id.push_str("%2E"),
+                '%' => id.push_str("%25"),
+                _ => id.push(c),
+            }
+        }
+    }
+    id
 }
 
 fn table_tree_item(
@@ -401,14 +386,8 @@ fn table_tree_item(
     meta: &mut HashMap<SharedString, SchemaNodeMeta>,
 ) -> TreeItem {
     let table_id: SharedString =
-        format!("table:{}.{}.{}", table.database, table.schema, table.name).into();
+        catalog_node_id("table", &[&table.database, &table.schema, &table.name]).into();
     let is_view = table.kind == NodeKind::View;
-    let table_ref = TableRef {
-        database: table.database.clone(),
-        schema: table.schema.clone(),
-        name: table.name.clone(),
-        is_view,
-    };
     let detail: Option<SharedString> = if is_view {
         None
     } else {
@@ -417,7 +396,7 @@ fn table_tree_item(
     meta.insert(
         table_id.clone(),
         SchemaNodeMeta {
-            table: Some(table_ref.clone()),
+            table: Some(table_ref(table)),
             ..SchemaNodeMeta::new(
                 if is_view {
                     SchemaNodeKind::View
@@ -429,20 +408,40 @@ fn table_tree_item(
         },
     );
 
-    let columns: Vec<TreeItem> = table
+    let columns = column_tree_items(table, meta, |column| {
+        catalog_node_id(
+            "col",
+            &[&table.database, &table.schema, &table.name, column],
+        )
+    });
+    TreeItem::new(table_id, table.name.clone()).children(columns)
+}
+
+fn table_ref(table: &TableInfo) -> TableRef {
+    TableRef {
+        database: table.database.clone(),
+        schema: table.schema.clone(),
+        name: table.name.clone(),
+        is_view: table.kind == NodeKind::View,
+    }
+}
+
+fn column_tree_items(
+    table: &TableInfo,
+    meta: &mut HashMap<SharedString, SchemaNodeMeta>,
+    column_id: impl Fn(&str) -> String,
+) -> Vec<TreeItem> {
+    let parent = table_ref(table);
+    table
         .columns
         .iter()
         .map(|column| {
-            let column_id: SharedString = format!(
-                "col:{}.{}.{}.{}",
-                table.database, table.schema, table.name, column.name
-            )
-            .into();
+            let id: SharedString = column_id(&column.name).into();
             meta.insert(
-                column_id.clone(),
+                id.clone(),
                 SchemaNodeMeta {
                     column: Some(ColumnRef {
-                        table: table_ref.clone(),
+                        table: parent.clone(),
                         name: column.name.clone(),
                         data_type: column.data_type.clone(),
                     }),
@@ -452,11 +451,9 @@ fn table_tree_item(
                     )
                 },
             );
-            TreeItem::new(column_id, column.name.clone())
+            TreeItem::new(id, column.name.clone())
         })
-        .collect();
-
-    TreeItem::new(table_id, table.name.clone()).children(columns)
+        .collect()
 }
 
 /// `items` cut down to the rows whose label contains `query`, ignoring case,
@@ -674,5 +671,19 @@ mod file_hint_tests {
     fn no_query_keeps_everything_and_no_match_keeps_nothing() {
         assert_eq!(outline(&filter_tree(catalog(), "  ")), outline(&catalog()));
         assert!(filter_tree(catalog(), "zzz").is_empty());
+    }
+}
+
+#[cfg(test)]
+mod catalog_id_tests {
+    use super::catalog_node_id;
+    #[test]
+    fn quoted_names_do_not_alias_adjacent_components() {
+        for (left, right) in [(["a.b", "c"], ["a", "b.c"]), (["a%2Eb", "c"], ["a.b", "c"])] {
+            assert_ne!(
+                catalog_node_id("col", &left),
+                catalog_node_id("col", &right)
+            );
+        }
     }
 }

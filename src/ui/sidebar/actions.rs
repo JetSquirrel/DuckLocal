@@ -192,12 +192,9 @@ impl Sidebar {
                 files
                     .iter()
                     .filter(|file| {
-                        let result = crate::history::remove_attached_file(file.id).and_then(|()| {
-                            crate::db::with_connection(|conn| {
-                                let view = crate::sql::ident(&file.view_name);
-                                conn.execute_batch(&format!("DROP VIEW IF EXISTS {view}"))?;
-                                Ok(())
-                            })
+                        let result = crate::db::with_connection(|conn| {
+                            crate::db::drop_registered_relation(conn, &file.view_name)?;
+                            crate::history::remove_attached_file(file.id)
                         });
                         result.is_ok()
                     })

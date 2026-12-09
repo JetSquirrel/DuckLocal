@@ -81,7 +81,8 @@ fn kind_of(header: &[u8]) -> FileKind {
 /// beyond the patch number, compares by what parses.
 fn release(version: &str) -> Option<(u64, u64, u64)> {
     let mut parts = version
-        .trim_start_matches('v')
+        .strip_prefix('v')
+        .unwrap_or(version)
         .split(|c: char| !c.is_ascii_digit())
         .map(|p| p.parse::<u64>().ok());
     Some((
@@ -112,10 +113,16 @@ pub fn explain_open_failure(path: &str, ours: &str, error: &str, lang: Language)
         FileKind::Duckdb {
             created_by: Some(created_by),
             ..
-        } if release(&created_by) > release(ours) && refused_for_its_version(error) => text(
-            "storage.too_new",
-            &[&created_by, ours, &literal(path), ours],
-        ),
+        } if release(&created_by)
+            .zip(release(ours))
+            .is_some_and(|(created, current)| created > current)
+            && refused_for_its_version(error) =>
+        {
+            text(
+                "storage.too_new",
+                &[&created_by, ours, &literal(path), ours],
+            )
+        }
         FileKind::Duckdb { .. } => None,
     }
 }
@@ -225,6 +232,10 @@ mod tests {
             path.to_str().unwrap().to_string()
         };
         let newer = write("ducklocal_storage_newer.duckdb", &header(69, "v1.10.0"));
+        assert_eq!(
+            explain_open_failure(&newer, "dev", TOO_NEW, Language::En),
+            None
+        );
         let message = explain_open_failure(&newer, "v1.5.5", TOO_NEW, Language::En).unwrap();
         assert!(
             message.contains("v1.10.0") && message.contains("v1.5.5"),
@@ -326,5 +337,6 @@ mod tests {
         assert!(release("v1.5.5") > release("v1.5.0"));
         assert_eq!(release("v1.5.5-dev123"), Some((1, 5, 5)));
         assert_eq!(release("garbage"), None);
+        assert_eq!(release("vvvv1.2.3"), None);
     }
 }
