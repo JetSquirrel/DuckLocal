@@ -138,6 +138,18 @@ pub fn is_cell_name(text: &str) -> bool {
         && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
+/// `name`, or `name_2`, `name_3`…: the first no cell in `taken` is called.
+pub fn free_name(name: &str, taken: &[String]) -> String {
+    let free = |candidate: &str| !taken.iter().any(|t| t == candidate);
+    if free(name) {
+        return name.to_string();
+    }
+    (2..)
+        .map(|n| format!("{name}_{n}"))
+        .find(|candidate| free(candidate))
+        .expect("some suffix is free")
+}
+
 /// Read a marker line, or `None` when `line` is not one. Past `-- %%` comes
 /// an optional title, `[kind]`, and `key=value` pairs; `name` is the one
 /// pair read, and a title is ignored, as Jupytext's own reader does.

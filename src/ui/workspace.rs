@@ -96,6 +96,50 @@ pub enum WorkspaceTab {
     Notebook(NotebookTab),
 }
 
+/// Where a destination menu sends something: an open tab, or a new document.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Destination {
+    Tab(u64),
+    New,
+}
+
+/// A menu of where to send something: each open notebook or dashboard (as
+/// `kind` says) by title, then a new one. `send` runs on the pick, with the
+/// window's workspace to send through. Without a workspace — nothing to send
+/// to — the menu stays as it came.
+pub fn destination_menu(
+    menu: PopupMenu,
+    kind: TabKind,
+    window: &Window,
+    cx: &App,
+    send: impl Fn(Entity<Workspace>, Destination, &mut Window, &mut App) + 'static,
+) -> PopupMenu {
+    let Some(workspace) = Workspace::of_window(window, cx) else {
+        return menu;
+    };
+    let send = std::rc::Rc::new(send);
+    let item = |label: SharedString, to: Destination| {
+        let send = send.clone();
+        let workspace = workspace.clone();
+        PopupMenuItem::new(label).on_click(move |_, window, cx| {
+            send(workspace.clone(), to, window, cx);
+        })
+    };
+    let tabs = workspace.read(cx).tabs_of(kind);
+    let mut menu = menu;
+    for (id, title) in &tabs {
+        menu = menu.item(item(title.clone(), Destination::Tab(*id)).icon(kind.glyph()));
+    }
+    if !tabs.is_empty() {
+        menu = menu.separator();
+    }
+    let new = match kind {
+        TabKind::Dashboard => tr("destination.new_dashboard"),
+        _ => tr("destination.new_notebook"),
+    };
+    menu.item(item(new.into(), Destination::New).icon(IconName::Plus))
+}
+
 /// Which kind a tab is, without borrowing it.
 ///
 /// The editor commands are decided from a list of these rather than from the
@@ -1023,6 +1067,136 @@ impl Workspace {
         cx.notify();
         self.focus_active_editor(window, cx);
         id
+    }
+
+    /// The workspace of the window `window` is: what a dashboard's plot or a
+    /// result's chart sends itself to, wherever it is drawn. A test window
+    /// whose root is the workspace itself answers too.
+    pub fn of_window(window: &Window, cx: &App) -> Option<Entity<Workspace>> {
+        let root = window.root::<gpui_kit::base::Root>().flatten()?;
+        let view = root.read(cx).view().clone();
+        match view.clone().downcast::<Workspace>() {
+            Ok(workspace) => Some(workspace),
+            Err(_) => view
+                .downcast::<crate::app::DuckLocalApp>()
+                .ok()
+                .map(|app| app.read(cx).workspace().clone()),
+        }
+    }
+
+    /// The open tabs of `kind`, by id and title, in strip order: where a
+    /// destination menu can send something.
+    fn tabs_of(&self, kind: TabKind) -> Vec<(u64, SharedString)> {
+        self.tabs
+            .iter()
+            .filter(|tab| tab.kind() == kind)
+            .map(|tab| (tab.id(), tab.title().clone()))
+            .collect()
+    }
+
+    /// Put `cells` at the end of a notebook — an open one, or a new one —
+    /// bring it forward, and run the first SQL cell among them, so what came
+    /// over shows what it showed where it came from.
+    pub fn send_to_notebook(
+        &mut self,
+        to: Destination,
+        cells: Vec<crate::notebook::Cell>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if cells.is_empty() {
+            return;
+        }
+        if to == Destination::New {
+            self.new_notebook(window, cx);
+        }
+        let id = match to {
+            Destination::Tab(id) => id,
+            Destination::New => match self.tabs.last() {
+                Some(tab) => tab.id(),
+                None => return,
+            },
+        };
+        let Some(ix) = self.tabs.iter().position(|tab| tab.id() == id) else {
+            return;
+        };
+        let Some(host) = self.tabs[ix].as_notebook().map(|tab| tab.host.clone()) else {
+            return;
+        };
+        self.activate(ix, window, cx);
+        host.update(cx, |notebook, cx| notebook.append_cells(cells, window, cx));
+    }
+
+    /// Add `.dash` blocks — `make(name)`, under a name built from `base` that
+    /// the dashboard has free — to an open dashboard, as an unsaved edit in
+    /// its source, or to a new `.dash` file, asked for where, and opened.
+    pub fn send_to_dashboard(
+        &mut self,
+        to: Destination,
+        base: &str,
+        make: impl FnOnce(&str) -> String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let id = match to {
+            Destination::Tab(id) => id,
+            Destination::New => {
+                // A file of its own: nothing else is named there yet.
+                let text = make(base);
+                self.new_dashboard_file(text, window, cx);
+                return;
+            }
+        };
+        let Some(ix) = self.tabs.iter().position(|tab| tab.id() == id) else {
+            return;
+        };
+        let Some(host) = self.tabs[ix].as_dashboard().map(|tab| tab.host.clone()) else {
+            return;
+        };
+        self.activate(ix, window, cx);
+        let added = host.update(cx, |dashboard, cx| {
+            dashboard.append_blocks(base, make, window, cx)
+        });
+        match added {
+            Ok(()) => {
+                window.push_notification(Notification::info(tr("notify.dash_blocks_added")), cx)
+            }
+            Err(error) => window.push_notification(Notification::error(error), cx),
+        }
+        cx.notify();
+    }
+
+    /// "New dashboard…" in a destination menu: `text` as a `.dash` file the
+    /// system picker names, then open as a tab.
+    fn new_dashboard_file(&mut self, text: String, window: &mut Window, cx: &mut Context<Self>) {
+        let rx = cx.prompt_for_new_path(
+            &crate::ui::save_database::start_directory(),
+            Some(&tr("dashboard.new.suggested_name")),
+        );
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(Ok(Some(path))) = rx.await else {
+                return;
+            };
+            let path = if crate::spec::tabs::is_spec(&path) {
+                path
+            } else {
+                path.with_extension(crate::spec::tabs::EXTENSION)
+            };
+            let written = path.clone();
+            let result = smol::unblock(move || std::fs::write(&written, text)).await;
+            this.update_in(cx, |this, window, cx| match result {
+                Ok(()) => this.open_dashboard(path, window, cx),
+                Err(e) => window.push_notification(
+                    Notification::error(trf(
+                        "dashboard.save_failed",
+                        &[&path.to_string_lossy(), &e.to_string()],
+                    )),
+                    cx,
+                ),
+            })
+            .ok();
+        })
+        .detach();
     }
 
     /// The `+` menu's "Open dashboard…": a `.dash` file, from the system
@@ -2725,5 +2899,73 @@ mod tests {
         let only_dashboards = [TabKind::Dashboard, TabKind::Dashboard];
         assert_eq!(editor_target(&only_dashboards, 0), EditorTarget::New);
         assert_eq!(editor_target(&[], 0), EditorTarget::New);
+    }
+
+    /// What "Open in a notebook" does with a dashboard plot's cells: a new
+    /// notebook is those cells, not its empty starter plus them; and sent
+    /// again, the name the notebook already has takes a suffix, which the
+    /// plot drawing it follows.
+    #[gpui_kit::test]
+    fn cells_sent_to_a_notebook_land_at_its_end_under_free_names(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use crate::notebook::{Cell, CellKind};
+        use gpui_kit::component::{Theme, ThemeMode};
+        use gpui_kit::{AppContext, WindowOptions};
+
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::ui::init(cx);
+            Theme::change(ThemeMode::Light, None, cx);
+        });
+        let (window, workspace) = cx
+            .update(|cx| {
+                gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+                    let state = cx.new(crate::state::AppState::new);
+                    cx.new(|cx| super::Workspace::new(state, window, cx))
+                })
+            })
+            .expect("open test window");
+        cx.update_window(window, |_, window, cx| {
+            let found = super::Workspace::of_window(window, cx).expect("the window's workspace");
+            assert_eq!(found, workspace);
+            let cells = || {
+                vec![
+                    Cell {
+                        kind: CellKind::Sql,
+                        source: "SELECT 1 AS n".into(),
+                        name: Some("monthly".into()),
+                    },
+                    Cell {
+                        kind: CellKind::Plot,
+                        source: "data = monthly\ntype = \"bar\"\nx = n".into(),
+                        name: None,
+                    },
+                ]
+            };
+            workspace.update(cx, |workspace, cx| {
+                workspace.send_to_notebook(super::Destination::New, cells(), window, cx)
+            });
+            let notebook = |cx: &gpui_kit::App| {
+                let tab = workspace.read(cx).tabs.last().unwrap();
+                tab.as_notebook().expect("a notebook in front").host.clone()
+            };
+            let doc = notebook(cx).read(cx).document(cx);
+            assert_eq!(doc.cells, cells());
+
+            let id = workspace.read(cx).tabs.last().unwrap().id();
+            workspace.update(cx, |workspace, cx| {
+                workspace.send_to_notebook(super::Destination::Tab(id), cells(), window, cx)
+            });
+            let doc = notebook(cx).read(cx).document(cx);
+            assert_eq!(doc.cells.len(), 4);
+            assert_eq!(doc.cells[2].name.as_deref(), Some("monthly_2"));
+            assert!(
+                doc.cells[3].source.starts_with("data = monthly_2\n"),
+                "{}",
+                doc.cells[3].source
+            );
+        })
+        .unwrap();
     }
 }

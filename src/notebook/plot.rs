@@ -157,9 +157,109 @@ pub(crate) fn dash_starter(sql: Option<&str>, columns: &[(String, bool)]) -> Str
     )
 }
 
+/// A dashboard's plot block as a plot cell drawing the SQL cell `data`: its
+/// attributes as written, less what only a dashboard has — `query`, which
+/// `data` stands for, and `width`, a grid's. A plot left untitled takes
+/// `title`, the name the dashboard showed it under: a cell has no name to
+/// fall back on. `None` when `block` does not read as one block.
+pub(crate) fn from_dash_block(block: &str, data: &str, title: &str) -> Option<String> {
+    let file = model::parse(block).ok()?;
+    let parsed = file.blocks.first()?;
+    // Where the block's closing brace sits: the last on its line.
+    let close = {
+        let line_start = block
+            .split_inclusive('\n')
+            .take(parsed.end_line.saturating_sub(1))
+            .map(str::len)
+            .sum::<usize>();
+        let line_end = block[line_start..]
+            .find('\n')
+            .map_or(block.len(), |n| line_start + n);
+        block[line_start..line_end].rfind('}')? + line_start
+    };
+    let starts: Vec<usize> = parsed.attrs.iter().map(|attr| attr.name_span.0).collect();
+    let mut lines = vec![format!("data = {data}")];
+    for (ix, attr) in parsed.attrs.iter().enumerate() {
+        if matches!(attr.name.as_str(), "query" | "width") {
+            continue;
+        }
+        let end = starts.get(ix + 1).copied().unwrap_or(close);
+        lines.push(block.get(attr.name_span.0..end)?.trim_end().to_string());
+    }
+    if !parsed.attrs.iter().any(|attr| attr.name == "title") {
+        lines.push(format!(
+            "title = {}",
+            crate::ui::encoding::dash_string(title)
+        ));
+    }
+    Some(lines.join("\n"))
+}
+
+/// A plot cell's text with its `data` line naming the cell's new name, when
+/// the cell it drew was given another in `renamed` (old, new) on its way in.
+pub(crate) fn redirect(source: &str, renamed: &[(String, String)]) -> String {
+    source
+        .lines()
+        .map(|line| match line.split_once('=') {
+            Some((key, value)) if key.trim() == "data" => {
+                let value = value.trim().trim_matches('"');
+                let value = value.strip_prefix("query.").unwrap_or(value);
+                match renamed.iter().find(|(old, _)| old == value) {
+                    Some((_, new)) => format!("data = {new}"),
+                    None => line.to_string(),
+                }
+            }
+            _ => line.to_string(),
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_renamed_cell_takes_its_plots_data_along() {
+        let renamed = [("monthly".to_string(), "monthly_2".to_string())];
+        assert_eq!(
+            redirect("data = monthly\ntype = \"bar\"", &renamed),
+            "data = monthly_2\ntype = \"bar\""
+        );
+        assert_eq!(
+            redirect("data = other\nx = a", &renamed),
+            "data = other\nx = a"
+        );
+        assert_eq!(
+            crate::notebook::free_name("monthly", &["monthly".into(), "monthly_2".into()]),
+            "monthly_3"
+        );
+    }
+
+    #[test]
+    fn a_dash_plot_becomes_a_cell_drawing_the_sql_cell_named() {
+        let block = "plot \"by_month\" {\n  type  = \"line\"\n  query = query.monthly\n  \
+                     x     = month\n  y     = revenue\n  width = 6\n}\n\n# trailing\n";
+        let cell = from_dash_block(block, "monthly", "by_month").unwrap();
+        assert_eq!(
+            cell,
+            "data = monthly\ntype  = \"line\"\nx     = month\ny     = revenue\ntitle = \"by_month\""
+        );
+        let read = read(&cell, 1);
+        assert_eq!(read.data.as_deref(), Some("monthly"));
+        let plot = read.plot.unwrap();
+        assert_eq!((plot.kind.as_str(), plot.x.as_str()), ("line", "month"));
+        assert_eq!(plot.title.as_deref(), Some("by_month"));
+    }
+
+    #[test]
+    fn a_titled_plot_keeps_its_title_and_its_text_runs_over_lines() {
+        let block = "plot \"a\" { type = \"text\"\n  title = \"Notes\"\n  text = <<EOT\n    one\n    two\n    EOT\n}";
+        let cell = from_dash_block(block, "q", "a").unwrap();
+        assert!(!cell.contains("title = \"a\""), "{cell}");
+        assert!(cell.contains("one\n    two"), "{cell}");
+        assert!(read(&cell, 1).plot.is_ok(), "{cell}");
+    }
 
     #[test]
     fn a_plot_cell_reads_as_a_dash_plot_with_its_data() {

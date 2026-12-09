@@ -86,6 +86,10 @@ pub struct DuckLocalApp {
 }
 
 impl DuckLocalApp {
+    pub fn workspace(&self) -> &Entity<Workspace> {
+        &self.workspace
+    }
+
     /// `paths` are the command-line arguments: data files, folders, patterns,
     /// a database file to open instead of the in-memory connection, or a
     /// `.dash` spec to open as a tab.

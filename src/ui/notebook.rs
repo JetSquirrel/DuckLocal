@@ -222,7 +222,7 @@ impl Notebook {
         self.load_error.is_some()
     }
 
-    fn document(&self, cx: &App) -> Document {
+    pub(crate) fn document(&self, cx: &App) -> Document {
         Document {
             cells: self
                 .cells
@@ -461,6 +461,60 @@ impl Notebook {
             self.selected = Some(id);
         } else {
             self.focus_cell(id, window, cx);
+        }
+        cx.notify();
+    }
+
+    /// Put `cells` at the end, from somewhere else — a dashboard's plot —
+    /// and run the first SQL cell among them, so its plot draws. A name one
+    /// of them carries that a cell here already has takes a suffix, and the
+    /// plots among them that drew it follow. A notebook that is still its
+    /// one empty starting cell is replaced rather than added to.
+    pub fn append_cells(&mut self, cells: Vec<Cell>, window: &mut Window, cx: &mut Context<Self>) {
+        if cells.is_empty() || self.load_error.is_some() {
+            return;
+        }
+        let blank = self.cells.len() == 1
+            && self.cells[0].kind == CellKind::Sql
+            && self.cells[0].editor.read(cx).value().trim().is_empty();
+        if blank {
+            self.cells.clear();
+            self.queue.clear();
+        }
+        let mut taken: Vec<String> = self.cells.iter().filter_map(|c| c.name.clone()).collect();
+        let mut renamed: Vec<(String, String)> = Vec::new();
+        let mut first = None;
+        let mut first_sql = None;
+        for cell in cells {
+            let name = cell.name.map(|name| {
+                let free = crate::notebook::free_name(&name, &taken);
+                if free != name {
+                    renamed.push((name, free.clone()));
+                }
+                taken.push(free.clone());
+                free
+            });
+            let source = match cell.kind {
+                CellKind::Plot => crate::notebook::plot::redirect(&cell.source, &renamed),
+                _ => cell.source,
+            };
+            let mut view = self.new_cell(cell.kind, &source, window, cx);
+            view.name = name;
+            view.editing = false;
+            first.get_or_insert(view.id);
+            if cell.kind == CellKind::Sql {
+                first_sql.get_or_insert(view.id);
+            }
+            self.cells.push(view);
+        }
+        if let Some(id) = first {
+            self.selected = Some(id);
+            if let Some(ix) = self.index_of(id) {
+                self.scroll.scroll_to_item(ix);
+            }
+        }
+        if let Some(id) = first_sql {
+            self.run_cell(id, window, cx);
         }
         cx.notify();
     }
