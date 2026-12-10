@@ -28,6 +28,10 @@
 //!   is picked (a bar's `x` when left out; a table must name one); a query
 //!   reads it as `$name`, a predicate (see `filter.rs`); on a bar,
 //!   `multiple = true` lets clicks collect several values;
+//! * a `filter` block may instead take a `type` — `"time"`, `"string"` or
+//!   `"number"` — and a `column`, and is typed into a box above the plots as
+//!   a Malloy filter expression (`last 30 days`, `web%, -test`, `>= 10`),
+//!   starting at its optional `default` (see `expression.rs`);
 //! * one optional `dashboard` block holds settings for the whole file:
 //!   `timezone`, the zone every `TIMESTAMPTZ` is shown in (see `zone.rs`);
 //! * `query = query.latency` names a query block that exists;
@@ -210,12 +214,16 @@ pub(crate) enum Note {
     Column(String),
 }
 
-/// A value a click on one plot picks, for the queries that read `$name`.
+/// A value a click on one plot picks, or a person types, for the queries
+/// that read `$name`.
 #[derive(Debug, Clone)]
 pub(crate) struct Filter {
     pub name: String,
-    /// The plot block the value is picked on.
+    /// The plot block the value is picked on; empty for a typed filter.
     pub plot: String,
+    /// What a typed filter compares and starts at; `None` for one picked on
+    /// a plot.
+    pub typed: Option<Typed>,
     /// The column picked and compared: as written, or the bar's `x`. Empty
     /// only while the file has diagnostics.
     pub column: String,
@@ -226,6 +234,15 @@ pub(crate) struct Filter {
     pub col: usize,
     pub span: (usize, usize),
     pub name_span: (usize, usize),
+}
+
+/// A filter a person types into a box above the plots, read as a Malloy
+/// filter expression (see `expression.rs`).
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Typed {
+    pub kind: super::expression::Kind,
+    /// The text in force until someone types another; shown to parse.
+    pub default: Option<String>,
 }
 
 impl Spec {
@@ -743,6 +760,8 @@ fn filter(block: &Block, diagnostics: &mut Vec<Diagnostic>) -> Filter {
     let mut plot = None;
     let mut column_name = None;
     let mut multiple = false;
+    let mut kind = None;
+    let mut default = None;
     let mut seen: HashSet<&str> = HashSet::new();
     for attr in &block.attrs {
         if !seen.insert(attr.name.as_str()) {
@@ -770,24 +789,110 @@ fn filter(block: &Block, diagnostics: &mut Vec<Diagnostic>) -> Filter {
                 Value::Bool(flag) => multiple = flag,
                 _ => diagnostics.push(Diagnostic::at_attr(attr, "multiple is true or false")),
             },
+            "type" => match &attr.value {
+                Value::Str(name) => match super::expression::Kind::parse(name) {
+                    Some(parsed) => kind = Some(parsed),
+                    None => diagnostics.push(Diagnostic::at_attr(
+                        attr,
+                        format!(
+                            "A typed filter's type is {}; not {name:?}{}",
+                            super::expression::KINDS.join(", "),
+                            did_you_mean(name, super::expression::KINDS.iter().copied())
+                        ),
+                    )),
+                },
+                _ => diagnostics.push(Diagnostic::at_attr(
+                    attr,
+                    format!(
+                        "type is a string: {}",
+                        super::expression::KINDS.join(", ")
+                    ),
+                )),
+            },
+            "default" => match &attr.value {
+                Value::Str(text) => default = Some((text.clone(), attr)),
+                _ => diagnostics.push(Diagnostic::at_attr(
+                    attr,
+                    "default is a string: the filter as a person would type it, default = \"last 30 days\"",
+                )),
+            },
             other => diagnostics.push(Diagnostic::at_attr(
                 attr,
                 format!(
-                    "A filter block holds plot, column and multiple; unknown attribute: {other}{}",
-                    did_you_mean(other, ["plot", "column", "multiple"])
+                    "A filter block holds plot, column and multiple, or type, column and default; unknown attribute: {other}{}",
+                    did_you_mean(other, ["plot", "column", "multiple", "type", "default"])
                 ),
             )),
         }
     }
-    if !seen.contains("plot") {
-        diagnostics.push(Diagnostic::at_block(
+    let typed_filter = seen.contains("type");
+    // Picked on a plot, or typed: the two read their value from different
+    // places, so a filter is one or the other.
+    match (seen.contains("plot"), typed_filter) {
+        (false, false) => diagnostics.push(Diagnostic::at_block(
             block,
-            format!("filter block {:?} requires plot", block.name),
+            format!(
+                "filter block {:?} requires plot (a click on it picks the value) or type (a person types it)",
+                block.name
+            ),
+        )),
+        (true, true) => diagnostics.push(Diagnostic::at_block_attr(
+            block,
+            "type",
+            format!(
+                "filter {:?} is picked on a plot or typed, not both: keep plot or type",
+                block.name
+            ),
+        )),
+        _ => {}
+    }
+    if typed_filter {
+        if !seen.contains("column") {
+            diagnostics.push(Diagnostic::at_block(
+                block,
+                format!(
+                    "filter {:?} is typed: name the column it compares, column = some_column",
+                    block.name
+                ),
+            ));
+        }
+        if seen.contains("multiple") {
+            diagnostics.push(Diagnostic::at_block_attr(
+                block,
+                "multiple",
+                format!(
+                    "filter {:?} is typed, and multiple is for clicks; type several values separated by commas",
+                    block.name
+                ),
+            ));
+        }
+    } else if seen.contains("default") {
+        diagnostics.push(Diagnostic::at_block_attr(
+            block,
+            "default",
+            format!(
+                "filter {:?}: default is what a typed filter starts at; give it a type",
+                block.name
+            ),
         ));
+    }
+    // A default that does not parse would fail every query that reads it on
+    // open: said here, with its line.
+    if let (Some(kind), Some((text, attr))) = (kind, &default) {
+        if let Err(message) = super::expression::check(kind, text) {
+            diagnostics.push(Diagnostic::at_attr(
+                attr,
+                format!("filter {:?}: default {message}", block.name),
+            ));
+        }
     }
     Filter {
         name: block.name.clone(),
         plot: plot.unwrap_or_default(),
+        typed: kind.map(|kind| Typed {
+            kind,
+            default: default.map(|(text, _)| text),
+        }),
         column: column_name.unwrap_or_default(),
         multiple,
         line: block.line,
@@ -1898,6 +2003,85 @@ filter "picked" {
             messages.iter().any(|m| m.contains("letters, digits")),
             "{messages:?}"
         );
+    }
+
+    const TYPED: &str = r#"
+query "q" { sql = "SELECT day, n FROM t WHERE $period" }
+plot "p" { type = "line" query = query.q x = day y = n }
+filter "period" {
+  type    = "time"
+  column  = day
+  default = "last 30 days"
+}
+"#;
+
+    #[test]
+    fn a_typed_filter_reads_its_type_column_and_default() {
+        let spec = validate_ok(TYPED);
+        let filter = &spec.filters[0];
+        assert_eq!(filter.plot, "");
+        assert_eq!(filter.column, "day");
+        assert_eq!(
+            filter.typed,
+            Some(Typed {
+                kind: super::super::expression::Kind::Time,
+                default: Some("last 30 days".into()),
+            })
+        );
+        // No default: the box starts empty, and `$period` is TRUE.
+        let spec = validate_ok(&TYPED.replace("  default = \"last 30 days\"\n", ""));
+        assert_eq!(spec.filters[0].typed.as_ref().unwrap().default, None);
+    }
+
+    #[test]
+    fn typed_filter_mistakes_are_named() {
+        let messages = |source: &str| -> Vec<String> {
+            validate_err(source)
+                .into_iter()
+                .map(|d| d.message)
+                .collect()
+        };
+        let cases = [
+            (
+                TYPED.replace("\"time\"", "\"tiem\""),
+                "did you mean \"time\"",
+            ),
+            (
+                TYPED.replace("last 30 days", "last fortnight"),
+                "default \"last fortnight\"",
+            ),
+            (
+                TYPED.replace("  column  = day\n", ""),
+                "name the column it compares",
+            ),
+            (
+                TYPED.replace("  type    = \"time\"\n", ""),
+                "default is what a typed filter starts at",
+            ),
+            (
+                TYPED.replace("  column  = day\n", "  column  = day\n  plot = plot.p\n"),
+                "picked on a plot or typed, not both",
+            ),
+            (
+                TYPED.replace("  column  = day\n", "  column  = day\n  multiple = true\n"),
+                "multiple is for clicks",
+            ),
+            (
+                TYPED
+                    .replace("  type    = \"time\"\n", "")
+                    .replace("  default = \"last 30 days\"\n", ""),
+                "requires plot (a click on it picks the value) or type",
+            ),
+        ];
+        for (source, expected) in cases {
+            let found = messages(&source);
+            assert!(
+                found
+                    .iter()
+                    .any(|m| m.to_lowercase().contains(&expected.to_lowercase())),
+                "{expected}: {found:?}"
+            );
+        }
     }
 
     #[test]

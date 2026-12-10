@@ -1,4 +1,6 @@
 //! `filter` blocks: a click on one plot narrows the queries of the others.
+//! A filter with a `type` is typed instead (see `expression.rs`), and its
+//! text stands for its `$name` the same way.
 //!
 //! ```text
 //! filter "channel" {
@@ -37,6 +39,9 @@
 
 use std::collections::HashMap;
 use std::ops::Range;
+
+use super::expression::{self, Clock};
+use super::model::{Query, Spec};
 
 /// One `$name` in a query's SQL.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -125,15 +130,15 @@ pub(crate) fn placeholders(sql: &str) -> Vec<Placeholder> {
     found
 }
 
-/// `sql` with each `$name` replaced: by the picked value's predicate when
-/// `picks` has one for that name, by `TRUE` when it does not.
-pub(crate) fn apply(sql: &str, picks: &HashMap<String, Pick>) -> String {
+/// `sql` with each `$name` replaced: by its predicate when `predicates` has
+/// one for that name, by `TRUE` when it does not.
+pub(crate) fn apply(sql: &str, predicates: &HashMap<String, String>) -> String {
     let mut out = String::with_capacity(sql.len());
     let mut last = 0;
     for placeholder in placeholders(sql) {
         out.push_str(&sql[last..placeholder.range.start]);
-        match picks.get(&placeholder.name) {
-            Some(pick) => out.push_str(&pick.predicate()),
+        match predicates.get(&placeholder.name) {
+            Some(predicate) => out.push_str(predicate),
             None => out.push_str("TRUE"),
         }
         last = placeholder.range.end;
@@ -143,9 +148,54 @@ pub(crate) fn apply(sql: &str, picks: &HashMap<String, Pick>) -> String {
 }
 
 /// `sql` as it runs with nothing picked: every placeholder `TRUE`. What the
-/// read-only check and `check` judge.
+/// read-only check judges.
 pub(crate) fn neutral(sql: &str) -> String {
     apply(sql, &HashMap::new())
+}
+
+/// What each filter `query` reads stands for, by name: a pick's predicate —
+/// except a filter picked on a plot this very query draws, which would
+/// otherwise narrow the plot down to the one value just clicked — or a typed
+/// filter's text, as `typed` has it or else its `default`, read at `clock`.
+/// A filter with neither is left out, and reads `TRUE`.
+///
+/// Typed text is read here, when the query runs, not when it was typed: a
+/// run after midnight reads "today" as the new day.
+pub(crate) fn predicates_for(
+    spec: &Spec,
+    query: &Query,
+    picks: &HashMap<String, Pick>,
+    typed: &HashMap<String, String>,
+    clock: &Clock,
+) -> HashMap<String, String> {
+    spec.filters_of(query)
+        .into_iter()
+        .filter_map(|filter| {
+            let predicate = match &filter.typed {
+                Some(kind) => {
+                    let text = typed.get(&filter.name).or(kind.default.as_ref())?;
+                    // Text is shown to parse before it is kept, and a default
+                    // when the file is read; one that does not filters nothing.
+                    expression::predicate(kind.kind, &filter.column, text, clock).ok()?
+                }
+                None => {
+                    let picking = spec.plots.iter().find(|plot| plot.name == filter.plot);
+                    if picking.is_some_and(|plot| plot.query == query.name) {
+                        return None;
+                    }
+                    let pick = picks.get(&filter.name)?;
+                    // The column is the spec's as it stands, not as it was
+                    // clicked.
+                    Pick {
+                        column: filter.column.clone(),
+                        values: pick.values.clone(),
+                    }
+                    .predicate()
+                }
+            };
+            Some((filter.name.clone(), predicate))
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -203,8 +253,12 @@ mod tests {
                 values: vec![None],
             },
         );
+        let predicates = picks
+            .iter()
+            .map(|(name, pick)| (name.clone(), pick.predicate()))
+            .collect();
         assert_eq!(
-            apply(sql, &picks),
+            apply(sql, &predicates),
             "FROM t WHERE (\"Sales \"\"Channel\"\"\" = 'it''s') \
              AND (\"day\" IS NULL)"
         );
