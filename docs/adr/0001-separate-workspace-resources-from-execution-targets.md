@@ -74,7 +74,7 @@ Details this ADR has not checked against AWS documentation are listed at the end
 
 ## Module layout
 
-The source is arranged in the four layers this ADR describes. Each layer uses only the layers below it and the shared modules at `src/*.rs` (i18n, SQL lexing, assets).
+The source is arranged in the four layers this ADR describes. Each layer uses only the layers below it and the shared modules at `src/*.rs` (i18n, SQL lexing, command-line arguments, text helpers, assets).
 
 | Layer | Folder | Holds |
 |---|---|---|
@@ -86,8 +86,8 @@ The source is arranged in the four layers this ADR describes. Each layer uses on
 `tests/layers.rs` enforces the rule. The crossings that exist today are listed there, each with its reason, and the list can only shrink:
 
 - settings live in the history store, which sits in the workspace layer, yet `i18n` and `extensions` use them;
-- `--restricted` parses its flags with the CLI's types;
-- the semantic module holds its own CLI commands and its dashboard checks.
+- `ducklocal metrics query` runs and writes its result with the CLI's `execute` and `write_result`;
+- the semantic module checks dashboards against the model with the dashboard parser, and finds the model through the project manifest.
 
 Execution providers (phase B) belong in `src/compute`, and dataset bindings (phase D) belong in `src/context/catalog`.
 
@@ -95,9 +95,11 @@ Execution providers (phase B) belong in `src/compute`, and dataset bindings (pha
 
 Each phase ships on its own and is useful without the ones after it.
 
-- **A: Name the execution location.**
-  - Add `execution: {"target": "local"}` to run-record entries and to results in `open --state`.
-  - Where `reach` is `remote`, the results panel says "Storage: S3 · Compute: this machine".
+- **A: Name the execution location.** Done.
+  - `compute::execution` is the one place that says where a query ran: `{"target": "local", "engine": "duckdb", "version": …}`.
+  - Whatever runs the query sets it (`ScriptOutcome`, `CliResult`, the CLI notebook run beside its connection), and the results panel, the run record and `open --state` take it from there. A notebook cell's cached result has none, because the cache keeps rows only.
+  - The record appears in run-record entries, in results in `open --state`, and in `ducklocal query`'s JSON.
+  - Where `reach` is `remote`, the results panel says "Data: S3 · Compute: this machine". Its tooltip notes that an attached remote database may run part of the query itself.
   - No new dependencies. This only makes the existing model explicit.
 - **B: Provider interface and an experimental Athena provider.**
   - Add a small `ExecutionProvider` trait: capabilities, run, cancel, stats.

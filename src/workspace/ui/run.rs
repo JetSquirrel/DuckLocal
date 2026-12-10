@@ -95,12 +95,70 @@ pub(crate) fn execute_searching(search_path: Option<&str>, sql: &str) -> Execute
             outcome: Some(Err(e)),
         }]),
         search_path: None,
+        // It was to run on the embedded DuckDB, and failed there.
+        execution: crate::compute::execution::Execution::local(),
     });
     Executed {
         script,
         history,
         catalog,
     }
+}
+
+/// Where `sql` read its data, for the results panel to say beside the row
+/// count: `None` when nothing it names is remote, or when that cannot be
+/// told from the SQL. Where it was computed is the run's `execution`.
+pub fn placement(
+    state: &Entity<AppState>,
+    sql: &str,
+    cx: &App,
+) -> Option<crate::workspace::ui::results::Placement> {
+    // Asked right after the run, so the connection is free; when it is not,
+    // a qualified name reads as unknown rather than wait.
+    let databases =
+        crate::compute::db::try_with_connection(crate::context::catalog::connections::databases_of)
+            .and_then(Result::ok);
+    placement_of(&state.read(cx).reach(sql, databases.as_deref()))
+}
+
+/// A `reach` (`context::catalog::connections`) as the panel shows it: what
+/// holds the data, named by kind for an address and by name for an attached
+/// database.
+fn placement_of(reach: &serde_json::Value) -> Option<crate::workspace::ui::results::Placement> {
+    if reach["reach"] != "remote" {
+        return None;
+    }
+    let mut data: Vec<String> = Vec::new();
+    let mut remote_database = false;
+    for source in reach["remote_sources"].as_array().into_iter().flatten() {
+        let Some(source) = source.as_str() else {
+            continue;
+        };
+        let label = match source
+            .split_once("://")
+            .map(|(scheme, _)| scheme.to_lowercase())
+        {
+            Some(scheme) => match scheme.as_str() {
+                "s3" | "s3a" | "s3n" => "S3".to_string(),
+                "http" | "https" => "HTTP".to_string(),
+                "gs" | "gcs" => "GCS".to_string(),
+                "az" | "azure" | "abfss" => "Azure".to_string(),
+                "r2" => "R2".to_string(),
+                other => other.to_string(),
+            },
+            None => {
+                remote_database = true;
+                source.to_string()
+            }
+        };
+        if !data.contains(&label) {
+            data.push(label);
+        }
+    }
+    (!data.is_empty()).then_some(crate::workspace::ui::results::Placement {
+        data,
+        remote_database,
+    })
 }
 
 impl Executed {
@@ -250,5 +308,37 @@ pub(crate) fn remove_enter_newline(
             editor.set_selected_range(range, cx);
             editor.replace("", window, cx);
         });
+    }
+}
+
+#[cfg(test)]
+mod placement_tests {
+    use super::placement_of;
+    use serde_json::json;
+
+    #[test]
+    fn remote_data_is_named_by_what_holds_it() {
+        let reach = json!({
+            "reach": "remote",
+            "remote_sources": ["s3://logs/a.parquet", "s3://logs/b.parquet", "https://x/y.csv", "md"],
+        });
+        let placement = placement_of(&reach).unwrap();
+        assert_eq!(placement.data, ["S3", "HTTP", "md"]);
+        assert!(placement.remote_database);
+
+        let s3_only = json!({"reach": "remote", "remote_sources": ["s3://logs/a.parquet"]});
+        assert!(!placement_of(&s3_only).unwrap().remote_database);
+    }
+
+    #[test]
+    fn local_or_unknown_data_says_nothing() {
+        assert_eq!(
+            placement_of(&json!({"reach": "local", "remote_sources": []})),
+            None
+        );
+        assert_eq!(
+            placement_of(&json!({"reach": "unknown", "remote_sources": []})),
+            None
+        );
     }
 }

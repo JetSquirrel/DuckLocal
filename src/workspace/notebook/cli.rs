@@ -467,6 +467,8 @@ fn run_cells(args: &[OsString]) -> Result<(String, i32), CliError> {
 
     let policy = options.limits.policy()?;
     let conn = crate::workspace::cli::open(options.database.clone(), options.read_write)?;
+    // Every cell runs on `conn`, the embedded DuckDB: said once, here.
+    let execution = crate::compute::execution::Execution::local();
     // Paths in the SQL start from the notebook's folder, as in the window.
     let base = file.parent().unwrap_or(Path::new(""));
     if let Some(search_path) = crate::workspace::spec::source::search_path(base) {
@@ -532,6 +534,7 @@ fn run_cells(args: &[OsString]) -> Result<(String, i32), CliError> {
                 policy.is_some(),
                 options.database.as_deref(),
                 "cli",
+                &execution,
             );
             run.entry["origin"] = json!(origin);
             record.push(run);

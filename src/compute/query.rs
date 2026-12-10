@@ -49,6 +49,8 @@ pub struct CliResult {
     pub total_rows: usize,
     pub total_rows_exact: bool,
     pub elapsed_ms: u128,
+    /// Where it ran.
+    pub execution: crate::compute::execution::Execution,
 }
 
 #[hotpath::measure]
@@ -117,6 +119,7 @@ pub fn run_cli_of(conn: &Connection, sql: &str, limit: usize) -> Result<CliResul
         total_rows,
         total_rows_exact,
         elapsed_ms: started.elapsed().as_millis(),
+        execution: crate::compute::execution::Execution::local(),
     })
 }
 
@@ -2317,6 +2320,7 @@ mod tests {
             rows,
             truncated,
             elapsed_ms: 1,
+            execution: crate::compute::execution::Execution::local(),
         }
     }
 

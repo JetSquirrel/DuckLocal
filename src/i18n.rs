@@ -1087,6 +1087,28 @@ static STRINGS: &[(&str, &str, &str)] = &[
         "showing the last result, not run again",
     ),
     (
+        "results.placement",
+        "数据：{} · 计算：{}",
+        "Data: {} · Compute: {}",
+    ),
+    ("results.compute.local", "本机", "this machine"),
+    ("results.placement.data", "数据：{}", "Data: {}"),
+    (
+        "results.placement.tooltip",
+        "查询在本机的 DuckDB 上执行，数据从 {} 经网络读到本机。",
+        "The query ran on this machine's DuckDB, reading its data from {} over the network.",
+    ),
+    (
+        "results.placement.tooltip.cached",
+        "这是缓存的结果，没有重新运行；运行时数据从 {} 经网络读取。",
+        "A cached result, not run again; running it reads its data from {} over the network.",
+    ),
+    (
+        "results.placement.remote_database",
+        "已挂载的远程数据库可能自己执行其中一部分。",
+        "An attached remote database may run part of it itself.",
+    ),
+    (
         "chart.notice.rows_averaged",
         "{} 行只有 {} 个不同的 {}，同值的行已取均值",
         "{} rows hold {} distinct values of {}; rows sharing one are averaged",

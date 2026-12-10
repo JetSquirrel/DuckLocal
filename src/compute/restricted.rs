@@ -22,8 +22,8 @@ use std::time::Duration;
 use duckdb::Connection;
 use serde_json::{json, Value};
 
+use crate::args::{Arg, CliError};
 use crate::sql::literal;
-use crate::workspace::cli::{Arg, CliError};
 
 pub(crate) const DEFAULT_TIMEOUT_SECONDS: u64 = 60;
 pub(crate) const DEFAULT_MEMORY_LIMIT: &str = "2GB";

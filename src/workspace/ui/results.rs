@@ -663,8 +663,26 @@ impl TableDelegate for ResultTableDelegate {
     }
 }
 
+/// Where a result's data came from, when that was not this machine, and
+/// where it was computed. The panel says so beside the row count.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Placement {
+    /// What holds the data, one label each: `S3`, `HTTP`, or an attached
+    /// remote database's name.
+    pub data: Vec<String>,
+    /// An attached remote database is among them, and its extension may run
+    /// part of the query there.
+    pub remote_database: bool,
+}
+
 pub struct ResultsPanel {
     view: ResultView,
+    /// Where the result shown ran, as the run said; `None` while a query
+    /// runs and for a result that did not run here (a notebook's cache).
+    execution: Option<crate::compute::execution::Execution>,
+    /// Set by whoever ran the query, after it ran; `None` for data on this
+    /// machine, and while a query runs.
+    placement: Option<Placement>,
     tab: ResultsTab,
     table: Entity<TableState<ResultTableDelegate>>,
     /// SQL that produced the current row set, kept for export.
@@ -766,6 +784,9 @@ impl ResultsPanel {
         if let Some(sql) = &self.rows_sql {
             summary["sql"] = json!(sql);
         }
+        if let Some(execution) = &self.execution {
+            summary["execution"] = execution.describe();
+        }
         if let Some(dash) = self.chart_dash() {
             summary["chart"] = json!({
                 "type": dash.kind,
@@ -800,6 +821,8 @@ impl ResultsPanel {
             overview: cx.new(|_| ColumnOverviewPanel::new()),
             table,
             rows_sql: None,
+            execution: None,
+            placement: None,
             chart_data: None,
             chart_kind: ChartKind::default(),
             chart_request: 0,
@@ -851,12 +874,29 @@ impl ResultsPanel {
 
     pub fn set_running(&mut self, cx: &mut Context<Self>) {
         self.primary = None;
+        self.execution = None;
+        self.placement = None;
         self.view = ResultView::Running;
         // The query about to run waits for the window's connection: let go of
         // it now rather than after the batch in flight.
         self.overview.update(cx, |overview, cx| overview.clear(cx));
         self.script.clear();
         cx.notify();
+    }
+
+    /// Where the result now shown ran (`None` when it did not run here) and
+    /// where it read its data.
+    pub fn set_provenance(
+        &mut self,
+        execution: Option<crate::compute::execution::Execution>,
+        placement: Option<Placement>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.execution != execution || self.placement != placement {
+            self.execution = execution;
+            self.placement = placement;
+            cx.notify();
+        }
     }
 
     pub fn set_outcome(
@@ -1423,6 +1463,38 @@ impl ResultsPanel {
                 h_flex()
                     .gap_3()
                     .items_center()
+                    .when_some(self.placement.clone(), |this, placement| {
+                        use crate::compute::execution::Target;
+                        let data = placement.data.join(", ");
+                        let (label, mut tip) = match self.execution.as_ref().map(|e| e.target) {
+                            Some(Target::Local) => (
+                                trf("results.placement", &[&data, tr("results.compute.local")]),
+                                trf("results.placement.tooltip", &[&data]),
+                            ),
+                            // Not run here: say where its data is, and no more.
+                            None => (
+                                trf("results.placement.data", &[&data]),
+                                trf("results.placement.tooltip.cached", &[&data]),
+                            ),
+                        };
+                        if placement.remote_database {
+                            tip.push(' ');
+                            tip.push_str(tr("results.placement.remote_database"));
+                        }
+                        this.child(
+                            div()
+                                .id("results-placement")
+                                .role(Role::Status)
+                                .aria_label(label.clone())
+                                .text_xs()
+                                .text_color(cx.theme().muted_foreground)
+                                .child(label)
+                                .tooltip(move |window, cx| {
+                                    gpui_kit::component::tooltip::Tooltip::new(tip.clone())
+                                        .build(window, cx)
+                                }),
+                        )
+                    })
                     .when_some(summary, |this, summary| {
                         this.child(
                             div()

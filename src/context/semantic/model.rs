@@ -458,12 +458,7 @@ pub(crate) fn closest<'a>(
 ) -> Option<&'a str> {
     let name = name.to_lowercase();
     candidates
-        .map(|c| {
-            (
-                crate::workspace::cli::edit_distance(&name, &c.to_lowercase()),
-                c,
-            )
-        })
+        .map(|c| (crate::text::edit_distance(&name, &c.to_lowercase()), c))
         .filter(|(distance, c)| *distance <= (c.len() / 3).max(2))
         .min_by_key(|(distance, _)| *distance)
         .map(|(_, c)| c)

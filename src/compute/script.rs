@@ -200,6 +200,8 @@ pub struct ScriptOutcome {
     /// Read after the script ran, so a `USE` in it is reflected; `None` when
     /// the connection could not say.
     pub search_path: Option<SearchPath>,
+    /// Where it ran, decided by whoever ran it, never filled in afterwards.
+    pub execution: crate::compute::execution::Execution,
 }
 
 impl ScriptOutcome {
@@ -282,6 +284,8 @@ pub fn run_of(conn: &Connection, script: &str) -> ScriptOutcome {
     ScriptOutcome {
         steps,
         search_path: search_path_of(conn),
+        // `conn` is the embedded DuckDB.
+        execution: crate::compute::execution::Execution::local(),
     }
 }
 

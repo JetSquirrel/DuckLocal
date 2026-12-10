@@ -9,6 +9,7 @@ mod storage;
 mod workspace;
 
 // Shared by every layer.
+mod args;
 mod assets;
 #[cfg(test)]
 mod duckdb_contract;
@@ -18,6 +19,7 @@ mod perf_probe;
 mod sql;
 #[cfg(test)]
 mod test_support;
+mod text;
 #[cfg(windows)]
 mod windows;
 

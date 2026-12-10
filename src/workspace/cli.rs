@@ -7,6 +7,11 @@ use std::sync::LazyLock;
 use duckdb::{AccessMode, Connection};
 use serde_json::json;
 
+pub(crate) use crate::args::{
+    database_path, parse_args, row_limit, Arg, CliError, FlagSpec, Format,
+};
+use crate::text::edit_distance;
+
 pub(crate) const HELP: &str = "\
 DuckLocal — local data workspace and headless SQL
 
@@ -118,47 +123,6 @@ Language server for .dash files over stdio, for editors to spawn: the
 diagnostics `check` reports, completion, hover and go-to-definition. With
 --database, each query's SQL is also checked by DuckDB's parser.
 ";
-
-#[derive(Debug)]
-pub(crate) struct CliError {
-    pub(crate) kind: &'static str,
-    pub(crate) message: String,
-    pub(crate) code: i32,
-    /// What to do about it, when that is known: the next command to run or
-    /// the flag to add. An agent reading the error acts on this line rather
-    /// than guessing from DuckDB's message; `dispatch` fills it in from
-    /// [`hint_for`] when the error site did not.
-    pub(crate) hint: Option<String>,
-}
-
-impl CliError {
-    pub(crate) fn message(&self) -> &str {
-        &self.message
-    }
-
-    pub(crate) fn argument(message: impl Into<String>) -> Self {
-        Self {
-            kind: "argument",
-            message: message.into(),
-            code: 2,
-            hint: None,
-        }
-    }
-
-    pub(crate) fn failure(kind: &'static str, error: impl std::fmt::Display) -> Self {
-        Self {
-            kind,
-            message: error.to_string(),
-            code: 1,
-            hint: None,
-        }
-    }
-
-    pub(crate) fn with_hint(mut self, hint: impl Into<String>) -> Self {
-        self.hint = Some(hint.into());
-        self
-    }
-}
 
 /// The next step for a CSV the reader typed from its first rows and then
 /// could not read: a column of numbers in which `NA` first appears past the
@@ -386,127 +350,6 @@ fn is_word(text: &str) -> bool {
     !text.is_empty() && text.chars().all(|c| c.is_alphanumeric() || c == '_')
 }
 
-/// The known flag an unknown one was most likely meant to be: one or two
-/// edits away, or the same name with a different number of dashes.
-fn closest_flag<'a>(text: &str, spec: &'a [FlagSpec]) -> Option<&'a str> {
-    let bare = text.trim_start_matches('-');
-    spec.iter()
-        .map(|flag| {
-            (
-                flag.name,
-                edit_distance(bare, flag.name.trim_start_matches('-')),
-            )
-        })
-        .filter(|(_, distance)| *distance <= 2)
-        .min_by_key(|(_, distance)| *distance)
-        .map(|(name, _)| name)
-}
-
-/// Edit distance over chars, with two neighbours swapped counting as one edit
-/// (`nmae` for `name`), the slip typing makes most; names here are short.
-pub(crate) fn edit_distance(a: &str, b: &str) -> usize {
-    let a: Vec<char> = a.chars().collect();
-    let b: Vec<char> = b.chars().collect();
-    // Three rows: two back for a swap, one back for the rest.
-    let mut before: Vec<usize> = vec![0; b.len() + 1];
-    let mut previous: Vec<usize> = (0..=b.len()).collect();
-    for i in 1..=a.len() {
-        let mut row = vec![i; b.len() + 1];
-        for j in 1..=b.len() {
-            let cost = usize::from(a[i - 1] != b[j - 1]);
-            row[j] = (previous[j - 1] + cost)
-                .min(previous[j] + 1)
-                .min(row[j - 1] + 1);
-            if i > 1 && j > 1 && a[i - 1] == b[j - 2] && a[i - 2] == b[j - 1] {
-                row[j] = row[j].min(before[j - 2] + 1);
-            }
-        }
-        before = std::mem::replace(&mut previous, row);
-    }
-    previous[b.len()]
-}
-
-/// One flag a command accepts: its name and whether it takes a value.
-pub(crate) struct FlagSpec {
-    pub name: &'static str,
-    pub takes_value: bool,
-}
-
-/// A walked argument: a recognized flag with its value, or a positional the
-/// command interprets itself.
-pub(crate) enum Arg {
-    Flag(&'static str, Option<OsString>),
-    Positional(OsString),
-}
-
-/// Walk `args` against `spec` with the checks every command shares —
-/// unknown, duplicate, and missing-value errors worded for `command`.
-///
-/// A value is missing when the next argument is absent, empty, exactly one of
-/// the known flags or `--help`, or — unless the flag is in `dash_value_ok`
-/// (`--sql`, whose text may legitimately start with dashes) — starts with
-/// `--`. Anything not starting with `--` is a positional for the command to
-/// handle itself.
-pub(crate) fn parse_args(
-    command: &str,
-    args: &[OsString],
-    spec: &[FlagSpec],
-    dash_value_ok: &[&str],
-) -> Result<Vec<Arg>, CliError> {
-    let mut parsed = Vec::new();
-    let mut seen = std::collections::HashSet::new();
-    let mut args = args.iter();
-    while let Some(arg) = args.next() {
-        let text = arg
-            .to_str()
-            .ok_or_else(|| CliError::argument("Option names must be UTF-8"))?;
-        if !text.starts_with("--") {
-            parsed.push(Arg::Positional(arg.clone()));
-            continue;
-        }
-        let Some(flag) = spec.iter().find(|flag| flag.name == text) else {
-            let error = CliError::argument(format!("Unknown {command} option: {text}"));
-            return Err(match closest_flag(text, spec) {
-                Some(name) => error.with_hint(format!("Did you mean {name}?")),
-                None => error.with_hint(format!("See ducklocal {command} --help")),
-            });
-        };
-        if !seen.insert(flag.name) && !REPEATABLE.contains(&flag.name) {
-            return Err(CliError::argument(format!(
-                "Duplicate option: {}",
-                flag.name
-            )));
-        }
-        if !flag.takes_value {
-            parsed.push(Arg::Flag(flag.name, None));
-            continue;
-        }
-        let value = args
-            .next()
-            .filter(|value| !value.is_empty())
-            .filter(|value| {
-                let text = value.to_str();
-                text != Some("--help") && !spec.iter().any(|flag| Some(flag.name) == text)
-            })
-            .filter(|value| {
-                dash_value_ok.contains(&flag.name) || !value.to_string_lossy().starts_with("--")
-            })
-            .ok_or_else(|| CliError::argument(format!("Missing value for {}", flag.name)))?;
-        parsed.push(Arg::Flag(flag.name, Some(value.clone())));
-    }
-    Ok(parsed)
-}
-
-/// The path half of `--database`: `:memory:` is the default, not a value.
-pub(crate) fn database_path(value: &OsString) -> Result<PathBuf, CliError> {
-    if value == ":memory:" {
-        return Err(CliError::argument(
-            "Omit --database for an in-memory database",
-        ));
-    }
-    Ok(PathBuf::from(value))
-}
-
 #[derive(Debug)]
 struct Options {
     sql: Option<String>,
@@ -516,47 +359,6 @@ struct Options {
     limit: usize,
     format: Format,
     limits: crate::compute::restricted::Flags,
-}
-
-/// How a result is written to stdout.
-///
-/// `Json` is the contract a caller parses; `Markdown` is the same result
-/// rendered to be read — by a person, or by an agent writing it into a
-/// document. `Html` is a page to open, send or publish. The values are the
-/// same values; only the framing differs.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Format {
-    Json,
-    Markdown,
-    Html,
-}
-
-impl Format {
-    pub(crate) fn parse(value: &OsString) -> Result<Self, CliError> {
-        match value.to_string_lossy().to_ascii_lowercase().as_str() {
-            "json" => Ok(Format::Json),
-            "md" | "markdown" => Ok(Format::Markdown),
-            "html" => Ok(Format::Html),
-            _ => Err(CliError::argument(format!(
-                "--format must be json, md or html; got {:?}",
-                value.to_string_lossy()
-            ))),
-        }
-    }
-}
-
-/// `--limit N`: a whole number of rows, 1 or more.
-pub(crate) fn row_limit(value: &OsString) -> Result<usize, CliError> {
-    let text = value.to_str().unwrap_or("");
-    text.parse()
-        .ok()
-        .filter(|n| *n > 0)
-        .filter(|_| text.bytes().all(|b| b.is_ascii_digit()))
-        .ok_or_else(|| {
-            CliError::argument(format!(
-                "--limit must be a whole number of rows, 1 or more; got {text:?}"
-            ))
-        })
 }
 
 const QUERY_SPEC: &[FlagSpec] = &[
@@ -603,8 +405,6 @@ const QUERY_SPEC: &[FlagSpec] = &[
 ];
 
 /// The flags that may be given more than once.
-const REPEATABLE: &[&str] = &["--allow-read", "--metric", "--by", "--where", "--order-by"];
-
 const PROFILE_SPEC: &[FlagSpec] = &[FlagSpec {
     name: "--database",
     takes_value: true,
@@ -1095,16 +895,13 @@ mod tests {
     }
 
     #[test]
-    fn a_misspelled_flag_is_matched_to_the_one_meant() {
-        assert_eq!(closest_flag("--limt", QUERY_SPEC), Some("--limit"));
-        assert_eq!(closest_flag("-sql", QUERY_SPEC), Some("--sql"));
-        assert_eq!(closest_flag("--databse", QUERY_SPEC), Some("--database"));
-        assert_eq!(closest_flag("--everything", QUERY_SPEC), None);
-        assert_eq!(edit_distance("kitten", "sitting"), 3);
-        assert_eq!(edit_distance("nmae", "name"), 1);
-        assert_eq!(edit_distance("", "abc"), 3);
-        assert_eq!(edit_distance("abc", ""), 3);
-        assert_eq!(closest_flag("--lmiit", QUERY_SPEC), Some("--limit"));
+    fn a_misspelled_query_flag_is_matched_to_the_one_meant() {
+        for (typed, meant) in [("--limt", "--limit"), ("--databse", "--database")] {
+            let error = parse_args("query", &[OsString::from(typed)], QUERY_SPEC, &[])
+                .err()
+                .unwrap();
+            assert_eq!(error.hint, Some(format!("Did you mean {meant}?")));
+        }
     }
 
     /// The keyword a parser error trips over, from the error the SQL really
