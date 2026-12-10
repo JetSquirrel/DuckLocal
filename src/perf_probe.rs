@@ -65,7 +65,7 @@ const ROWS: usize = 100_000;
 #[test]
 fn perf_g_capped_chart_allocations() {
     let conn = duckdb::Connection::open_in_memory().unwrap();
-    let crate::query::QueryOutcome::Rows(result) = crate::query::run_of(
+    let crate::compute::query::QueryOutcome::Rows(result) = crate::compute::query::run_of(
         &conn,
         "SELECT 'city-' || i AS label, i AS value FROM range(100000) t(i)",
     )
@@ -73,11 +73,12 @@ fn perf_g_capped_chart_allocations() {
         panic!()
     };
     let (baseline, old_count) = probe("G1 baseline: allocate every category", || {
-        let (rows, total, _) = crate::ui::chart::collect_plot_rows(&result, &[1], usize::MAX);
+        let (rows, total, _) =
+            crate::workspace::ui::chart::collect_plot_rows(&result, &[1], usize::MAX);
         (rows, total)
     });
     let (capped, new_count) = probe("G2 capped: retain 200 categories", || {
-        let (rows, total, _) = crate::ui::chart::collect_plot_rows(&result, &[1], 200);
+        let (rows, total, _) = crate::workspace::ui::chart::collect_plot_rows(&result, &[1], 200);
         (rows, total)
     });
     assert_eq!(old_count, new_count);
@@ -98,7 +99,7 @@ fn perf_h_long_text_column_fit() {
         (cols as f32 * 9.6 + 20.).clamp(80., 360.)
     });
     let fitted = probe("H2 capped: stop when column is full", || {
-        crate::ui::results::fit_column_width("text", &rows, 0, 0.)
+        crate::workspace::ui::results::fit_column_width("text", &rows, 0, 0.)
     });
     assert_eq!(baseline, fitted);
 }
@@ -124,9 +125,9 @@ fn perf_a_row_materialization() {
     let conn = duckdb::Connection::open_in_memory().unwrap();
     probe("A0 create 100k x 8 table", || wide_table(&conn));
     let outcome = probe("A1 run_of: materialize 100k x 8", || {
-        crate::query::run_of(&conn, "SELECT * FROM wide").unwrap()
+        crate::compute::query::run_of(&conn, "SELECT * FROM wide").unwrap()
     });
-    let crate::query::QueryOutcome::Rows(result) = outcome else {
+    let crate::compute::query::QueryOutcome::Rows(result) = outcome else {
         panic!()
     };
     println!(
@@ -152,7 +153,7 @@ fn perf_a_temporal_cells() {
     // up to 2M calls, so the formatter's own cost shows directly.
     let conn = duckdb::Connection::open_in_memory().unwrap();
     probe("A4 run_of: 100k x (date, timestamp, time) x 4", || {
-        crate::query::run_of(
+        crate::compute::query::run_of(
             &conn,
             "SELECT DATE '2020-01-01' + (i % 2000)::INT AS d1,
                     TIMESTAMP '2020-01-01' + to_seconds(i) AS t1,
@@ -169,13 +170,13 @@ fn perf_a_temporal_cells() {
 fn perf_b_filter() {
     let conn = duckdb::Connection::open_in_memory().unwrap();
     wide_table(&conn);
-    let crate::query::QueryOutcome::Rows(result) =
-        crate::query::run_of(&conn, "SELECT * FROM wide").unwrap()
+    let crate::compute::query::QueryOutcome::Rows(result) =
+        crate::compute::query::run_of(&conn, "SELECT * FROM wide").unwrap()
     else {
         panic!()
     };
     let hits = probe("B1 filter_row_indices('city_7')", || {
-        crate::ui::results::filter_row_indices_probe(&result.rows, "city_7")
+        crate::workspace::ui::results::filter_row_indices_probe(&result.rows, "city_7")
     });
     println!("   -> {:?} matches", hits.map(|h| h.len()));
 }
@@ -192,7 +193,7 @@ fn perf_c_catalog() {
         }
     });
     let catalog = probe("C1 load_catalog_of", || {
-        crate::schema::load_catalog_of(&conn).unwrap()
+        crate::context::catalog::schema::load_catalog_of(&conn).unwrap()
     });
     let tables: usize = catalog.iter().map(|d| d.tables.len()).sum();
     let cols: usize = catalog
@@ -208,13 +209,13 @@ fn perf_c_catalog() {
 fn perf_d_chart_build() {
     let conn = duckdb::Connection::open_in_memory().unwrap();
     wide_table(&conn);
-    let crate::query::QueryOutcome::Rows(result) =
-        crate::query::run_of(&conn, "SELECT d, amount, bucket FROM wide").unwrap()
+    let crate::compute::query::QueryOutcome::Rows(result) =
+        crate::compute::query::run_of(&conn, "SELECT d, amount, bucket FROM wide").unwrap()
     else {
         panic!()
     };
     let data = probe("D1 ChartData::prepare (once per result)", || {
-        crate::ui::chart::ChartData::prepare(&result)
+        crate::workspace::ui::chart::ChartData::prepare(&result)
     });
     // Repeated to show what each frame in the chart tab actually costs now.
     for _ in 0..3 {
@@ -233,9 +234,9 @@ fn perf_e_completion_candidates() {
         ))
         .unwrap();
     }
-    let catalog = crate::schema::load_catalog_of(&conn).unwrap();
+    let catalog = crate::context::catalog::schema::load_catalog_of(&conn).unwrap();
     let n = probe("E1 completion candidates per keystroke", || {
-        crate::ui::completion::collect_candidates(&catalog, "t1").len()
+        crate::workspace::ui::completion::collect_candidates(&catalog, "t1").len()
     });
     println!("   -> {n} items offered");
 }
@@ -262,9 +263,9 @@ fn perf_f_wide_pivot() {
                    ) ON node USING avg(value) GROUP BY ts ORDER BY ts";
 
         let outcome = probe("F1 run_of (materialize pivot)", || {
-            crate::query::run_of(&conn, sql).unwrap()
+            crate::compute::query::run_of(&conn, sql).unwrap()
         });
-        let crate::query::QueryOutcome::Rows(result) = outcome else {
+        let crate::compute::query::QueryOutcome::Rows(result) = outcome else {
             panic!()
         };
         println!(
@@ -275,7 +276,7 @@ fn perf_f_wide_pivot() {
         );
 
         let data = probe("F2 ChartData::prepare", || {
-            crate::ui::chart::ChartData::prepare(&result)
+            crate::workspace::ui::chart::ChartData::prepare(&result)
         });
         println!(
             "   -> {} series x {} points = {} plotted values",
@@ -300,7 +301,7 @@ mod paint {
         TestAppContext, Window, WindowBounds, WindowOptions,
     };
 
-    use crate::ui::chart::{ChartData, ChartKind, ChartPanel};
+    use crate::workspace::ui::chart::{ChartData, ChartKind, ChartPanel};
 
     const FRAMES: usize = 60;
 
@@ -319,7 +320,8 @@ mod paint {
 
     fn frames(cx: &mut TestAppContext, name: &str, sql: &str, kind: ChartKind) {
         let conn = duckdb::Connection::open_in_memory().unwrap();
-        let crate::query::QueryOutcome::Rows(result) = crate::query::run_of(&conn, sql).unwrap()
+        let crate::compute::query::QueryOutcome::Rows(result) =
+            crate::compute::query::run_of(&conn, sql).unwrap()
         else {
             panic!()
         };
@@ -357,7 +359,7 @@ mod paint {
     fn perf_i_chart_paint(cx: &mut TestAppContext) {
         cx.update(|cx| {
             gpui_kit::init(cx);
-            crate::ui::init(cx);
+            crate::workspace::ui::init(cx);
             Theme::change(ThemeMode::Light, None, cx);
         });
         let series: String = (0..12)
@@ -389,11 +391,12 @@ mod paint {
 #[test]
 #[ignore = "run separately to avoid competing with other probes"]
 fn wide_profile_in_memory() {
-    let conn = duckdb::Connection::open_in_memory_with_flags(crate::db::config().unwrap()).unwrap();
+    let conn = duckdb::Connection::open_in_memory_with_flags(crate::compute::db::config().unwrap())
+        .unwrap();
     conn.execute_batch(include_str!("../scripts/bench-wide-profile.sql"))
         .unwrap();
-    let columns = crate::profile::describe(&conn, "wide").unwrap();
-    let run = || crate::profile::run(&conn, "wide", "wide", &columns, None).unwrap();
+    let columns = crate::compute::profile::describe(&conn, "wide").unwrap();
+    let run = || crate::compute::profile::run(&conn, "wide", "wide", &columns, None).unwrap();
     run();
     let mut samples: Vec<_> = (0..9)
         .map(|_| {

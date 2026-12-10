@@ -25,20 +25,20 @@ const NETWORK_APIS: &[&str] = &[
 /// `(file, API)`, each one a row of `docs/network-and-privacy.md`.
 const KNOWN: &[(&str, &str)] = &[
     // The update check.
-    ("src/ui/update.rs", "ureq::"),
+    ("src/workspace/ui/update.rs", "ureq::"),
     // Map base tiles.
-    ("src/ui/tiles.rs", "ureq::"),
+    ("src/workspace/ui/tiles.rs", "ureq::"),
     // S3 browsing, and the httpfs download that enabling S3 starts.
-    ("src/s3.rs", "ureq::"),
-    ("src/ui/title_bar.rs", "INSTALL "),
+    ("src/storage/s3.rs", "ureq::"),
+    ("src/workspace/ui/title_bar.rs", "INSTALL "),
     // The Extensions tab.
-    ("src/extensions.rs", "INSTALL "),
-    ("src/extensions.rs", "UPDATE EXTENSIONS"),
+    ("src/compute/extensions.rs", "INSTALL "),
+    ("src/compute/extensions.rs", "UPDATE EXTENSIONS"),
     // The window's listener for `ducklocal open`: loopback only.
-    ("src/remote.rs", "TcpListener::"),
-    ("src/remote.rs", "TcpStream::"),
+    ("src/workspace/remote.rs", "TcpListener::"),
+    ("src/workspace/remote.rs", "TcpStream::"),
     // The download link the status bar shows when an update cannot install.
-    ("src/ui/status_bar.rs", "open_url("),
+    ("src/workspace/ui/status_bar.rs", "open_url("),
 ];
 
 /// HTTP and telemetry clients the app must not depend on directly.
@@ -154,8 +154,8 @@ fn the_page_names_what_the_code_reaches() {
         );
     }
     let code = |file: &str| std::fs::read_to_string(root().join(file)).unwrap();
-    assert!(code("src/ui/update.rs").contains("dl.ducklocal.app"));
-    assert!(code("src/ui/tiles.rs").contains("tile.openstreetmap.org"));
+    assert!(code("src/workspace/ui/update.rs").contains("dl.ducklocal.app"));
+    assert!(code("src/workspace/ui/tiles.rs").contains("tile.openstreetmap.org"));
 }
 
 #[test]
@@ -178,8 +178,8 @@ fn the_check_catches_a_new_path_rather_than_passing_on_nothing() {
     // The search would pass on nothing if it stopped finding anything: at
     // least the paths everyone knows are there must turn up.
     let found = found();
-    assert!(found.contains(&("src/ui/tiles.rs".to_string(), "ureq::")));
-    assert!(found.contains(&("src/remote.rs".to_string(), "TcpListener::")));
+    assert!(found.contains(&("src/workspace/ui/tiles.rs".to_string(), "ureq::")));
+    assert!(found.contains(&("src/workspace/remote.rs".to_string(), "TcpListener::")));
     assert!(
         shipped("let a = ureq::get(x);\n#[cfg(test)]\nmod tests { reqwest }").contains("ureq::")
     );

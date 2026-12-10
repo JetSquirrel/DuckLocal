@@ -89,7 +89,7 @@ pub fn set_current(lang: Language) {
 /// history store is reachable, otherwise the detected system locale. Never
 /// persists anything — that only happens on an explicit user switch.
 pub fn initial_language() -> Language {
-    if let Ok(Some(code)) = crate::history::get_setting("language") {
+    if let Ok(Some(code)) = crate::workspace::history::get_setting("language") {
         return Language::from_code(&code);
     }
     detect_system_language()
@@ -116,7 +116,7 @@ pub fn detect_system_language() -> Language {
 /// `cx.refresh_windows()` to repaint all views in the new language.
 pub fn set_language(lang: Language) {
     set_current(lang);
-    if let Err(e) = crate::history::set_setting("language", lang.code()) {
+    if let Err(e) = crate::workspace::history::set_setting("language", lang.code()) {
         tracing::warn!("Failed to persist language setting: {e}");
     }
 }
@@ -174,7 +174,7 @@ static STRINGS: &[(&str, &str, &str)] = &[
     // ── Common ──────────────────────────────────────────────────────────
     ("common.cancel", "取消", "Cancel"),
 
-    // ── src/ui/sidebar.rs ───────────────────────────────────────────────
+    // ── src/workspace/ui/sidebar.rs ───────────────────────────────────────────────
     ("sidebar.tab.schema", "表结构", "Schema"),
     ("sidebar.tab.metrics", "指标", "Metrics"),
     ("sidebar.tab.history", "查询历史", "History"),
@@ -260,7 +260,7 @@ static STRINGS: &[(&str, &str, &str)] = &[
     ("sidebar.metrics.unreadable", "读不出", "unreadable"),
     ("sidebar.metrics.not_queryable", "不可查询", "not queryable"),
 
-    // ── src/ui/sidebar/metrics.rs ───────────────────────────────────────
+    // ── src/workspace/ui/sidebar/metrics.rs ───────────────────────────────────────
     (
         "sidebar.builder.empty",
         "没有语义模型。\n打开过的仪表盘旁边的 model.ossie.yaml 会列在这里，也可以选择一个模型文件。",
@@ -356,7 +356,7 @@ static STRINGS: &[(&str, &str, &str)] = &[
     ("notify.alter_type.success", "已将 {} 的类型修改为 {}", "Changed type of {} to {}."),
     ("notify.alter_type.failed", "修改数据类型失败：{}", "Failed to change data type: {}"),
 
-    // ── src/ui/results.rs ───────────────────────────────────────────────
+    // ── src/workspace/ui/results.rs ───────────────────────────────────────────────
     ("results.tab.table", "结果", "Results"),
     ("results.tab.chart", "图表", "Chart"),
     ("results.tab.overview", "概览", "Overview"),
@@ -470,7 +470,7 @@ static STRINGS: &[(&str, &str, &str)] = &[
     ("notify.export.success", "已导出到 {}", "Exported to {}."),
     ("notify.export.failed", "导出失败：{}", "Export failed: {}"),
 
-    // ── src/ui/title_bar.rs ─────────────────────────────────────────────
+    // ── src/workspace/ui/title_bar.rs ─────────────────────────────────────────────
     ("title_bar.open_data", "打开数据", "Open data"),
     ("title_bar.open", "打开", "Open"),
     ("title_bar.open.files", "打开文件", "Open files"),
@@ -614,7 +614,7 @@ static STRINGS: &[(&str, &str, &str)] = &[
     ),
     ("notify.connect.failed", "无法打开数据库：{}", "Could not open database: {}"),
 
-    // ── src/sources.rs ──────────────────────────────────────────────────
+    // ── src/storage/sources.rs ──────────────────────────────────────────────────
     (
         "error.multiple_databases",
         "只能打开一个数据库：{}、{}",
@@ -627,7 +627,7 @@ static STRINGS: &[(&str, &str, &str)] = &[
         "No data files in that folder: {}",
     ),
 
-    // ── src/ui/workspace.rs ─────────────────────────────────────────────
+    // ── src/workspace/ui/workspace.rs ─────────────────────────────────────────────
     (
         "workspace.welcome_sql",
         "SELECT '你好，DuckLocal' AS greeting;",
@@ -905,7 +905,7 @@ static STRINGS: &[(&str, &str, &str)] = &[
         "Or from a terminal: ducklocal ./logs/",
     ),
 
-    // ── src/ui/chart.rs ─────────────────────────────────────────────────
+    // ── src/workspace/ui/chart.rs ─────────────────────────────────────────────────
     (
         "chart.notice.series_capped",
         "仅显示前 {} / {} 个数值列",
@@ -1178,7 +1178,7 @@ static STRINGS: &[(&str, &str, &str)] = &[
         "{} rows with zero, negative or missing values left out",
     ),
 
-    // ── src/ui/geo.rs ───────────────────────────────────────────────────
+    // ── src/workspace/ui/geo.rs ───────────────────────────────────────────────────
     ("chart.map.title", "地图（{} / {}）", "Map of {} / {}"),
     ("chart.map.colored_by", "按 {} 着色", "Colored by {}"),
     ("chart.map.sized_by", "按 {} 定大小", "Sized by {}"),
@@ -1206,7 +1206,7 @@ static STRINGS: &[(&str, &str, &str)] = &[
         "Plotting the first {} of {} points",
     ),
 
-    // ── src/script.rs ───────────────────────────────────────────────────
+    // ── src/compute/script.rs ───────────────────────────────────────────────────
     ("script.dot.help.tables", "列出所有表和视图，可用 ILIKE 模式过滤（如 stat%）", "List tables and views, optionally filtered by an ILIKE pattern (e.g. stat%)"),
     ("script.dot.help.schema", "显示表和视图的 CREATE 语句，可用模式过滤", "Show the CREATE statements of tables and views, optionally filtered"),
     ("script.dot.help.databases", "列出已挂载的数据库", "List attached databases"),
@@ -1215,7 +1215,7 @@ static STRINGS: &[(&str, &str, &str)] = &[
     ("script.dot.no_args", "{} 不接受参数", "{} takes no arguments"),
     ("script.dot.too_many_args", "{} 最多接受一个模式参数", "{} takes at most one pattern"),
 
-    // ── src/storage.rs ──────────────────────────────────────────────────
+    // ── src/storage/duckdb_file.rs ──────────────────────────────────────────────────
     (
         "storage.too_new",
         "这个数据库文件由 DuckDB {} 创建，用的存储格式比 DuckLocal 内置的 DuckDB {} 更新，所以打不开。\n\n用创建它的那个版本的 DuckDB 把它复制成兼容格式，再打开新文件：\n\nATTACH {} AS src (READ_ONLY);\nATTACH 'compat.duckdb' AS dst (STORAGE_VERSION '{}');\nCOPY FROM DATABASE src TO dst;",
@@ -1242,7 +1242,7 @@ static STRINGS: &[(&str, &str, &str)] = &[
         "Storage format: readable by DuckDB {}",
     ),
     ("storage.tooltip.created_by", "由 DuckDB {} 创建", "Created by DuckDB {}"),
-    // ── src/ui/status_bar.rs ────────────────────────────────────────────
+    // ── src/workspace/ui/status_bar.rs ────────────────────────────────────────────
     ("status_bar.connected", "已连接", "Connected"),
     (
         "status_bar.search_path",
@@ -1257,7 +1257,7 @@ static STRINGS: &[(&str, &str, &str)] = &[
         "Took {}, {} rows, {} columns",
     ),
 
-    // ── src/app.rs ──────────────────────────────────────────────────────
+    // ── src/workspace/app.rs ──────────────────────────────────────────────────────
     (
         "notify.init_memory.failed",
         "初始化内存数据库失败：{}",
@@ -1265,7 +1265,7 @@ static STRINGS: &[(&str, &str, &str)] = &[
     ),
     ("notify.open.failed", "打开数据失败：{}", "Could not open the data: {}"),
 
-    // ── src/db.rs ───────────────────────────────────────────────────────
+    // ── src/compute/db.rs ───────────────────────────────────────────────────────
     ("error.file_not_found", "文件不存在: {}", "File not found: {}"),
     (
         "error.relation_taken",
@@ -1284,7 +1284,7 @@ static STRINGS: &[(&str, &str, &str)] = &[
         "Cannot derive a view name from the path: {}",
     ),
 
-    // ── src/s3.rs ───────────────────────────────────────────────────────
+    // ── src/storage/s3.rs ───────────────────────────────────────────────────────
     (
         "error.s3.request_failed",
         "S3 请求失败（HTTP {}）：{}",
@@ -1311,7 +1311,7 @@ static STRINGS: &[(&str, &str, &str)] = &[
     ("workspace.new_notebook", "新建笔记本", "New notebook"),
     ("workspace.open_notebook", "打开笔记本…", "Open notebook…"),
 
-    // ── src/ui/notebook.rs ────────────────────────────────────────────────
+    // ── src/workspace/ui/notebook.rs ────────────────────────────────────────────────
     ("notebook.untitled", "未命名笔记本", "Untitled notebook"),
     ("notebook.not_saved", "尚未保存", "Not saved yet"),
     ("notebook.picker.prompt", "选择 .sql 笔记本", "Choose a .sql notebook"),
@@ -1423,7 +1423,7 @@ static STRINGS: &[(&str, &str, &str)] = &[
     ("notebook.cell.move_down", "下移", "Move down"),
     ("notebook.cell.delete", "删除单元格", "Delete cell"),
 
-    // ── src/spec/view.rs ──────────────────────────────────────────────────
+    // ── src/workspace/spec/view.rs ──────────────────────────────────────────────────
     ("dashboard.share.tooltip", "分享", "Share"),
     ("dashboard.share.html", "HTML", "HTML"),
     ("dashboard.export_html.done", "已导出到 {}", "Exported to {}."),

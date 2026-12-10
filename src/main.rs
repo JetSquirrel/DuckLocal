@@ -1,54 +1,32 @@
 // A GUI executable must not allocate a console when opened from Explorer.
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
-mod app;
+// Four layers, each using only those below it and the shared modules here
+// (`tests/layers.rs` checks): workspace → context → compute → storage.
+mod compute;
+mod context;
+mod storage;
+mod workspace;
+
+// Shared by every layer.
 mod assets;
-mod cli;
-mod connections;
-mod crash;
-mod db;
 #[cfg(test)]
 mod duckdb_contract;
-mod excel;
-mod extensions;
-mod handoff;
-mod history;
-mod html_page;
 mod i18n;
-mod lineage;
-mod notebook;
-mod overview;
-mod overview_cache;
 #[cfg(test)]
 mod perf_probe;
-mod profile;
-mod project;
-mod query;
-mod query_tabs;
-mod recents;
-mod remote;
-mod restricted;
-mod s3;
-mod schema;
-mod schema_cli;
-mod script;
-mod semantic;
-mod setup;
-mod sources;
-mod spec;
 mod sql;
-mod state;
-mod storage;
 #[cfg(test)]
 mod test_support;
-mod ui;
 #[cfg(windows)]
 mod windows;
+
+use workspace::{cli, crash, remote, ui};
 
 use gpui_kit::component::{ThemeMode, TitleBar};
 use gpui_kit::*;
 
-use crate::app::DuckLocalApp;
+use crate::workspace::app::DuckLocalApp;
 
 fn main() {
     let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
@@ -85,7 +63,7 @@ fn main() {
     // here (app.rs re-opens it harmlessly later) and read the persisted
     // `language` setting; without one, fall back to the system locale.
     // Nothing is persisted until the user explicitly switches language.
-    crate::history::init().ok();
+    crate::workspace::history::init().ok();
     i18n::set_current(i18n::initial_language());
     ui::scale::load();
 
@@ -106,7 +84,7 @@ fn main() {
     // are queued for the root view to drain (app.rs).
     application.on_open_urls(|urls| {
         for url in urls {
-            crate::app::queue_finder_open(&url);
+            crate::workspace::app::queue_finder_open(&url);
         }
     });
     application.run(move |cx| {
