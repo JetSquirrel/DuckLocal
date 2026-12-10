@@ -2325,8 +2325,7 @@ impl Dashboard {
                 let editor = self
                     .synced_source_editor(window, cx)
                     .expect("the source was read");
-                div()
-                    .size_full()
+                crate::ui::editor_keys::tab_accepts_completion(div().size_full(), &editor)
                     .child(Editor::new(&editor).h(relative(1.)).bordered(false))
                     .into_any_element()
             }

@@ -126,6 +126,8 @@ ducklocal examples/orders_dashboard/dashboard.dash
 | Action | macOS | Windows and Linux |
 | --- | --- | --- |
 | Run the query, or the selection | <kbd>⌘</kbd> <kbd>↵</kbd> | <kbd>Ctrl</kbd> <kbd>Enter</kbd> |
+| Take the selected completion | <kbd>Tab</kbd> or <kbd>↵</kbd> | <kbd>Tab</kbd> or <kbd>Enter</kbd> |
+| Show completions at the cursor | <kbd>⌃</kbd> <kbd>Space</kbd> | <kbd>Ctrl</kbd> <kbd>Space</kbd> |
 | Stop the running query | <kbd>⌘</kbd> <kbd>.</kbd> | <kbd>Ctrl</kbd> <kbd>.</kbd> |
 | Open data | <kbd>⌘</kbd> <kbd>O</kbd> | <kbd>Ctrl</kbd> <kbd>O</kbd> |
 | New / close query tab | <kbd>⌘</kbd> <kbd>T</kbd> / <kbd>⌘</kbd> <kbd>W</kbd> | <kbd>Ctrl</kbd> <kbd>T</kbd> / <kbd>Ctrl</kbd> <kbd>W</kbd> |

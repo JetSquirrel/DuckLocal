@@ -2454,7 +2454,8 @@ impl Workspace {
                             .child(resizable_panel().child(div().size_full().when_some(
                                 editor,
                                 |this, editor| {
-                                    this.child(Editor::new(&editor).h(relative(1.)).bordered(false))
+                                    crate::ui::editor_keys::tab_accepts_completion(this, &editor)
+                                        .child(Editor::new(&editor).h(relative(1.)).bordered(false))
                                 },
                             )))
                             .child(

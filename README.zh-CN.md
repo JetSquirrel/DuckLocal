@@ -126,6 +126,8 @@ ducklocal examples/orders_dashboard/dashboard.dash
 | 操作 | macOS | Windows 和 Linux |
 | --- | --- | --- |
 | 运行查询或选中的部分 | <kbd>⌘</kbd> <kbd>↵</kbd> | <kbd>Ctrl</kbd> <kbd>Enter</kbd> |
+| 采用选中的补全 | <kbd>Tab</kbd> 或 <kbd>↵</kbd> | <kbd>Tab</kbd> 或 <kbd>Enter</kbd> |
+| 在光标处显示补全 | <kbd>⌃</kbd> <kbd>Space</kbd> | <kbd>Ctrl</kbd> <kbd>Space</kbd> |
 | 停止正在运行的查询 | <kbd>⌘</kbd> <kbd>.</kbd> | <kbd>Ctrl</kbd> <kbd>.</kbd> |
 | 打开数据 | <kbd>⌘</kbd> <kbd>O</kbd> | <kbd>Ctrl</kbd> <kbd>O</kbd> |
 | 新建 / 关闭查询标签页 | <kbd>⌘</kbd> <kbd>T</kbd> / <kbd>⌘</kbd> <kbd>W</kbd> | <kbd>Ctrl</kbd> <kbd>T</kbd> / <kbd>Ctrl</kbd> <kbd>W</kbd> |
