@@ -158,7 +158,7 @@ ducklocal query --sql "SELECT * FROM 'sales.csv'" --limit 20
 ducklocal check dashboard.dash                            # 校验 dashboard 文件
 ducklocal notebook run analysis.sql --format md           # 运行笔记本的单元格，输出报告
 ducklocal propose dashboard.dash --from new.dash          # 提出修改，交给人审阅
-ducklocal session show                                    # 分析是怎么走到这一步的，哪些结论已经不成立
+ducklocal notebook cells analysis.sql                     # 每个单元格上次运行的情况，以及之后变了什么
 ducklocal open --run --sql "SELECT ..."                   # 把结果交给正在运行的窗口
 ducklocal open --state                                    # 读取窗口当前显示的内容
 ducklocal project check                                   # 这个分析文件夹能不能在这里用，不能的话原因是什么

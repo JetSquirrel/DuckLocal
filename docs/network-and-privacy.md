@@ -26,6 +26,10 @@ Local only, and listed so you can find them: the window listens on `127.0.0.1` o
 
 Query history, settings and saved tabs live in the app's data folder (the menu's Open logs folder opens the folder beside them), and map tiles in its cache folder. Query history keeps your SQL text, including anything you typed into it. Crash reports stay in that folder and are shown to you on the next launch; nothing uploads them. S3 credentials last for the session and are not written to disk by DuckLocal.
 
+Running a notebook with `ducklocal notebook run` writes `NAME.run.json` beside it: each SQL cell's last run, its result's shape, and the files it read with their size, time and a hash of their contents. It holds no rows and no SQL, but an error message in it can quote a value, so look at it before sharing the folder.
+
+The window also keeps each notebook cell's last result in its cache folder (`notebook-results`), so reopening a notebook shows its results without running it again. These are your rows, kept only on this machine and never beside the notebook. The cache holds at most 512 MiB, the results looked at least recently going first, and deleting it loses nothing but the time to run the cells again.
+
 ## Where the boundaries are
 
 - **Opening a `.dash` file runs its SQL.** That SQL can only read, but "read" includes `read_csv('https://...')` when `httpfs` is already installed, and the address can carry data from other tables in the same query. So a dashboard someone sends you can make a network request, or read any local file you can, when you open it. Don't open dashboards from people you don't trust if you've installed `httpfs`; `check --restricted` runs one under limits first, but it can't tell you what opening it will do if it needs more than you allowed. Without it, DuckDB can't reach remote addresses and won't install it on its own. The same goes for a proposed dashboard change: its checks run the proposed SQL when you click Review, not before.

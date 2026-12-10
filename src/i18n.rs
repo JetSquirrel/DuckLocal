@@ -977,6 +977,116 @@ static STRINGS: &[(&str, &str, &str)] = &[
         "Showing the largest {} of {} series",
     ),
     (
+        "notebook.since.edited",
+        "单元格在运行后被修改过",
+        "the cell was edited since it ran",
+    ),
+    (
+        "notebook.since.edit_unknown",
+        "SQL 可能含有凭据，无法判断运行后是否修改过",
+        "its SQL may hold credentials, so an edit since cannot be told",
+    ),
+    (
+        "notebook.since.withheld",
+        "有语句可能含有凭据，没有记录它读了什么",
+        "a statement may hold credentials, so what it reads was not recorded",
+    ),
+    (
+        "notebook.since.unreadable",
+        "无法从 SQL 判断它读了什么",
+        "what it reads cannot be told from its SQL",
+    ),
+    (
+        "notebook.since.reads_anything",
+        "调用了可能读取任意内容的表函数",
+        "it calls a table function that may read anything",
+    ),
+    (
+        "notebook.since.source_changed",
+        "{} 之后已变化",
+        "{} has changed since",
+    ),
+    (
+        "notebook.since.source_missing",
+        "{} 已不存在",
+        "{} is no longer there",
+    ),
+    (
+        "notebook.since.remote",
+        "{} 是远程数据，无法在本机检查",
+        "{} is remote and cannot be checked from here",
+    ),
+    (
+        "notebook.since.database_changed",
+        "数据库 {} 之后已变化",
+        "the database {} has changed since",
+    ),
+    (
+        "notebook.since.maker_changed",
+        "读取的 {} 由第 {} 个单元格生成，而该单元格已变化",
+        "it reads {}, made by cell {}, which has changed since",
+    ),
+    (
+        "notebook.since.maker_unchecked",
+        "读取的 {} 由第 {} 个单元格生成，而该单元格未检查",
+        "it reads {}, made by cell {}, which is unchecked",
+    ),
+    (
+        "notebook.since.maker_no_run",
+        "读取的 {} 由第 {} 个单元格生成，而该单元格没有运行记录",
+        "it reads {}, made by cell {}, which has no run on record",
+    ),
+    (
+        "notebook.since.no_maker",
+        "读取的 {} 不由任何有运行记录的单元格生成",
+        "it reads {}, which no cell on record makes",
+    ),
+    (
+        "notebook.last_run",
+        "上次运行 {}",
+        "Last run {}",
+    ),
+    (
+        "notebook.last_run.rows",
+        "{} 行",
+        "{} rows",
+    ),
+    (
+        "notebook.last_run.rows_truncated",
+        "前 {} 行",
+        "first {} rows",
+    ),
+    (
+        "notebook.last_run.no_rows",
+        "无结果集",
+        "no result set",
+    ),
+    (
+        "notebook.last_run.failed",
+        "失败",
+        "failed",
+    ),
+    (
+        "notebook.last_run.unchanged",
+        "之后未变化",
+        "unchanged since",
+    ),
+    (
+        "notebook.last_run.changed",
+        "已变化",
+        "changed",
+    ),
+    (
+        "notebook.last_run.unchecked",
+        "未检查",
+        "unchecked",
+    ),
+    (
+        "notebook.last_run.cached",
+        "显示的是上次的结果，未重新运行",
+        "showing the last result, not run again",
+    ),
+    (
         "chart.notice.rows_averaged",
         "{} 行只有 {} 个不同的 {}，同值的行已取均值",
         "{} rows hold {} distinct values of {}; rows sharing one are averaged",

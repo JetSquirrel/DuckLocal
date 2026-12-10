@@ -586,7 +586,7 @@ impl DuckLocalApp {
             .iter()
             .map(|file| json!({
                 "path": if file.path.contains("://") {
-                    crate::session::safe_address(&file.path)
+                    crate::lineage::safe_address(&file.path)
                 } else {
                     file.path.clone()
                 },
@@ -878,7 +878,7 @@ mod tests {
                 assert_eq!(ran["result"]["reach"]["reach"], "local");
                 assert!(ran.get("sql_withheld").is_none());
                 let hidden = tabs.iter().find(|tab| tab["sql_withheld"] == true).unwrap();
-                assert_eq!(hidden["sql"], crate::session::REDACTED);
+                assert_eq!(hidden["sql"], crate::lineage::REDACTED);
 
                 // Reading twice is the same window.
                 assert_eq!(state(cx, app)["revision"], shown["revision"]);

@@ -512,7 +512,6 @@ pub fn run(args: &[OsString]) -> Result<String, CliError> {
     let mut output = report(&file, Some(&proposal));
     let verdict = check(&file, &proposal.proposed);
     output["check"] = verdict.to_json();
-    crate::session::record_proposal(&file, &proposal, verdict.passed());
     Ok(output.to_string())
 }
 

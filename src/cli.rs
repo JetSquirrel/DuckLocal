@@ -22,7 +22,6 @@ Usage:
   ducklocal comments FILE       Read and answer review comments on a dashboard
   ducklocal propose FILE        Suggest a dashboard change for the person to review
   ducklocal project check [DIR] Check a portable analysis folder and what it needs
-  ducklocal session show [FILE] Read back how an analysis got where it did
   ducklocal presence FILE       Show the person which plots you are working on
   ducklocal --version
 
@@ -841,9 +840,8 @@ fn query(args: &[OsString]) -> Result<String, CliError> {
     write_result(result, policy.as_ref(), options.format, &sql, None)
 }
 
-/// Run one statement the way `query` does — checked, restricted when asked,
-/// recorded in the session — for every command that runs SQL it was given or
-/// made.
+/// Run one statement the way `query` does — checked, and restricted when
+/// asked — for every command that runs SQL it was given or made.
 pub(crate) fn execute(
     sql: &str,
     database: Option<PathBuf>,
@@ -851,8 +849,6 @@ pub(crate) fn execute(
     limit: usize,
     limits: &crate::restricted::Flags,
 ) -> Result<(crate::query::CliResult, Option<crate::restricted::Policy>), CliError> {
-    // Whatever stops it from here is worth a line in a session: a refusal, or
-    // a failure, is as much a part of how the work went as a result.
     let run = || -> Result<_, CliError> {
         validate_sql(sql).map_err(|e| with_keyword_hint(e, sql))?;
         let policy = limits.policy()?;
@@ -875,14 +871,7 @@ pub(crate) fn execute(
         })?;
         Ok((result, policy))
     };
-    let outcome = run();
-    crate::session::record_query(
-        sql,
-        database.as_deref(),
-        limits.restricted,
-        outcome.as_ref().map(|(result, _)| result),
-    );
-    outcome
+    run()
 }
 
 /// A result as `format` writes it. JSON carries the limits it ran under, and
@@ -1103,7 +1092,6 @@ pub fn dispatch(args: &[OsString]) -> Option<i32> {
             | "comments"
             | "propose"
             | "project"
-            | "session"
             | "presence"
             | "notebook"
             | "lsp"
@@ -1162,8 +1150,6 @@ pub fn dispatch(args: &[OsString]) -> Option<i32> {
         ("propose", _) => crate::spec::proposal::run(&args[1..]),
         ("project", 2) if args[1] == "--help" => Ok(crate::project::HELP.to_string()),
         ("project", _) => crate::project::run(&args[1..]),
-        ("session", 2) if args[1] == "--help" => Ok(crate::session::HELP.to_string()),
-        ("session", _) => crate::session::run(&args[1..]),
         ("presence", 2) if args[1] == "--help" => Ok(crate::spec::presence::HELP.to_string()),
         ("presence", _) => crate::spec::presence::run(&args[1..]),
         ("lsp", 2) if args[1] == "--help" => Ok(LSP_HELP.to_string()),
