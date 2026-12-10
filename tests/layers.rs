@@ -27,6 +27,11 @@
 //!
 //! `super::` chains that climb to the root are not read; nothing outside a
 //! layer's own modules uses one today.
+//!
+//! A second rule keeps the DuckDB connection inside compute. A file outside
+//! it that names `duckdb::` or borrows the connection (`db::with_connection`)
+//! runs its SQL on this machine whatever execution target a run chose
+//! (`docs/adr/0001-*`). Those files are listed in `RAW` the same way.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -69,13 +74,8 @@ const KNOWN: &[(&str, &str, &str)] = &[
     ),
     (
         "context/semantic/mod.rs",
-        "workspace::cli",
-        "`ducklocal metrics query` runs and writes its result with the CLI's `execute` and `write_result`",
-    ),
-    (
-        "context/semantic/mod.rs",
         "workspace::spec",
-        "checks dashboards against the model with the dashboard parser",
+        "puts a dashboard's views in front of a compiled request",
     ),
     (
         "context/semantic/browse.rs",
@@ -88,6 +88,92 @@ const KNOWN: &[(&str, &str, &str)] = &[
         "finds the model through the project manifest",
     ),
 ];
+
+/// Files outside compute that hold the DuckDB connection today, and what
+/// for. Code under `#[cfg(test)]` is not counted: a test may open a database.
+const RAW: &[(&str, &str)] = &[
+    (
+        "context/catalog/connections.rs",
+        "lists the attached databases from the connection",
+    ),
+    (
+        "context/catalog/schema.rs",
+        "reads the catalog from the connection",
+    ),
+    (
+        "context/catalog/lineage.rs",
+        "expands globs and parses statements on a scratch connection",
+    ),
+    (
+        "context/semantic/ast.rs",
+        "parses SQL on a connection of its own",
+    ),
+    (
+        "storage/duckdb_file.rs",
+        "asks the linked library for its version",
+    ),
+    (
+        "workspace/app.rs",
+        "lists the attached databases for the window",
+    ),
+    ("workspace/cli.rs", "the CLI opens its own connection"),
+    (
+        "workspace/schema_cli.rs",
+        "`ducklocal schema` describes relations on the CLI's connection",
+    ),
+    (
+        "workspace/notebook/cli.rs",
+        "runs a notebook's cells on the CLI's connection",
+    ),
+    (
+        "workspace/notebook/cache.rs",
+        "writes and reads cached results as Parquet on a scratch connection",
+    ),
+    (
+        "workspace/spec/mod.rs",
+        "checks a dashboard's SQL on a scratch connection",
+    ),
+    (
+        "workspace/state.rs",
+        "attaches, detaches and saves databases",
+    ),
+    (
+        "workspace/ui/column_overview.rs",
+        "profiles a relation under the connection's lock",
+    ),
+    (
+        "workspace/ui/mod.rs",
+        "reads the search path after the catalog changes",
+    ),
+    (
+        "workspace/ui/results.rs",
+        "runs the grouped and chart queries",
+    ),
+    ("workspace/ui/run.rs", "notes the extensions a run loaded"),
+    (
+        "workspace/ui/scroll_bench.rs",
+        "the scroll benchmark fills a scratch database",
+    ),
+    (
+        "workspace/ui/sidebar/actions.rs",
+        "runs the sidebar's statements (USE, DROP, …)",
+    ),
+    (
+        "workspace/ui/sidebar/extensions.rs",
+        "lists and loads extensions",
+    ),
+    (
+        "workspace/ui/title_bar.rs",
+        "creates the session's S3 secret",
+    ),
+    (
+        "workspace/ui/workspace.rs",
+        "explains and profiles a statement",
+    ),
+];
+
+/// The history store is a DuckDB file of its own, never the query connection.
+const OWN_STORE: [&str; 1] = ["workspace/history.rs"];
 
 fn rank(layer: &str) -> usize {
     LAYERS.iter().position(|l| *l == layer).unwrap()
@@ -225,6 +311,94 @@ fn each_layer_uses_only_those_below_it() {
         gone.is_empty(),
         "these no longer cross a layer; take them out of KNOWN: {gone:?}"
     );
+}
+
+/// The part of a file that ships: everything before its `#[cfg(test)]`
+/// module, which by this crate's habit comes last.
+fn shipped(text: &str) -> &str {
+    let mut at = 0;
+    while let Some(found) = text[at..].find("#[cfg(test)]") {
+        let after = &text[at + found + "#[cfg(test)]".len()..];
+        let item = after.trim_start();
+        let line = item.lines().next().unwrap_or("");
+        if (line.starts_with("mod ") || line.starts_with("pub(crate) mod ")) && line.ends_with('{')
+        {
+            return &text[..at + found];
+        }
+        at += found + 1;
+    }
+    text
+}
+
+/// Whether shipped code names the `duckdb` crate or borrows the connection.
+fn holds_connection(text: &str) -> bool {
+    shipped(text).lines().any(|line| {
+        if line.trim_start().starts_with("//") {
+            return false;
+        }
+        if line.contains("db::with_connection(") || line.contains("db::try_with_connection(") {
+            return true;
+        }
+        line.match_indices("duckdb::").any(|(at, _)| {
+            !line[..at]
+                .chars()
+                .next_back()
+                .is_some_and(|c| c.is_alphanumeric() || c == '_' || c == ':')
+        })
+    })
+}
+
+#[test]
+fn only_compute_holds_the_connection() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut files = Vec::new();
+    sources(&root, &mut files);
+    let mut holders = BTreeSet::new();
+    for file in &files {
+        let rel = file
+            .strip_prefix(&root)
+            .unwrap()
+            .to_string_lossy()
+            .replace('\\', "/");
+        let test_only = rel.ends_with("/tests.rs") || rel.ends_with("_tests.rs");
+        if UNRANKED.contains(&rel.as_str())
+            || OWN_STORE.contains(&rel.as_str())
+            || rel.starts_with("compute/")
+            || test_only
+        {
+            continue;
+        }
+        if holds_connection(&std::fs::read_to_string(file).unwrap()) {
+            holders.insert(rel);
+        }
+    }
+    let known: BTreeSet<String> = RAW.iter().map(|(file, _)| file.to_string()).collect();
+    let new: Vec<_> = holders.difference(&known).collect();
+    let gone: Vec<_> = known.difference(&holders).collect();
+    assert!(
+        new.is_empty(),
+        "these hold the DuckDB connection outside compute: {new:?}. Ask compute for the result"
+    );
+    assert!(
+        gone.is_empty(),
+        "these no longer hold the connection; take them out of RAW: {gone:?}"
+    );
+}
+
+#[test]
+fn holds_connection_reads_shipped_code_only() {
+    assert!(holds_connection("fn f(c: &duckdb::Connection) {}"));
+    assert!(holds_connection(
+        "crate::compute::db::with_connection(|c| Ok(()))"
+    ));
+    assert!(!holds_connection("use crate::storage::duckdb_file::kind;"));
+    assert!(!holds_connection("// duckdb::Connection"));
+    assert!(!holds_connection(
+        "fn f() {}\n#[cfg(test)]\nmod tests {\n    use duckdb::Connection;\n}"
+    ));
+    assert!(holds_connection(
+        "#[cfg(test)]\nmod helpers;\nfn f(c: &duckdb::Connection) {}"
+    ));
 }
 
 #[test]

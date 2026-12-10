@@ -485,8 +485,8 @@ fn the_cloudtrail_example_answers_as_its_dashboard_does() {
     req.filters = vec!["events.user_name = 'ci-deploy'".to_string()];
     let compiled = ok(&sql, &model, &req);
     let views = folder.join("reports/investigation.dash");
-    let semantic = super::with_views(&compiled.sql, &views).unwrap();
-    let written = super::with_views(
+    let semantic = super::expand_views(&compiled.sql, &views).unwrap();
+    let written = super::expand_views(
         "SELECT ip, count(*) AS events, count(error_code) AS denied \
          FROM events WHERE user_name = 'ci-deploy' GROUP BY ip",
         &views,

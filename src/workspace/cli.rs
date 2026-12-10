@@ -828,8 +828,10 @@ pub fn dispatch(args: &[OsString]) -> Option<i32> {
         ("open", _) => crate::workspace::remote::open(&args[1..]),
         ("check", 2) if args[1] == "--help" => Ok(CHECK_HELP.to_string()),
         ("check", _) => crate::workspace::spec::check(&args[1..]),
-        ("metrics", 2) if args[1] == "--help" => Ok(crate::context::semantic::HELP.to_string()),
-        ("metrics", _) => crate::context::semantic::run(&args[1..]),
+        ("metrics", 2) if args[1] == "--help" => {
+            Ok(crate::workspace::metrics_cli::HELP.to_string())
+        }
+        ("metrics", _) => crate::workspace::metrics_cli::run(&args[1..]),
         ("comments", 2) if args[1] == "--help" => {
             Ok(crate::workspace::spec::comments::COMMENTS_HELP.to_string())
         }
