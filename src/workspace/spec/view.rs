@@ -49,7 +49,9 @@ use gpui_kit::base::{
 use gpui_kit::component::alert::Alert;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::chart::AreaChart;
-use gpui_kit::component::input::{CompletionProvider, Editor, EditorState, Rope, RopeExt, TabSize};
+use gpui_kit::component::input::{
+    CompletionProvider, Editor, EditorState, Input, InputEvent, InputState, Rope, RopeExt, TabSize,
+};
 use gpui_kit::component::label::Label;
 use gpui_kit::component::menu::{DropdownMenu, PopupMenu, PopupMenuItem};
 use gpui_kit::component::notification::Notification;
@@ -201,6 +203,16 @@ pub struct Dashboard {
     /// The picks the plots on screen were drawn with, to tell which queries
     /// a new pick will re-run.
     ran_picks: HashMap<String, Pick>,
+    /// What each typed filter has had typed into it and applied, by filter
+    /// name; one not here reads its `default`. Blank is "filter nothing".
+    typed: HashMap<String, String>,
+    /// The typed text the plots on screen were drawn with.
+    ran_typed: HashMap<String, String>,
+    /// Each typed filter's box, by filter name, made when the spec first
+    /// names it.
+    typed_inputs: HashMap<String, (Entity<InputState>, Subscription)>,
+    /// Why the text in a typed filter's box was not applied, by filter name.
+    typed_errors: HashMap<String, String>,
     /// The queries the run in flight runs again rather than reuses, by name:
     /// their plots show that what they draw is about to change.
     pending: HashSet<String>,
@@ -359,6 +371,10 @@ impl Dashboard {
             outcomes: HashMap::new(),
             refilter_pending: false,
             ran_picks: HashMap::new(),
+            typed: HashMap::new(),
+            ran_typed: HashMap::new(),
+            typed_inputs: HashMap::new(),
+            typed_errors: HashMap::new(),
             pending: HashSet::new(),
             fetched_at: None,
             _fresh_tick: None,
@@ -403,7 +419,12 @@ impl Dashboard {
     /// and on a pick only those whose picks it changes.
     fn queries_to_rerun(&self, reuse: &Outcomes) -> HashSet<String> {
         match self.spec.as_ref() {
-            Some(spec) => rerun_set(spec, reuse.is_empty(), &self.picks, &self.ran_picks),
+            Some(spec) => rerun_set(
+                spec,
+                reuse.is_empty(),
+                (&self.picks, &self.typed),
+                (&self.ran_picks, &self.ran_typed),
+            ),
             None => HashSet::new(),
         }
     }
@@ -416,6 +437,19 @@ impl Dashboard {
             spec.filters
                 .iter()
                 .map(|filter| {
+                    if let Some(typed) = &filter.typed {
+                        // What the queries read now: as typed, or the default.
+                        let text = self.typed.get(&filter.name).or(typed.default.as_ref());
+                        return json!({
+                            "name": filter.name,
+                            "type": typed.kind.name(),
+                            "column": filter.column,
+                            "default": typed.default,
+                            "text": text,
+                            "picked": text.is_some_and(|text| !text.trim().is_empty()),
+                            "error": self.typed_errors.get(&filter.name),
+                        });
+                    }
                     let pick = self.picks.get(&filter.name);
                     json!({
                         "name": filter.name,
@@ -603,6 +637,11 @@ impl Dashboard {
                 spec.filters
                     .iter()
                     .filter_map(|filter| {
+                        if let Some(typed) = &filter.typed {
+                            let text = self.typed.get(&filter.name).or(typed.default.as_ref())?;
+                            return (!text.trim().is_empty())
+                                .then(|| format!("{}: {}", filter.column, text.trim()));
+                        }
                         let pick = self.picks.get(&filter.name)?;
                         let values: Vec<String> = pick.values.iter().map(pick_text).collect();
                         Some(format!("{} = {}", filter.column, values.join(", ")))
@@ -993,14 +1032,19 @@ impl Dashboard {
         let path = self.path.clone();
         let picks = self.picks.clone();
         let ran_picks = picks.clone();
+        let typed = self.typed.clone();
+        let ran_typed = typed.clone();
         let inline = self.inline.clone();
         cx.spawn(async move |this, cx| {
-            let run = smol::unblock(move || load(&path, inline.as_deref(), &picks, &reuse)).await;
+            let run =
+                smol::unblock(move || load(&path, inline.as_deref(), (&picks, &typed), &reuse))
+                    .await;
             this.update(cx, |this, cx| {
                 this.running = false;
                 this.pending.clear();
                 if run.spec_error.is_none() {
                     this.ran_picks = ran_picks;
+                    this.ran_typed = ran_typed;
                     if fresh {
                         this.fetched_at = Some(std::time::SystemTime::now());
                         this.keep_fresh_line_ticking(cx);
@@ -1095,10 +1139,12 @@ impl Dashboard {
                         this.plot_blocks = run.blocks;
                         // A pick whose filter is gone from the spec goes too.
                         let spec = this.spec.clone();
-                        this.picks.retain(|name, _| {
+                        let filter_named = |name: &String| {
                             spec.as_ref()
                                 .is_some_and(|spec| spec.filters.iter().any(|f| &f.name == name))
-                        });
+                        };
+                        this.picks.retain(|name, _| filter_named(name));
+                        this.typed.retain(|name, _| filter_named(name));
                     }
                 }
                 if std::mem::take(&mut this.refilter_pending) {
@@ -2963,6 +3009,172 @@ impl Dashboard {
         )
     }
 
+    /// A box for each typed filter the spec has, made the first time it
+    /// names one and dropped with it. A box nobody has typed into follows its
+    /// `default` when the file changes it.
+    fn sync_typed_inputs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(spec) = self.spec.clone() else {
+            return;
+        };
+        self.typed_inputs.retain(|name, _| {
+            spec.filters
+                .iter()
+                .any(|f| &f.name == name && f.typed.is_some())
+        });
+        for filter in &spec.filters {
+            let Some(typed) = &filter.typed else {
+                continue;
+            };
+            let shown = self
+                .typed
+                .get(&filter.name)
+                .or(typed.default.as_ref())
+                .cloned()
+                .unwrap_or_default();
+            if let Some((input, _)) = self.typed_inputs.get(&filter.name) {
+                if !self.typed.contains_key(&filter.name)
+                    && !self.typed_errors.contains_key(&filter.name)
+                    && input.read(cx).value() != shown.as_str()
+                {
+                    input.update(cx, |input, cx| input.set_value(shown, window, cx));
+                }
+                continue;
+            }
+            let placeholder = tr(match typed.kind {
+                super::expression::Kind::Time => "dashboard.typed.placeholder.time",
+                super::expression::Kind::String => "dashboard.typed.placeholder.string",
+                super::expression::Kind::Number => "dashboard.typed.placeholder.number",
+            });
+            let input = cx.new(|cx| {
+                InputState::new(window, cx)
+                    .placeholder(placeholder)
+                    .default_value(shown)
+            });
+            let name = filter.name.clone();
+            let subscription = cx.subscribe_in(&input, window, move |this, state, event, _, cx| {
+                match event {
+                    InputEvent::PressEnter { .. } => {
+                        let text = state.read(cx).value().to_string();
+                        this.apply_typed(&name, text, cx);
+                    }
+                    // The cleanable ✕ empties the box: that filters nothing.
+                    InputEvent::Change if state.read(cx).value().trim().is_empty() => {
+                        this.apply_typed(&name, String::new(), cx);
+                    }
+                    InputEvent::Change => cx.notify(),
+                    _ => {}
+                }
+            });
+            self.typed_inputs
+                .insert(filter.name.clone(), (input, subscription));
+        }
+    }
+
+    /// Apply `text` to the typed filter `name`: the queries that read it run
+    /// again. Text that does not parse is kept in the box with why, and the
+    /// filter keeps what it had.
+    fn apply_typed(&mut self, name: &str, text: String, cx: &mut Context<Self>) {
+        let Some(filter) = self
+            .spec
+            .as_ref()
+            .and_then(|spec| spec.filters.iter().find(|f| f.name == name))
+        else {
+            return;
+        };
+        let Some(typed) = &filter.typed else {
+            return;
+        };
+        if !text.trim().is_empty() {
+            if let Err(message) = super::expression::check(typed.kind, &text) {
+                self.typed_errors.insert(name.to_string(), message);
+                cx.notify();
+                return;
+            }
+        }
+        self.typed_errors.remove(name);
+        if self.typed.get(name) == Some(&text) {
+            cx.notify();
+            return;
+        }
+        self.typed.insert(name.to_string(), text);
+        self.refilter(cx);
+        cx.notify();
+    }
+
+    /// The typed filters, as a row of boxes above the plots: each labelled
+    /// with its name and what it compares, Enter applying what is typed.
+    fn render_typed(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let spec = self.spec.clone()?;
+        let boxes: Vec<AnyElement> = spec
+            .filters
+            .iter()
+            .filter_map(|filter| {
+                filter.typed.as_ref()?;
+                let (input, _) = self.typed_inputs.get(&filter.name)?;
+                let error = self.typed_errors.get(&filter.name).cloned();
+                let pending = error.is_none()
+                    && input.read(cx).value().trim()
+                        != self
+                            .typed
+                            .get(&filter.name)
+                            .or(filter.typed.as_ref()?.default.as_ref())
+                            .map(|text| text.trim())
+                            .unwrap_or_default();
+                Some(
+                    h_flex()
+                        .gap_1p5()
+                        .items_center()
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(cx.theme().muted_foreground)
+                                .child(filter.name.clone()),
+                        )
+                        .child(
+                            Input::new(input)
+                                .w(crate::workspace::ui::scale::design(180.))
+                                .cleanable(true)
+                                .xsmall(),
+                        )
+                        .when(pending, |this| {
+                            this.child(
+                                div()
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(tr("dashboard.typed.press_enter")),
+                            )
+                        })
+                        .when_some(error, |this, error| {
+                            this.child(
+                                div()
+                                    .text_xs()
+                                    .text_color(cx.theme().danger)
+                                    .max_w(crate::workspace::ui::scale::design(360.))
+                                    .child(error),
+                            )
+                        })
+                        .into_any_element(),
+                )
+            })
+            .collect();
+        if boxes.is_empty() {
+            return None;
+        }
+        Some(
+            h_flex()
+                .flex_none()
+                .flex_wrap()
+                .gap_3()
+                .px_3()
+                .py_1p5()
+                .items_center()
+                .border_b_1()
+                .border_color(cx.theme().border)
+                .children(boxes)
+                .into_any_element(),
+        )
+    }
+
     /// The zone the dashboard's times are shown in, when its spec sets one.
     fn render_zone(&self, cx: &App) -> Option<impl IntoElement> {
         let timezone = self.spec.as_ref()?.timezone.as_deref()?;
@@ -3010,6 +3222,7 @@ impl Dashboard {
 impl Render for Dashboard {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.window_active.set(window.is_window_active());
+        self.sync_typed_inputs(window, cx);
         let review = self.review.take();
         let reviewing = review.as_ref().map(|review| self.render_review(review, cx));
         self.review = review;
@@ -3273,6 +3486,7 @@ impl Render for Dashboard {
             })
             .when(!self.showing_source, |this| {
                 this.children(self.render_zone(cx))
+                    .children(self.render_typed(cx))
                     .children(self.render_picks(cx))
             })
             .child(body)
@@ -3470,9 +3684,10 @@ struct Run {
 }
 
 /// Read, parse, validate, run, prepare. Blocking — call it off the UI thread.
-/// `picks` narrow the queries that read their filters; a query whose SQL
-/// comes out as `reuse` last ran it keeps that outcome instead of running.
-fn load(path: &Path, inline: Option<&str>, picks: &HashMap<String, Pick>, reuse: &Outcomes) -> Run {
+/// `chosen` — the picks and the typed text — narrows the queries that read
+/// their filters; a query whose SQL comes out as `reuse` last ran it keeps
+/// that outcome instead of running.
+fn load(path: &Path, inline: Option<&str>, chosen: Chosen, reuse: &Outcomes) -> Run {
     // An embedded spec is the cell's own text, its errors numbered as the
     // cell numbers its lines.
     let display = match inline {
@@ -3523,6 +3738,8 @@ fn load(path: &Path, inline: Option<&str>, picks: &HashMap<String, Pick>, reuse:
     let base = super::source::base_of(path);
     let search_path = super::source::search_path(&base);
     let zone = spec.timezone.as_deref().and_then(super::zone::Zone::parse);
+    // One clock for the whole run: every query reads "today" as the same day.
+    let clock = super::expression::Clock::now(zone);
     let mut outcomes: Outcomes = HashMap::new();
     // A view's SQL goes in front of the queries that name it, so it is held
     // to the same check first; a file with a view that fails it runs nothing.
@@ -3535,7 +3752,10 @@ fn load(path: &Path, inline: Option<&str>, picks: &HashMap<String, Pick>, reuse:
             .clone()
             .and_then(|()| super::validate_query_sql(&query.sql))
             .map(|()| {
-                let narrowed = super::filter::apply(&query.sql, &picks_for(&spec, query, picks));
+                let narrowed = super::filter::apply(
+                    &query.sql,
+                    &super::filter::predicates_for(&spec, query, chosen.0, chosen.1, &clock),
+                );
                 super::source::expand(&narrowed, &spec.sources, &spec.views, &base)
             });
         let entry = match sql {
@@ -3637,18 +3857,21 @@ fn picked_columns(spec: &Spec, query: &str) -> Vec<String> {
         .collect()
 }
 
+/// The picks and the typed text a run narrows its queries by.
+type Chosen<'a> = (&'a HashMap<String, Pick>, &'a HashMap<String, String>);
+
 /// The queries of `spec` a run will run again: all of them when nothing is
-/// reused, otherwise those whose picks differ between `ran` and `picks` —
-/// the rest come back as they were.
-fn rerun_set(
-    spec: &Spec,
-    reload: bool,
-    picks: &HashMap<String, Pick>,
-    ran: &HashMap<String, Pick>,
-) -> HashSet<String> {
+/// reused, otherwise those whose filters read differently under `chosen`
+/// than under `ran` — the rest come back as they were.
+fn rerun_set(spec: &Spec, reload: bool, chosen: Chosen, ran: Chosen) -> HashSet<String> {
+    let zone = spec.timezone.as_deref().and_then(super::zone::Zone::parse);
+    let clock = super::expression::Clock::now(zone);
+    let reads = |query: &model::Query, (picks, typed): Chosen| {
+        super::filter::predicates_for(spec, query, picks, typed, &clock)
+    };
     spec.queries
         .iter()
-        .filter(|query| reload || picks_for(spec, query, picks) != picks_for(spec, query, ran))
+        .filter(|query| reload || reads(query, chosen) != reads(query, ran))
         .map(|query| query.name.clone())
         .collect()
 }
@@ -3656,36 +3879,6 @@ fn rerun_set(
 /// A picked cell as the band and the chip read it.
 fn pick_text(value: &Option<String>) -> String {
     value.clone().unwrap_or_else(|| "NULL".into())
-}
-
-/// The picks a query sees: each filter it reads that has one — except a
-/// filter picked on a plot this very query draws, which would otherwise
-/// narrow the plot down to the one value just clicked.
-fn picks_for(
-    spec: &Spec,
-    query: &model::Query,
-    picks: &HashMap<String, Pick>,
-) -> HashMap<String, Pick> {
-    spec.filters_of(query)
-        .into_iter()
-        .filter(|filter| {
-            spec.plots
-                .iter()
-                .find(|plot| plot.name == filter.plot)
-                .is_none_or(|plot| plot.query != query.name)
-        })
-        .filter_map(|filter| {
-            let pick = picks.get(&filter.name)?;
-            // The column is the spec's as it stands, not as it was clicked.
-            Some((
-                filter.name.clone(),
-                Pick {
-                    column: filter.column.clone(),
-                    values: pick.values.clone(),
-                },
-            ))
-        })
-        .collect()
 }
 
 /// An area chart's value axis in the plot's `format`, each tick on its own;
@@ -4513,6 +4706,78 @@ filter "channel" { plot = plot.channels multiple = true }
             settled(cx, view);
         }
 
+        /// A typed filter in a real window: its box starts at the default,
+        /// Enter applies what is typed, and text that does not parse stays in
+        /// the box with why, the filter keeping what it had.
+        #[gpui_kit::test]
+        fn a_typed_filter_box_applies_on_enter(cx: &mut TestAppContext) {
+            use gpui_kit::component::input::InputEvent;
+            cx.executor().allow_parking();
+            let _guard = crate::compute::db::connection_guard();
+            crate::workspace::history::with_test_history(|| {
+                crate::compute::db::open_memory().unwrap();
+                let dir =
+                    std::env::temp_dir().join(format!("ducklocal_typed_{}", std::process::id()));
+                let _ = std::fs::remove_dir_all(&dir);
+                std::fs::create_dir_all(&dir).unwrap();
+                let spec = dir.join("a.dash");
+                std::fs::write(
+                    &spec,
+                    r#"
+query "total" { sql = "SELECT sum(n) AS total FROM (VALUES ('web', 1), ('shop', 2), ('app', 3)) AS t(channel, n) WHERE $channel" }
+plot "total" { type = "card" query = query.total }
+filter "channel" {
+  type    = "string"
+  column  = channel
+  default = "-shop"
+}
+"#,
+                )
+                .unwrap();
+
+                let (window, view) = open(cx, &spec);
+                settled(cx, &view);
+                frame(cx, window);
+                assert_eq!(total(cx, &view), "4", "the default leaves shop out");
+                let input = cx.read(|cx| view.read(cx).typed_inputs["channel"].0.clone());
+                assert_eq!(cx.read(|cx| input.read(cx).value().to_string()), "-shop");
+
+                let enter = |cx: &mut TestAppContext, text: &str| {
+                    window
+                        .update(cx, |_, window, cx| {
+                            input.update(cx, |input, cx| {
+                                input.set_value(text.to_string(), window, cx);
+                                cx.emit(InputEvent::PressEnter {
+                                    secondary: false,
+                                    shift: false,
+                                });
+                            });
+                        })
+                        .unwrap();
+                    settled(cx, &view);
+                };
+                enter(cx, "web, app");
+                assert_eq!(total(cx, &view), "4");
+                enter(cx, "sh%");
+                assert_eq!(total(cx, &view), "2");
+                enter(cx, "web\\");
+                assert_eq!(
+                    total(cx, &view),
+                    "2",
+                    "a mistake keeps the filter as it was"
+                );
+                frame(cx, window);
+                cx.read(|cx| {
+                    let summary = view.read(cx).summary();
+                    let filter = &summary["filters"][0];
+                    assert_eq!(filter["type"], "string");
+                    assert_eq!(filter["text"], "sh%");
+                    assert!(filter["error"].as_str().unwrap().contains("ends in \\"));
+                });
+                let _ = std::fs::remove_dir_all(&dir);
+            });
+        }
+
         #[gpui_kit::test]
         fn a_timeline_draws_in_its_zone_and_a_bar_collects_picks(cx: &mut TestAppContext) {
             cx.executor().allow_parking();
@@ -4871,6 +5136,7 @@ filter "channel" { plot = plot.channels }
         let file = model::parse(BOARD).unwrap();
         let spec = model::validate(&file).unwrap();
         let none = HashMap::new();
+        let no_text = HashMap::new();
         let mut web = HashMap::new();
         web.insert(
             "channel".to_string(),
@@ -4886,13 +5152,66 @@ filter "channel" { plot = plot.channels }
         };
         // A reload reads everything again.
         assert_eq!(
-            names(rerun_set(&spec, true, &none, &none)),
+            names(rerun_set(&spec, true, (&none, &no_text), (&none, &no_text))),
             ["by_channel", "count", "total"]
         );
         // A pick re-runs the query that reads it — not the picking plot's own.
-        assert_eq!(names(rerun_set(&spec, false, &web, &none)), ["total"]);
+        assert_eq!(
+            names(rerun_set(&spec, false, (&web, &no_text), (&none, &no_text))),
+            ["total"]
+        );
         // The same pick again changes nothing.
-        assert!(rerun_set(&spec, false, &web, &web).is_empty());
+        assert!(rerun_set(&spec, false, (&web, &no_text), (&web, &no_text)).is_empty());
+    }
+
+    /// A typed filter starts at its default, what is typed replaces it, and
+    /// blank filters nothing; only the queries that read it run again.
+    #[test]
+    fn typed_text_narrows_every_query_that_reads_it() {
+        let _guard = crate::compute::db::connection_guard();
+        crate::compute::db::open_memory().unwrap();
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("target/view-tests")
+            .join(format!("typed-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("orders.csv"),
+            "channel,amount\nweb,10\nshop,20\nweb,5\n,1\n",
+        )
+        .unwrap();
+        let board = BOARD
+            .replace("filter \"channel\" { plot = plot.channels }", "")
+            .replace("$channel", "$size")
+            + "filter \"size\" {\n  type = \"number\"\n  column = amount\n  default = \">= 10\"\n}\n";
+        let path = dir.join("board.dash");
+        std::fs::write(&path, &board).unwrap();
+        let none = HashMap::new();
+        let mut typed = HashMap::new();
+
+        let fresh = load(&path, None, (&none, &typed), &HashMap::new());
+        assert_eq!(fresh.spec_error, None);
+        assert_eq!(total(&fresh), "30", "the default is in force");
+
+        typed.insert("size".to_string(), "< 10, null".to_string());
+        let spec = fresh.spec.clone().unwrap();
+        let ran = HashMap::new();
+        let rerun: Vec<String> = rerun_set(&spec, false, (&none, &typed), (&none, &ran))
+            .into_iter()
+            .collect();
+        assert_eq!(rerun, ["total"]);
+        let narrowed = load(&path, None, (&none, &typed), &fresh.outcomes);
+        assert_eq!(total(&narrowed), "6", "amounts 5 and 1");
+        assert!(
+            Arc::ptr_eq(&fresh.results["count"], &narrowed.results["count"]),
+            "a query that reads no filter is reused"
+        );
+
+        typed.insert("size".to_string(), "  ".to_string());
+        assert_eq!(
+            total(&load(&path, None, (&none, &typed), &narrowed.outcomes)),
+            "36",
+            "blank filters nothing, default or not"
+        );
     }
 
     #[test]
@@ -4910,8 +5229,9 @@ filter "channel" { plot = plot.channels }
         .unwrap();
         let path = dir.join("board.dash");
         std::fs::write(&path, BOARD).unwrap();
+        let no_text = HashMap::new();
 
-        let fresh = load(&path, None, &HashMap::new(), &HashMap::new());
+        let fresh = load(&path, None, (&HashMap::new(), &no_text), &HashMap::new());
         assert_eq!(fresh.spec_error, None);
         assert_eq!(total(&fresh), "36");
 
@@ -4923,7 +5243,7 @@ filter "channel" { plot = plot.channels }
                 values: vec![Some("web".into())],
             },
         );
-        let narrowed = load(&path, None, &picks, &fresh.outcomes);
+        let narrowed = load(&path, None, (&picks, &no_text), &fresh.outcomes);
         assert_eq!(total(&narrowed), "15");
         // The picking plot's own query is not narrowed, and neither it nor a
         // query that reads no filter ran again: the same result comes back.
@@ -4937,17 +5257,26 @@ filter "channel" { plot = plot.channels }
 
         // The grid's NULL picks the rows with no channel.
         picks.get_mut("channel").unwrap().values = vec![None];
-        assert_eq!(total(&load(&path, None, &picks, &narrowed.outcomes)), "1");
+        assert_eq!(
+            total(&load(&path, None, (&picks, &no_text), &narrowed.outcomes)),
+            "1"
+        );
 
         // Several values read any of them, NULL included.
         picks.get_mut("channel").unwrap().values = vec![Some("web".into()), Some("shop".into())];
-        assert_eq!(total(&load(&path, None, &picks, &narrowed.outcomes)), "35");
+        assert_eq!(
+            total(&load(&path, None, (&picks, &no_text), &narrowed.outcomes)),
+            "35"
+        );
         picks.get_mut("channel").unwrap().values = vec![Some("shop".into()), None];
-        assert_eq!(total(&load(&path, None, &picks, &narrowed.outcomes)), "21");
+        assert_eq!(
+            total(&load(&path, None, (&picks, &no_text), &narrowed.outcomes)),
+            "21"
+        );
         picks.get_mut("channel").unwrap().values = vec![None];
 
         // A reload reuses nothing: every query runs.
-        let reloaded = load(&path, None, &picks, &HashMap::new());
+        let reloaded = load(&path, None, (&picks, &no_text), &HashMap::new());
         assert!(!Arc::ptr_eq(
             &fresh.results["count"],
             &reloaded.results["count"]
@@ -4978,7 +5307,12 @@ filter "seen" { plot = plot.times }
 "#,
         )
         .unwrap();
-        let run = load(&path, None, &HashMap::new(), &HashMap::new());
+        let run = load(
+            &path,
+            None,
+            (&HashMap::new(), &HashMap::new()),
+            &HashMap::new(),
+        );
         assert_eq!(run.spec_error, None);
         assert_eq!(
             run.results["times"].rows[0],

@@ -9,6 +9,7 @@
 //! src/workspace/spec/model.rs    what the tree means, checked without a database
 //! src/workspace/spec/source.rs   `source` blocks: named data files, as each query's CTEs
 //! src/workspace/spec/filter.rs   `filter` blocks: a click's pick, as `$name` predicates
+//! src/workspace/spec/expression.rs  what a typed filter reads: Malloy-style filter expressions
 //! src/workspace/spec/mod.rs      `ducklocal check`, the command half
 //! src/workspace/spec/prepare.rs  a plot's data, derived from its query's result once
 //! src/workspace/spec/plot.rs     the plots the catalog charts cannot draw honestly
@@ -32,6 +33,7 @@
 pub mod comment_card;
 pub mod comments;
 pub mod complete;
+pub mod expression;
 pub mod filter;
 pub mod format;
 pub mod highlight;
@@ -280,6 +282,9 @@ pub(crate) fn check_source_on(
     // check runs and each plot while its query does.
     let _checking = announce.then(|| presence::Checking::start(&file));
     let mut failures = Vec::new();
+    let no_picks = std::collections::HashMap::new();
+    let no_typing = std::collections::HashMap::new();
+    let clock = expression::Clock::now(spec.timezone.as_deref().and_then(zone::Zone::parse));
     for (index, query) in spec.queries.iter().enumerate() {
         let plots: Vec<String> = spec
             .plots
@@ -297,9 +302,13 @@ pub(crate) fn check_source_on(
             )
         };
         // What runs is the query with the sources it names in front of
-        // it — the same SQL the dashboard runs, with nothing picked.
+        // it — the same SQL the dashboard opens with: nothing picked, and
+        // every typed filter at its default.
         let sql = source::expand(
-            &filter::neutral(&query.sql),
+            &filter::apply(
+                &query.sql,
+                &filter::predicates_for(&spec, query, &no_picks, &no_typing, &clock),
+            ),
             &spec.sources,
             &spec.views,
             &base,
@@ -503,7 +512,9 @@ pub(crate) fn check_source_on(
         }).collect::<Vec<_>>(),
         "filters": spec.filters.iter().map(|f| json!({
             "name": f.name,
-            "plot": f.plot,
+            "plot": (!f.plot.is_empty()).then_some(&f.plot),
+            "type": f.typed.as_ref().map(|typed| typed.kind.name()),
+            "default": f.typed.as_ref().and_then(|typed| typed.default.as_ref()),
             "column": f.column,
             "queries": spec.queries.iter()
                 .filter(|q| spec.filters_of(q).iter().any(|used| used.name == f.name))
@@ -627,6 +638,29 @@ fn unpickable(
         let Some(picked) = spec.filters.iter().find(|f| f.name == name) else {
             continue;
         };
+        // A typed filter narrows every query that reads it, whatever is
+        // typed: `null` binds for a column of any type, so only a missing
+        // column fails.
+        if let Some(typed) = &picked.typed {
+            let clock = expression::Clock::now(None);
+            let Ok(predicate) = expression::predicate(typed.kind, &picked.column, "null", &clock)
+            else {
+                continue;
+            };
+            let sql = filter::apply(
+                &query.sql,
+                &std::collections::HashMap::from([(name.clone(), predicate)]),
+            );
+            if let Err(error) = bind(&sql) {
+                let reason = error.lines().next().unwrap_or_default().to_string();
+                problems.push(format!(
+                    "${name} compares {:?}, a typed filter, and this query has \
+                     no such column, so typing in it fails the query: {reason}",
+                    picked.column
+                ));
+            }
+            continue;
+        }
         let Some(picking) = spec.plots.iter().find(|plot| plot.name == picked.plot) else {
             continue;
         };
@@ -641,7 +675,7 @@ fn unpickable(
         };
         let sql = filter::apply(
             &query.sql,
-            &std::collections::HashMap::from([(name.clone(), pick)]),
+            &std::collections::HashMap::from([(name.clone(), pick.predicate())]),
         );
         if let Err(error) = bind(&sql) {
             let reason = error.lines().next().unwrap_or_default().to_string();

@@ -21,7 +21,7 @@ query "totals" {
                 ELSE count(DISTINCT channel) || ' channels' END AS channel_scope,
            count(DISTINCT region) || ' regions, ' || count(DISTINCT date) || ' days' AS spread
     FROM orders
-    WHERE $channel
+    WHERE $channel AND $period
   SQL
 }
 
@@ -31,7 +31,7 @@ query "busiest" {
   sql = <<SQL
     SELECT sum(orders) AS orders, strftime(date, '%a, %b %-d') AS day
     FROM orders
-    WHERE $channel
+    WHERE $channel AND $period
     GROUP BY date
     ORDER BY orders DESC
     LIMIT 1
@@ -42,6 +42,7 @@ query "revenue_by_channel" {
   sql = <<SQL
     SELECT channel, sum(revenue) AS revenue
     FROM orders
+    WHERE $period
     GROUP BY channel
     ORDER BY revenue DESC
   SQL
@@ -51,7 +52,7 @@ query "daily_orders" {
   sql = <<SQL
     SELECT date, channel, sum(orders) AS orders
     FROM orders
-    WHERE $channel
+    WHERE $channel AND $period
     GROUP BY date, channel
     ORDER BY date, channel
   SQL
@@ -123,4 +124,12 @@ plot "orders" {
 // Nothing picked, `$channel` is TRUE.
 filter "channel" {
   plot = plot.revenue
+}
+
+// A box above the plots takes a span of time, typed as a Malloy filter
+// expression: `2026-09-01 to 2026-09-08`, `2026-09`, `last week`. Every
+// query that reads `$period` is narrowed; left empty, it is TRUE.
+filter "period" {
+  type   = "time"
+  column = date
 }

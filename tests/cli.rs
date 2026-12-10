@@ -2911,6 +2911,74 @@ filter "day" {
         .contains("\"nope\""));
 }
 
+/// A typed filter's default is in force when the check runs the queries, as
+/// it is when the dashboard opens; a default that does not parse, or a query
+/// without the column, is the spec's mistake.
+#[test]
+fn check_runs_queries_with_typed_filters_at_their_defaults() {
+    let s = Sandbox::new();
+    std::fs::write(
+        s.0.join("orders.csv"),
+        "day,channel,amount\n2026-01-01,web,10\n2026-01-15,shop,20\n2026-02-02,web,5\n",
+    )
+    .unwrap();
+    let spec = r#"
+source "orders" { path = "orders.csv" }
+query "rows" { sql = "SELECT day, channel, amount FROM orders WHERE $period AND $channel" }
+query "all" { sql = "SELECT count(*) AS n FROM orders WHERE $channel" }
+plot "rows" { type = "table" query = query.rows }
+plot "all" { type = "card" query = query.all }
+filter "period" {
+  type    = "time"
+  column  = day
+  default = "2026-01"
+}
+filter "channel" {
+  type   = "string"
+  column = channel
+}
+"#;
+    std::fs::write(s.0.join("board.dash"), spec).unwrap();
+    let out = s.object(&["check", "board.dash"]);
+    let rows = out["queries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|q| q["name"] == "rows")
+        .unwrap();
+    assert_eq!(rows["rows"], 2, "January's two orders: {out}");
+    let filters = out["filters"].as_array().unwrap();
+    assert_eq!(filters[0]["type"], "time");
+    assert_eq!(filters[0]["default"], "2026-01");
+    assert_eq!(filters[0]["plot"], Value::Null);
+    assert_eq!(filters[1]["queries"], json!(["rows", "all"]));
+
+    std::fs::write(
+        s.0.join("bad.dash"),
+        spec.replace("2026-01\"", "Jan 2026\""),
+    )
+    .unwrap();
+    let error = s.error(&["check", "bad.dash"], 2, "spec");
+    let message = error["error"]["message"].as_str().unwrap();
+    assert!(message.contains("bad.dash:10:"), "{message}");
+    assert!(message.contains("a time filter reads"), "{message}");
+
+    std::fs::write(
+        s.0.join("column.dash"),
+        spec.replace(
+            "SELECT count(*) AS n FROM orders WHERE $channel",
+            "SELECT count(*) AS n FROM (SELECT day FROM orders) WHERE $channel",
+        ),
+    )
+    .unwrap();
+    let error = s.error(&["check", "column.dash"], 1, "sql");
+    let message = error["error"]["message"].as_str().unwrap();
+    assert!(
+        message.contains("$channel compares \"channel\", a typed filter"),
+        "{message}"
+    );
+}
+
 /// An agent answers review threads by id, and starts them only on a plot the
 /// spec has.
 #[test]

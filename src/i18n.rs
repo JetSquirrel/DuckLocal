@@ -1608,6 +1608,10 @@ static STRINGS: &[(&str, &str, &str)] = &[
     ("dashboard.filter.label", "筛选", "Filtered by"),
     ("dashboard.filter.clear", "清除此筛选。重新打开看板会清除所有筛选选择。", "Clear this filter. Reopening the dashboard clears all selections."),
     ("dashboard.filter.clear_all", "全部清除", "Clear all"),
+    ("dashboard.typed.placeholder.time", "如 last 30 days、2026-Q3", "e.g. last 30 days, 2026-Q3"),
+    ("dashboard.typed.placeholder.string", "如 web, app%, -test", "e.g. web, app%, -test"),
+    ("dashboard.typed.placeholder.number", "如 >= 10 and < 100", "e.g. >= 10 and < 100"),
+    ("dashboard.typed.press_enter", "按回车应用", "Press Enter to apply"),
     (
         "dashboard.timezone",
         "带时区的时间按 {} 显示",

@@ -117,9 +117,15 @@ pub(crate) fn complete(source: &str, line: usize, col: usize) -> Vec<Completion>
             .collect();
     }
 
-    // The attributes whose value is one of a fixed set of strings.
+    // The attributes whose value is one of a fixed set of strings. A
+    // filter's `type` is what it compares, not a plot's kind.
+    let types = if block_at(source, &lines, line, &before).as_deref() == Some("filter") {
+        (super::expression::KINDS, "filter type")
+    } else {
+        (model::PLOT_TYPES, "plot type")
+    };
     let choices = [
-        ("type", model::PLOT_TYPES, "plot type"),
+        ("type", types.0, types.1),
         ("size_scale", model::SIZE_SCALES, "size scale"),
         ("tone", model::TONES, "card tone"),
         ("format", super::format::FORMATS, "number format"),
@@ -158,6 +164,8 @@ pub(crate) fn complete(source: &str, line: usize, col: usize) -> Vec<Completion>
                 attribute("plot", "filter"),
                 attribute("column", "filter"),
                 attribute("multiple", "filter"),
+                attribute("type", "filter"),
+                attribute("default", "filter"),
             ]
         }
         Some(kind) if kind == "dashboard" => vec![attribute("timezone", "dashboard")],
@@ -500,7 +508,12 @@ mod tests {
             "plot \"channels\" {\n  type = \"bar\"\n}\nfilter \"c\" {\n  plot = plot.\n}\n";
         assert_eq!(
             labels(&complete(source, 5, 3)),
-            ["plot", "column", "multiple"]
+            ["plot", "column", "multiple", "type", "default"]
+        );
+        let typed = "filter \"p\" {\n  type = \n}\n";
+        assert_eq!(
+            labels(&complete(typed, 2, 10)),
+            ["time", "string", "number"]
         );
         assert_eq!(labels(&complete(source, 5, 15)), ["channels"]);
     }
