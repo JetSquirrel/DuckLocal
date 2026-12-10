@@ -3101,46 +3101,60 @@ mod tests {
             })
             .opened(cx)
             .expect("open test window");
-        cx.update_window(window, |_, window, cx| {
-            let found = super::Workspace::of_window(window, cx).expect("the window's workspace");
-            assert_eq!(found, workspace);
-            let cells = || {
-                vec![
-                    Cell {
-                        kind: CellKind::Sql,
-                        source: "SELECT 1 AS n".into(),
-                        name: Some("monthly".into()),
-                    },
-                    Cell {
-                        kind: CellKind::Plot,
-                        source: "data = monthly\ntype = \"bar\"\nx = n".into(),
-                        name: None,
-                    },
-                ]
-            };
-            workspace.update(cx, |workspace, cx| {
-                workspace.send_to_notebook(super::Destination::New, cells(), window, cx)
-            });
-            let notebook = |cx: &gpui_kit::App| {
-                let tab = workspace.read(cx).tabs.last().unwrap();
-                tab.as_notebook().expect("a notebook in front").host.clone()
-            };
-            let doc = notebook(cx).read(cx).document(cx);
-            assert_eq!(doc.cells, cells());
+        let host = cx
+            .update_window(window, |_, window, cx| {
+                let found =
+                    super::Workspace::of_window(window, cx).expect("the window's workspace");
+                assert_eq!(found, workspace);
+                let cells = || {
+                    vec![
+                        Cell {
+                            kind: CellKind::Sql,
+                            source: "SELECT 1 AS n".into(),
+                            name: Some("monthly".into()),
+                        },
+                        Cell {
+                            kind: CellKind::Plot,
+                            source: "data = monthly\ntype = \"bar\"\nx = n".into(),
+                            name: None,
+                        },
+                    ]
+                };
+                workspace.update(cx, |workspace, cx| {
+                    workspace.send_to_notebook(super::Destination::New, cells(), window, cx)
+                });
+                let notebook = |cx: &gpui_kit::App| {
+                    let tab = workspace.read(cx).tabs.last().unwrap();
+                    tab.as_notebook().expect("a notebook in front").host.clone()
+                };
+                let doc = notebook(cx).read(cx).document(cx);
+                assert_eq!(doc.cells, cells());
 
-            let id = workspace.read(cx).tabs.last().unwrap().id();
-            workspace.update(cx, |workspace, cx| {
-                workspace.send_to_notebook(super::Destination::Tab(id), cells(), window, cx)
-            });
-            let doc = notebook(cx).read(cx).document(cx);
-            assert_eq!(doc.cells.len(), 4);
-            assert_eq!(doc.cells[2].name.as_deref(), Some("monthly_2"));
-            assert!(
-                doc.cells[3].source.starts_with("data = monthly_2\n"),
-                "{}",
-                doc.cells[3].source
-            );
-        })
-        .unwrap();
+                let id = workspace.read(cx).tabs.last().unwrap().id();
+                workspace.update(cx, |workspace, cx| {
+                    workspace.send_to_notebook(super::Destination::Tab(id), cells(), window, cx)
+                });
+                let doc = notebook(cx).read(cx).document(cx);
+                assert_eq!(doc.cells.len(), 4);
+                assert_eq!(doc.cells[2].name.as_deref(), Some("monthly_2"));
+                assert!(
+                    doc.cells[3].source.starts_with("data = monthly_2\n"),
+                    "{}",
+                    doc.cells[3].source
+                );
+                notebook(cx)
+            })
+            .unwrap();
+        // The runs those cells started use the connection this test holds,
+        // on threads the executor does not wait for. Left running, one can
+        // still be inside DuckDB when the test process exits.
+        for _ in 0..500 {
+            cx.run_until_parked();
+            if !cx.update(|cx| host.read(cx).is_running()) {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        panic!("timed out waiting for the notebook's runs");
     }
 }
