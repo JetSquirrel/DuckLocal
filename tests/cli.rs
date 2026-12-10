@@ -3121,7 +3121,9 @@ fn schema_says_when_it_left_files_out() {
     );
     let hint = error["error"]["hint"].as_str().unwrap();
     assert!(hint.contains("first 256 files"), "{hint}");
-    let one = s.object(&["schema", "many", "--table", "many/f001.csv"]);
+    // By the name the listing gave it: the separator is the platform's.
+    let name = out["relations"][1]["name"].as_str().unwrap();
+    let one = s.object(&["schema", "many", "--table", name]);
     assert_eq!(one["files_truncated"], true);
 
     std::fs::create_dir_all(s.0.join("few")).unwrap();
