@@ -146,7 +146,20 @@
               },
               "sql": { "type": "string" },
               "error": { "type": "string" },
-              "chart": { "type": "object" }
+              "chart": { "type": "object" },
+              "execution": {
+                "type": "object",
+                "description": "Where the result was computed. `local` is this machine's embedded DuckDB.",
+                "required": ["target", "engine", "version"],
+                "properties": {
+                  "target": {
+                    "type": "string",
+                    "description": "`local` (this machine's embedded DuckDB) is the only target today. Remote targets will add values without a schema_version bump, so treat an unknown value as remote rather than invalid."
+                  },
+                  "engine": { "type": "string" },
+                  "version": { "type": "string" }
+                }
+              }
             }
           }
         }

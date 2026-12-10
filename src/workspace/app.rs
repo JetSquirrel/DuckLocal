@@ -546,31 +546,20 @@ impl DuckLocalApp {
     /// revision, like `limits`: a query holding the connection leaves the list
     /// unknown, and that does not change what the window shows.
     fn add_connections(&self, snapshot: &mut serde_json::Value, cx: &App) {
-        use crate::context::catalog::connections::{self, AttachedFile};
+        use crate::context::catalog::connections;
         let state = self.state.read(cx);
         let databases =
             crate::compute::db::try_with_connection(connections::databases_of).and_then(Result::ok);
         snapshot["connections"] =
             connections::describe(state.s3_config.as_ref(), databases.as_deref());
-        let attached: Vec<AttachedFile> = state
-            .attached_files
-            .iter()
-            .map(|file| AttachedFile {
-                name: &file.view_name,
-                path: &file.path,
-            })
-            .collect();
+        // Where each result's data is. Where it was computed is the result's
+        // own `execution`, set when it ran.
         let tabs = snapshot["tabs"].as_array_mut().into_iter().flatten();
         for tab in tabs {
             let Some(sql) = tab["result"]["sql"].as_str().map(str::to_string) else {
                 continue;
             };
-            tab["result"]["reach"] = connections::reach(
-                &sql,
-                &attached,
-                databases.as_deref(),
-                state.s3_config.is_some(),
-            );
+            tab["result"]["reach"] = state.reach(&sql, databases.as_deref());
         }
     }
 

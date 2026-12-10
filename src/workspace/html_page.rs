@@ -244,6 +244,7 @@ mod tests {
             rows,
             truncated: false,
             elapsed_ms: 3,
+            execution: crate::compute::execution::Execution::local(),
         }
     }
 

@@ -1737,9 +1737,12 @@ impl Workspace {
                     let range = executed.script.steps[ix].piece.range.clone();
                     Self::mark_sql_error(&query, range, error, cx);
                 }
+                let execution = executed.script.execution.clone();
                 let steps = executed.publish(&state, &sql, cx);
+                let placement = crate::workspace::ui::run::placement(&state, &sql, cx);
                 query.results.update(cx, |results, cx| {
                     results.set_script(steps, sql.clone(), window, cx);
+                    results.set_provenance(Some(execution), placement, cx);
                 });
                 cx.notify();
             })
@@ -2805,7 +2808,13 @@ mod tests {
                     outcome: Some(Ok(QueryOutcome::Rows(rows))),
                 };
                 query.results.update(cx, |results, cx| {
-                    results.set_script(vec![step], sql.clone(), window, cx)
+                    results.set_script(vec![step], sql.clone(), window, cx);
+                    // As a run hands it over: where it ran comes with it.
+                    results.set_provenance(
+                        Some(crate::compute::execution::Execution::local()),
+                        None,
+                        cx,
+                    );
                 });
                 tab
             });
@@ -2825,6 +2834,8 @@ mod tests {
             assert_eq!(result["view"], "table");
             assert_eq!(result["row_count"], 100);
             assert_eq!(result["truncated"], true);
+            assert_eq!(result["execution"]["target"], "local");
+            assert_eq!(result["execution"]["engine"], "duckdb");
             assert_eq!(
                 result["preview"].as_array().unwrap().len(),
                 crate::workspace::remote::STATE_PREVIEW_ROWS

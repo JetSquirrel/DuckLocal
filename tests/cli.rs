@@ -288,6 +288,9 @@ fn limits_zero_rows_and_actual_ddl_dml_results() {
         assert_eq!(out["total_rows_exact"], true);
     }
     let out = s.success(&["query", "--sql", "SELECT * FROM range(1001)"]);
+    // Where it ran, beside what it returned.
+    assert_eq!(out["execution"]["target"], "local");
+    assert_eq!(out["execution"]["engine"], "duckdb");
     assert_eq!(out["row_count"], 1000);
     assert_eq!(out["truncated"], true);
     assert_eq!(out["total_rows"], 1001);
@@ -2600,6 +2603,8 @@ fn a_notebook_run_leaves_a_record_and_cells_say_what_changed() {
     let made = last(&cells, 1);
     assert_eq!(made["status"], "ok");
     assert_eq!(made["by"], "cli");
+    assert_eq!(made["execution"]["target"], "local");
+    assert_eq!(made["execution"]["engine"], "duckdb");
     assert_eq!(made["holds"], "unchanged");
     assert_eq!(made["since"], json!([]));
     assert_eq!(made["sources"][0]["ref"], "orders.csv");

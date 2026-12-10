@@ -153,6 +153,26 @@ impl AppState {
         self.is_ready
     }
 
+    /// How far `sql` reaches for its data (`context::catalog::connections::reach`),
+    /// against the files attached here and the connection's `databases`
+    /// (`None` when the connection could not be asked).
+    pub fn reach(
+        &self,
+        sql: &str,
+        databases: Option<&[crate::context::catalog::connections::Database]>,
+    ) -> serde_json::Value {
+        use crate::context::catalog::connections::{self, AttachedFile};
+        let attached: Vec<AttachedFile> = self
+            .attached_files
+            .iter()
+            .map(|file| AttachedFile {
+                name: &file.view_name,
+                path: &file.path,
+            })
+            .collect();
+        connections::reach(sql, &attached, databases, self.s3_config.is_some())
+    }
+
     /// Whether anything is open to query: at least one attached file, or a
     /// table or view in the current connection. Drives the workspace's
     /// first-run screen.

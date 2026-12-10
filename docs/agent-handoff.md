@@ -35,7 +35,7 @@ A preview still holds real data from the person's result, and `sql` holds their 
 
 ### What the window can reach
 
-`connections` says what the window's connection reaches beyond this machine, and `result.reach` says how far each result went. Both are metadata, and reading them makes no network request: nothing here probes a server, so `location: "remote"` says where a database is and not that it still answers.
+`connections` says what the window's connection reaches beyond this machine, `result.reach` says how far each result went for its data, and `result.execution` says where it was computed. All three are metadata, and reading them makes no network request: nothing here probes a server, so `location: "remote"` says where a database is and not that it still answers.
 
 | Field | Meaning |
 |---|---|
@@ -44,13 +44,14 @@ A preview still holds real data from the person's result, and `sql` holds their 
 | `result.reach.reach` | `local`, `remote` or `unknown`. |
 | `result.reach.remote_sources` | The addresses and attached database names it names. |
 | `result.reach.uses_credentials` | It reads `s3://` while S3 is configured, so it uses the person's key. |
+| `result.execution` | Where the result was computed: `target` (`local`, this machine's embedded DuckDB, the only one today; read a value you don't know as remote, since new targets keep the schema version), `engine` and `version`. Data and compute are told apart: a `local` run can read `remote` data. Absent for a result the window did not run, such as a notebook cell shown from its cache. |
 
 `reach` is read from the SQL alone, so it has limits:
 
 - **A local view over remote data reads as `local`.** So does a table created from remote data earlier. `local` means nothing it names is remote.
 - **`unknown` means it can't say.** That covers a statement that isn't a SELECT, a table function other than the file readers (`glob`, for one), and a bare table name while a remote database is attached, since a `USE` may have moved it there.
 
-An address has its query string removed, and anything that still looks like a credential, including a password before the host, reads as `[not recorded: may hold credentials]`. `connections` and `reach` are outside the revision.
+An address has its query string removed, and anything that still looks like a credential, including a password before the host, reads as `[not recorded: may hold credentials]`. `connections` and `reach` are outside the revision. `execution` is set with the result it describes, so it is inside.
 
 ### SQL that may hold a key
 

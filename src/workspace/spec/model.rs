@@ -1310,7 +1310,7 @@ fn closest<'a>(text: &str, known: impl IntoIterator<Item = &'a str>) -> Option<&
         .into_iter()
         .map(|name| {
             (
-                crate::workspace::cli::edit_distance(&text, &name.to_ascii_lowercase()),
+                crate::text::edit_distance(&text, &name.to_ascii_lowercase()),
                 name,
             )
         })

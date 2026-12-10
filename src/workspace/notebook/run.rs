@@ -174,6 +174,7 @@ pub(crate) fn cell_run(
     restricted: bool,
     database: Option<&Path>,
     by: &str,
+    execution: &crate::compute::execution::Execution,
 ) -> CellRun {
     // A column can be named by a literal (`SELECT 'hunter2'`) and an error
     // can quote one, so SQL that may hold a credential keeps neither.
@@ -183,6 +184,7 @@ pub(crate) fn cell_run(
         "sql_hash": lineage::safe_hash(source),
         "ran_at": lineage::now(),
         "by": by,
+        "execution": execution.describe(),
         "elapsed_ms": elapsed_ms as u64,
         "restricted": restricted,
         "statements": reading.statements,
@@ -226,16 +228,19 @@ pub(crate) fn cell_run(
 }
 
 /// The record entry for a script the window ran: what its statements that
-/// ran read and made, from `base`, and the outcome its results panel opens
-/// on. Its index is the caller's to set, once it knows where the cell is.
+/// ran read and made, from `base`, the outcome its results panel opens on,
+/// and where it ran. Its index is the caller's to set, once it knows where
+/// the cell is.
 pub(crate) fn window_run(
     sql: &str,
-    steps: &[crate::compute::script::Step],
+    script: &crate::compute::script::ScriptOutcome,
     base: &Path,
     database: Option<&Path>,
 ) -> CellRun {
     use crate::compute::query::QueryOutcome;
     use crate::compute::script::PieceKind;
+    let steps = &script.steps;
+    let execution = &script.execution;
     let mut reading = Reading::new();
     let mut elapsed_ms = 0u128;
     for step in steps {
@@ -272,7 +277,7 @@ pub(crate) fn window_run(
         _ => Ended::Ok(None),
     };
     cell_run(
-        0, sql, reading, ended, elapsed_ms, false, database, "window",
+        0, sql, reading, ended, elapsed_ms, false, database, "window", execution,
     )
 }
 
@@ -556,6 +561,7 @@ mod tests {
                     false,
                     None,
                     "test",
+                    &crate::compute::execution::Execution::local(),
                 )
             })
             .collect();

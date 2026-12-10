@@ -350,6 +350,7 @@ impl Notebook {
         {
             return;
         }
+        let placement = crate::workspace::ui::run::placement(&self.state, &sql, cx);
         let results = cx.new(|cx| ResultsPanel::new(window, cx));
         results.update(cx, |results, cx| {
             results.set_outcome(
@@ -357,7 +358,9 @@ impl Notebook {
                 sql,
                 window,
                 cx,
-            )
+            );
+            // The cache keeps rows, not where they were computed.
+            results.set_provenance(None, placement, cx);
         });
         let cell = &mut self.cells[ix];
         cell.results = Some(results);
@@ -1068,7 +1071,7 @@ impl Notebook {
                 let kept = notebook.map(|notebook| {
                     let entry = run::window_run(
                         &run_sql,
-                        &executed.script.steps,
+                        &executed.script,
                         run::base_of(&notebook),
                         database.as_deref(),
                     );
@@ -1170,6 +1173,7 @@ impl Notebook {
                 cx,
             );
         }
+        let execution = executed.script.execution.clone();
         let steps = executed.publish(state, &sql, cx);
         // The cell may have been deleted while it ran: the history and the
         // catalog still took the run, but there is nowhere to show it.
@@ -1183,8 +1187,10 @@ impl Notebook {
             }
         };
         let shown_sql = sql.clone();
+        let placement = crate::workspace::ui::run::placement(state, &sql, cx);
         results.update(cx, |results, cx| {
-            results.set_script(steps, shown_sql, window, cx)
+            results.set_script(steps, shown_sql, window, cx);
+            results.set_provenance(Some(execution), placement, cx);
         });
         let cell = &mut self.cells[ix];
         cell.run = RunState::Idle;

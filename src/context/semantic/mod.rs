@@ -24,7 +24,7 @@ use std::path::{Path, PathBuf};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
-use crate::workspace::cli::{parse_args, Arg, CliError, FlagSpec, Format};
+use crate::args::{parse_args, Arg, CliError, FlagSpec, Format};
 use compile::{Order, Request};
 
 pub(crate) const HELP: &str = "\
@@ -206,7 +206,7 @@ fn request_flag(arg: &Arg, request: &mut Request) -> Result<bool, CliError> {
             }
         }
         Arg::Flag("--limit", Some(value)) => {
-            request.limit = Some(crate::workspace::cli::row_limit(value)? as u64);
+            request.limit = Some(crate::args::row_limit(value)? as u64);
         }
         _ => return Ok(false),
     }
@@ -408,7 +408,7 @@ fn query_command(args: &[OsString]) -> Result<String, CliError> {
             Arg::Positional(value) => model_path(&mut path, &value)?,
             Arg::Flag("--views", Some(value)) => views = Some(PathBuf::from(value)),
             Arg::Flag("--database", Some(value)) => {
-                database = Some(crate::workspace::cli::database_path(&value)?);
+                database = Some(crate::args::database_path(&value)?);
             }
             Arg::Flag("--format", Some(value)) => format = Format::parse(&value)?,
             _ => return Err(unexpected("query")),

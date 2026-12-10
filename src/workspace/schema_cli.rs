@@ -395,7 +395,7 @@ fn closest_name<'a>(relations: &'a [Relation], wanted: &str) -> Option<&'a str> 
     relations
         .iter()
         .map(|r| {
-            let distance = crate::workspace::cli::edit_distance(&wanted, &r.name.to_lowercase());
+            let distance = crate::text::edit_distance(&wanted, &r.name.to_lowercase());
             (distance, r.name.as_str())
         })
         // A short name is a few edits from anything; it has to keep most of
