@@ -73,10 +73,12 @@ fn perf_g_capped_chart_allocations() {
         panic!()
     };
     let (baseline, old_count) = probe("G1 baseline: allocate every category", || {
-        crate::ui::chart::collect_plot_rows(&result, &[1], usize::MAX)
+        let (rows, total, _) = crate::ui::chart::collect_plot_rows(&result, &[1], usize::MAX);
+        (rows, total)
     });
     let (capped, new_count) = probe("G2 capped: retain 200 categories", || {
-        crate::ui::chart::collect_plot_rows(&result, &[1], 200)
+        let (rows, total, _) = crate::ui::chart::collect_plot_rows(&result, &[1], 200);
+        (rows, total)
     });
     assert_eq!(old_count, new_count);
     assert_eq!(capped.len(), 200);

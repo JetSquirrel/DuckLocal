@@ -10,7 +10,7 @@
 //! itself is rebuilt on every frame, and hands the cached rows to the chart as
 //! `Rc`s so a frame costs refcount bumps rather than a copy of the row set.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -189,22 +189,33 @@ pub struct ChartData {
 
 type RawPlotRow = (usize, SharedString, Vec<f64>);
 
-/// Validate every row for an accurate notice, retaining only drawable rows.
+/// The drawable rows of `result`, one per distinct band in first-appearance
+/// order. Rows that share a band average into one, as a dashboard's
+/// duplicate cells do: drawn one each, they would pile up on a single band,
+/// and its hover would read whichever row came first. At most `limit` bands
+/// are kept. Returns them, how many distinct bands the valid rows hold in
+/// all, and how many valid rows the kept bands were made from.
 pub(crate) fn collect_plot_rows(
     result: &QueryResult,
     value_ixes: &[usize],
     limit: usize,
-) -> (Vec<RawPlotRow>, usize) {
-    let mut raw = Vec::new();
-    let mut total = 0;
+) -> (Vec<RawPlotRow>, usize, usize) {
+    let mut raw: Vec<RawPlotRow> = Vec::new();
+    let mut counts: Vec<u32> = Vec::new();
+    let mut kept: HashMap<&str, usize> = HashMap::new();
+    // Only counted, for the notice: no row of theirs is kept.
+    let mut left_out: HashSet<&str> = HashSet::new();
+    let mut rows_in = 0;
     for (ix, row) in result.rows.iter().enumerate() {
         let Some(band) = row.first() else { continue };
-        if raw.len() >= limit {
+        let band = band.as_str();
+        let at = kept.get(band).copied();
+        if at.is_none() && raw.len() >= limit {
             if value_ixes
                 .iter()
                 .all(|&col| row.get(col).and_then(|v| parse_number(v)).is_some())
             {
-                total += 1;
+                left_out.insert(band);
             }
             continue;
         }
@@ -217,12 +228,29 @@ pub(crate) fn collect_plot_rows(
                     .filter(|v| v.is_finite())
             })
             .collect();
-        if let Some(values) = values {
-            raw.push((ix, band.clone().into(), values));
-            total += 1;
+        let Some(values) = values else { continue };
+        rows_in += 1;
+        match at {
+            Some(k) => {
+                for (sum, value) in raw[k].2.iter_mut().zip(&values) {
+                    *sum += value;
+                }
+                counts[k] += 1;
+            }
+            None => {
+                kept.insert(band, raw.len());
+                raw.push((ix, band.into(), values));
+                counts.push(1);
+            }
         }
     }
-    (raw, total)
+    for ((_, _, sums), &n) in raw.iter_mut().zip(&counts) {
+        if n > 1 {
+            sums.iter_mut().for_each(|sum| *sum /= f64::from(n));
+        }
+    }
+    let total = raw.len() + left_out.len();
+    (raw, total, rows_in)
 }
 
 impl ChartData {
@@ -277,7 +305,18 @@ impl ChartData {
         // `(source row index, band, one value per series)`.
         let is_time_series = result.columns[0].kind == ColumnKind::Temporal;
         let limit = if is_time_series { usize::MAX } else { MAX_BARS };
-        let (raw, source_bars) = collect_plot_rows(result, &value_ixes, limit);
+        let (raw, source_bars, source_rows) = collect_plot_rows(result, &value_ixes, limit);
+        let averaged = source_rows > raw.len();
+        if averaged {
+            notices.push(trf(
+                "chart.notice.rows_averaged",
+                &[
+                    &source_rows.to_string(),
+                    &raw.len().to_string(),
+                    &result.columns[0].name,
+                ],
+            ));
+        }
         let plotted = if is_time_series {
             let source_points = raw.len();
             let reduced = bucket_average(raw, MAX_POINTS);
@@ -295,10 +334,13 @@ impl ChartData {
             reduced
         } else {
             if source_bars > MAX_BARS {
-                notices.push(trf(
-                    "chart.notice.bars_capped",
-                    &[&MAX_BARS.to_string(), &source_bars.to_string()],
-                ));
+                // Averaged rows are bands, no longer rows.
+                let key = if averaged {
+                    "chart.notice.bands_first"
+                } else {
+                    "chart.notice.bars_capped"
+                };
+                notices.push(trf(key, &[&MAX_BARS.to_string(), &source_bars.to_string()]));
             }
             raw
         };
@@ -1362,7 +1404,12 @@ mod tests {
         let rows: Vec<Vec<String>> = (0..20_160)
             .map(|m| {
                 Vec::from([
-                    format!("2026-08-19 {:02}:{:02}", m / 60 % 24, m % 60),
+                    format!(
+                        "2026-08-{:02} {:02}:{:02}",
+                        1 + m / 1440,
+                        m / 60 % 24,
+                        m % 60
+                    ),
                     "10".into(),
                 ])
             })
@@ -1414,7 +1461,7 @@ mod tests {
             truncated: false,
             text_nulls: Default::default(),
         };
-        let (rows, total) = super::collect_plot_rows(&result, &[1], usize::MAX);
+        let (rows, total, _) = super::collect_plot_rows(&result, &[1], usize::MAX);
         assert_eq!(total, 2);
         assert_eq!(
             rows.iter().map(|row| row.2[0]).collect::<Vec<_>>(),
@@ -1507,13 +1554,46 @@ mod tests {
             truncated: false,
             text_nulls: Default::default(),
         };
-        let (rows, count) = super::collect_plot_rows(&result, &[1], 1);
+        let (rows, count, _) = super::collect_plot_rows(&result, &[1], 1);
         // parse_number accepts infinity, as the existing chart path does.
         assert_eq!(count, 3);
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].0, 2);
         assert_eq!(rows[0].1, "first");
         assert_eq!(rows[0].2, vec![1.]);
+    }
+
+    #[test]
+    fn rows_that_share_a_category_make_one_bar() {
+        // Three groups of a day-per-row result: drawn a row each, the 60
+        // rows of a group would pile up on one band.
+        let rows: Vec<Vec<String>> = (0..180)
+            .map(|i| {
+                Vec::from([
+                    format!("grp-{}", i % 3),
+                    format!("{}", i % 3),
+                    format!("{}", i),
+                ])
+            })
+            .collect();
+        let data = ChartData::prepare(&QueryResult {
+            columns: Vec::from([
+                column("grp", ColumnKind::Text),
+                column("level", ColumnKind::Numeric),
+                column("day", ColumnKind::Numeric),
+            ]),
+            rows,
+            elapsed_ms: 0,
+            truncated: false,
+            text_nulls: Default::default(),
+        });
+        let bands: Vec<&str> = data.rows.iter().map(|r| r.band.as_ref()).collect();
+        assert_eq!(bands, ["grp-0", "grp-1", "grp-2"]);
+        // Each group's mean, and its first row to point back at.
+        assert_eq!(data.rows[1].values, [1., 89.5]);
+        assert_eq!(data.rows[1].ix, 1);
+        let notice = data.notice.unwrap_or_default();
+        assert!(notice.contains("180") && notice.contains("grp"), "{notice}");
     }
 
     #[test]

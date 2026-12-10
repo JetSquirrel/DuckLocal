@@ -977,6 +977,11 @@ static STRINGS: &[(&str, &str, &str)] = &[
         "Showing the largest {} of {} series",
     ),
     (
+        "chart.notice.rows_averaged",
+        "{} 行只有 {} 个不同的 {}，同值的行已取均值",
+        "{} rows hold {} distinct values of {}; rows sharing one are averaged",
+    ),
+    (
         "chart.notice.bars_capped",
         "仅显示前 {} / {} 行",
         "Showing the first {} of {} rows",
