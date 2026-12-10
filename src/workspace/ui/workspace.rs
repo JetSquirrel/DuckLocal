@@ -1299,6 +1299,23 @@ impl Workspace {
         .detach();
     }
 
+    /// The notebooks and dashboards holding edits their files do not, as
+    /// (tab id, title): what quitting or closing the window would lose.
+    pub fn unsaved_documents(&self, cx: &App) -> Vec<(u64, String)> {
+        self.tabs
+            .iter()
+            .filter(|tab| tab.is_dirty(cx))
+            .map(|tab| (tab.id(), tab.title().to_string()))
+            .collect()
+    }
+
+    /// Bring the tab with this id to the front, if it is still open.
+    pub fn show_tab(&mut self, tab_id: u64, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(index) = self.tabs.iter().position(|tab| tab.id() == tab_id) {
+            self.activate_tab(index, window, cx);
+        }
+    }
+
     /// ⌘W and the File menu: the tab in front, asking first if it holds
     /// unsaved edits, the way the tab's own close button does.
     pub fn close_active_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -3156,5 +3173,68 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
         panic!("timed out waiting for the notebook's runs");
+    }
+    /// Quitting or closing the window asks while a notebook holds edits no
+    /// file has: an untitled notebook is not reopened at the next launch.
+    #[gpui_kit::test]
+    fn leaving_asks_while_a_document_is_unsaved(cx: &mut gpui_kit::TestAppContext) {
+        use crate::workspace::notebook::{Cell, CellKind};
+        use gpui_kit::component::{Theme, ThemeMode};
+        use gpui_kit::{AppContext, WindowOptions};
+
+        cx.executor().allow_parking();
+        let _guard = crate::compute::db::connection_guard();
+        crate::compute::db::open_memory().unwrap();
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::workspace::ui::init(cx);
+            Theme::change(ThemeMode::Light, None, cx);
+        });
+        let state = cx.update(|cx| cx.new(crate::workspace::state::AppState::new));
+        let (window, workspace) = cx
+            .update(|cx| {
+                let state = state.clone();
+                gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+                    cx.new(|cx| super::Workspace::new(state, window, cx))
+                })
+            })
+            .opened(cx)
+            .expect("open test window");
+        let may_close = |cx: &mut gpui_kit::TestAppContext| {
+            let state = state.clone();
+            cx.update_window(window, |_, window, cx| {
+                crate::workspace::ui::save_database::may_close(state, window, cx)
+            })
+            .unwrap()
+        };
+        assert!(may_close(cx), "nothing to lose, nothing to ask");
+
+        let host = cx
+            .update_window(window, |_, window, cx| {
+                let cells = vec![Cell {
+                    kind: CellKind::Sql,
+                    source: "SELECT 1 AS n".into(),
+                    name: None,
+                }];
+                workspace.update(cx, |workspace, cx| {
+                    workspace.send_to_notebook(super::Destination::New, cells, window, cx)
+                });
+                let unsaved = workspace.read(cx).unsaved_documents(cx);
+                assert_eq!(unsaved.len(), 1, "{unsaved:?}");
+                let tab = workspace.read(cx).tabs.last().unwrap();
+                tab.as_notebook().unwrap().host.clone()
+            })
+            .unwrap();
+        assert!(!may_close(cx), "the notebook's cells are in no file");
+
+        // The run the cell started uses the connection this test holds.
+        for _ in 0..500 {
+            cx.run_until_parked();
+            if !cx.update(|cx| host.read(cx).is_running()) {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        panic!("timed out waiting for the notebook's run");
     }
 }

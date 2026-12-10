@@ -335,8 +335,8 @@ static STRINGS: &[(&str, &str, &str)] = &[
     ("dialog.remove_files.title", "移除 {} 个文件？", "Remove {} files?"),
     (
         "dialog.remove_file.description",
-        "将从本地文件注册表移除，并删除当前数据库中的视图；原始文件不受影响。",
-        "This removes the file from the local registry and drops its view from the current database. The original file is not affected.",
+        "将从本地文件列表移除，并删除当前数据库中对应的视图；原始文件不受影响。",
+        "This removes the file from Local files and deletes its view from the current database. The original file is not affected.",
     ),
     ("dialog.remove_file.confirm", "移除", "Remove"),
     ("sidebar.menu.drop_table", "删除表…", "Drop table…"),
@@ -350,6 +350,12 @@ static STRINGS: &[(&str, &str, &str)] = &[
     ),
     ("dialog.drop_relation.confirm", "删除", "Drop"),
     ("notify.drop_relation.failed", "无法删除：{}", "Could not drop: {}"),
+    ("notify.remove_file.failed", "无法移除 {}：{}", "Could not remove {}: {}"),
+    (
+        "notify.remove_file.failed_many",
+        "有 {} 个文件无法移除，例如 {}：{}",
+        "Could not remove {} files, such as {}: {}",
+    ),
     ("dialog.alter_type.title", "修改 {} 的数据类型", "Change data type of {}"),
     ("dialog.alter_type.current_type", "{}.{}，当前类型 {}", "{}.{}, current type {}"),
     ("dialog.alter_type.confirm", "修改", "Change"),
@@ -406,7 +412,6 @@ static STRINGS: &[(&str, &str, &str)] = &[
     ),
     ("results.overview.nulls", "空值 {}", "{} null"),
     ("results.overview.distinct", "约 {} 个不同值", "~{} distinct"),
-    ("results.overview.median", "中位数 {}", "median {}"),
     ("results.overview.estimated", "高频值（估算）", "Common values (estimated)"),
     ("results.summary", "{} 行，{} 列", "{} rows, {} columns"),
     ("results.export", "导出", "Export"),
@@ -503,6 +508,18 @@ static STRINGS: &[(&str, &str, &str)] = &[
         "{} tables or views exist only in the in-memory database and will be gone after you quit. Imported files and query tabs are kept either way.",
     ),
     ("quit_unsaved.discard", "不保存并退出", "Quit without saving"),
+    (
+        "leave_unsaved.body.one",
+        "“{}”有未保存的修改，现在离开会丢失。",
+        "\"{}\" has unsaved changes. Leaving now loses them.",
+    ),
+    (
+        "leave_unsaved.body.many",
+        "{} 个文档有未保存的修改，现在离开会丢失：{}",
+        "{} documents have unsaved changes. Leaving now loses them: {}",
+    ),
+    ("leave_unsaved.joiner", "、", ", "),
+    ("leave_unsaved.go_back", "回去保存", "Go back and save"),
     ("open_unsaved.title", "切换前保存表和视图？", "Save your tables and views first?"),
     (
         "open_unsaved.body",
@@ -609,16 +626,16 @@ static STRINGS: &[(&str, &str, &str)] = &[
     ("notify.database.detach_failed", "无法分离数据库：{}", "Could not detach database: {}"),
     (
         "error.relative_attachment",
-        "无法恢复相对路径 {}：原工作目录未知。请移除该记录并重新打开文件。",
-        "Cannot restore relative path {}: its original working directory is unknown. Remove the registration and open the file again.",
+        "无法恢复相对路径 {}：原工作目录未知。请在侧边栏用“从本地文件移除”去掉它，再重新打开文件。",
+        "Cannot restore relative path {}: its original working directory is unknown. Use Remove from local files in the sidebar, then open the file again.",
     ),
     ("notify.connect.failed", "无法打开数据库：{}", "Could not open database: {}"),
 
     // ── src/storage/sources.rs ──────────────────────────────────────────────────
     (
         "error.multiple_databases",
-        "只能打开一个数据库：{}、{}",
-        "Only one database can be opened: {}, {}",
+        "只能打开一个数据库：{}、{}。先打开其中一个，再附加另一个（窗口里用“附加数据库…”，SQL 里用 ATTACH）。",
+        "Only one database can be opened: {}, {}. Open one, then attach the other (Attach database… in the window, ATTACH in SQL).",
     ),
     ("error.glob_no_match", "没有匹配的文件：{}", "No files match: {}"),
     (
@@ -799,8 +816,8 @@ static STRINGS: &[(&str, &str, &str)] = &[
     ("workspace.close.to_the_right", "关闭右侧标签页", "Close tabs to the right"),
     (
         "workspace.close.kept_unsaved",
-        "{} 个有未保存修改的仪表盘仍保持打开。",
-        "Kept {} dashboards with unsaved edits open.",
+        "{} 个有未保存修改的文档仍保持打开。",
+        "Kept {} documents with unsaved edits open.",
     ),
     ("crash.title", "DuckLocal 上次意外退出", "DuckLocal quit unexpectedly last time"),
     (
@@ -1250,8 +1267,8 @@ static STRINGS: &[(&str, &str, &str)] = &[
     ),
     (
         "storage.sqlite",
-        "这是 SQLite 数据库，不是 DuckDB 文件。可以在查询里附加它来读取：\n\nINSTALL sqlite;\nATTACH {} (TYPE sqlite);",
-        "This is a SQLite database, not a DuckDB file. Attach it in a query to read it:\n\nINSTALL sqlite;\nATTACH {} (TYPE sqlite);",
+        "这是 SQLite 数据库，不是 DuckDB 文件。在窗口里用“打开 ▸ 附加数据库…”读取它，或在查询里运行：\n\nINSTALL sqlite;\nATTACH {} (TYPE sqlite);",
+        "This is a SQLite database, not a DuckDB file. Read it with Open ▸ Attach database… in the window, or in a query:\n\nINSTALL sqlite;\nATTACH {} (TYPE sqlite);",
     ),
     (
         "storage.not_duckdb",
@@ -1291,8 +1308,8 @@ static STRINGS: &[(&str, &str, &str)] = &[
     ("error.file_not_found", "文件不存在: {}", "File not found: {}"),
     (
         "error.relation_taken",
-        "未挂载 {}：当前数据库已有名为 \"{}\" 的表或视图，DuckLocal 不会替换它。",
-        "Not attached {}: the database already has a table or view named \"{}\", which DuckLocal will not replace.",
+        "没有打开 {}：当前数据库已有名为 \"{}\" 的表或视图，DuckLocal 不会替换它。先重命名或删除那个表，再打开这个文件。",
+        "{} was not opened: the database already has a table or view named \"{}\", which DuckLocal will not replace. Rename or delete that one, then open the file again.",
     ),
     ("error.unsupported_file_type", "不支持的文件类型: {}", "Unsupported file type: {}"),
     (
@@ -1315,10 +1332,10 @@ static STRINGS: &[(&str, &str, &str)] = &[
 
     (
         "dashboard.not_updated",
-        "Dashboard 未更新",
+        "仪表盘未更新",
         "Dashboard not updated",
     ),
-    ("workspace.open_dashboard", "打开 Dashboard…", "Open dashboard…"),
+    ("workspace.open_dashboard", "打开仪表盘…", "Open dashboard…"),
     ("dashboard.picker.prompt", "选择 .dash 文件", "Choose a .dash file"),
     (
         "dashboard.picker.not_a_spec",
@@ -1446,13 +1463,13 @@ static STRINGS: &[(&str, &str, &str)] = &[
     ("notebook.cell.delete", "删除单元格", "Delete cell"),
 
     // ── src/workspace/spec/view.rs ──────────────────────────────────────────────────
-    ("dashboard.share.tooltip", "分享", "Share"),
+    ("dashboard.share.tooltip", "导出", "Export"),
     ("dashboard.share.html", "HTML", "HTML"),
     ("dashboard.export_html.done", "已导出到 {}", "Exported to {}."),
     ("dashboard.export_html.failed", "导出失败：{}", "Export failed: {}"),
     (
         "dashboard.export_html.not_ready",
-        "看板还没跑完或有错误，暂时不能导出。",
+        "仪表盘还没跑完或有错误，暂时不能导出。",
         "The dashboard has not finished running or has errors; nothing to export yet.",
     ),
     (
@@ -1477,7 +1494,7 @@ static STRINGS: &[(&str, &str, &str)] = &[
     ("dashboard.updated.tooltip", "数据读取于 {}", "Data read at {}"),
     (
         "dashboard.source.back",
-        "返回视图",
+        "返回仪表盘",
         "Back to dashboard",
     ),
     (
@@ -1565,10 +1582,10 @@ static STRINGS: &[(&str, &str, &str)] = &[
         "文件在磁盘上已被修改",
         "The file changed on disk",
     ),
-    ("proposal.banner", "{} 提议修改这个看板", "{} proposes a change to this dashboard"),
+    ("proposal.banner", "{} 提议修改这个仪表盘", "{} proposes a change to this dashboard"),
     ("proposal.review", "审阅", "Review"),
     ("proposal.title", "审阅提议的修改", "Review the proposed change"),
-    ("proposal.back", "返回看板", "Back to the dashboard"),
+    ("proposal.back", "返回仪表盘", "Back to the dashboard"),
     ("proposal.apply", "应用", "Apply"),
     ("proposal.reject", "拒绝", "Reject"),
     (
@@ -1576,7 +1593,7 @@ static STRINGS: &[(&str, &str, &str)] = &[
         "检查未通过，仍然应用",
         "Apply even though the checks failed",
     ),
-    ("proposal.checking", "正在检查提议的看板…", "Checking the proposed dashboard…"),
+    ("proposal.checking", "正在检查提议的仪表盘…", "Checking the proposed dashboard…"),
     ("proposal.check.passed", "检查通过", "Checks passed"),
     ("proposal.check.failed", "检查未通过", "Checks failed"),
     (
@@ -1602,11 +1619,11 @@ static STRINGS: &[(&str, &str, &str)] = &[
         "A newer proposal has replaced this one.",
     ),
     ("proposal.applied", "已应用。原来的版本保存在 {}", "Applied. The previous version is in {}"),
-    ("proposal.rejected", "已拒绝，看板没有改动。", "Rejected. The dashboard was not changed."),
+    ("proposal.rejected", "已拒绝，仪表盘没有改动。", "Rejected. The dashboard was not changed."),
     ("proposal.failed", "操作失败：{}", "That didn't work: {}"),
     ("proposal.unreadable", "无法读取提议：{}", "Cannot read the proposal: {}"),
     ("dashboard.filter.label", "筛选", "Filtered by"),
-    ("dashboard.filter.clear", "清除此筛选。重新打开看板会清除所有筛选选择。", "Clear this filter. Reopening the dashboard clears all selections."),
+    ("dashboard.filter.clear", "清除此筛选。重新打开仪表盘会清除所有筛选选择。", "Clear this filter. Reopening the dashboard clears all selections."),
     ("dashboard.filter.clear_all", "全部清除", "Clear all"),
     (
         "dashboard.timezone",
@@ -1630,7 +1647,7 @@ static STRINGS: &[(&str, &str, &str)] = &[
     ("dashboard.maximize.tooltip", "放大这张图", "Enlarge this plot"),
     (
         "dashboard.restore_plot.tooltip",
-        "放回看板（Esc）",
+        "放回仪表盘（Esc）",
         "Back to the dashboard (Esc)",
     ),
     ("dashboard.sql.copy", "复制", "Copy"),

@@ -694,7 +694,7 @@ pub(crate) fn open(args: &[std::ffi::OsString]) -> Result<String, CliError> {
                 .map_err(|e| CliError::failure("io", e))?;
             sql
         } else {
-            std::fs::read_to_string(&path).map_err(|e| CliError::failure("io", e))?
+            std::fs::read_to_string(&path).map_err(|e| CliError::unreadable(&path, e))?
         };
         request.sql = Some(sql);
     }

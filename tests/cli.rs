@@ -3052,3 +3052,82 @@ fn profile_preserves_dotted_names_and_extreme_values() {
     let col = &prof["columns"][0];
     assert_eq!(col["max_over_median"].as_f64(), Some(1e308));
 }
+
+/// What a person or an agent gets wrong at the command line is answered
+/// with the way out, not left for them to work out.
+#[test]
+fn slips_at_the_command_line_are_answered_with_the_way_out() {
+    let s = Sandbox::new();
+
+    // A command spelled wrong is not a file to open in the window.
+    let error = s.error(&["querry", "--sql", "SELECT 1"], 2, "argument");
+    assert_eq!(error["error"]["message"], "Unknown command: querry");
+    let hint = error["error"]["hint"].as_str().unwrap();
+    assert!(hint.contains("ducklocal query"), "{hint}");
+    let error = s.error(&["shcema"], 2, "argument");
+    assert!(error["error"]["hint"]
+        .as_str()
+        .unwrap()
+        .contains("ducklocal schema"));
+    // `help` and `-h` are the help.
+    for word in ["help", "-h"] {
+        assert_eq!(s.text(&[word]), s.text(&["--help"]), "{word}");
+    }
+
+    // SQL given without its flag.
+    let error = s.error(&["query", "SELECT 1"], 2, "argument");
+    let hint = error["error"]["hint"].as_str().unwrap();
+    assert!(hint.contains("query --sql "), "{hint}");
+    // With the SQL already given, a stray word is not taken for it.
+    let error = s.error(&["query", "--sql", "SELECT 1", "sales.csv"], 2, "argument");
+    assert!(error["error"].get("hint").is_none(), "{error}");
+    let error = s.error(&["query", "report.sql"], 2, "argument");
+    let hint = error["error"]["hint"].as_str().unwrap();
+    assert!(hint.contains("--sql-file"), "{hint}");
+
+    // A file that is not there is named, with where it was looked for.
+    for args in [
+        vec!["query", "--sql-file", "missing.sql"],
+        vec!["check", "missing.dash"],
+    ] {
+        let error = s.error(&args, 1, "io");
+        let message = error["error"]["message"].as_str().unwrap();
+        assert!(message.starts_with("No file at missing."), "{message}");
+        let hint = error["error"]["hint"].as_str().unwrap();
+        assert!(hint.contains("current folder"), "{hint}");
+    }
+}
+
+/// A folder holding more files than one request reads says so, instead of
+/// listing the first 256 as if they were all there is.
+#[test]
+fn schema_says_when_it_left_files_out() {
+    let s = Sandbox::new();
+    std::fs::create_dir_all(s.0.join("many")).unwrap();
+    for n in 0..260 {
+        std::fs::write(s.0.join(format!("many/f{n:03}.csv")), "a\n1\n").unwrap();
+    }
+    let out = s.object(&["schema", "many"]);
+    assert_eq!(out["relations"].as_array().unwrap().len(), 256);
+    assert_eq!(out["files_truncated"], true);
+    let hint = out["hint"].as_str().unwrap();
+    assert!(hint.contains("first 256 files"), "{hint}");
+
+    // One of the files left out, asked for by name: the reason is said.
+    let error = s.error(
+        &["schema", "many", "--table", "many/f259.csv"],
+        2,
+        "argument",
+    );
+    let hint = error["error"]["hint"].as_str().unwrap();
+    assert!(hint.contains("first 256 files"), "{hint}");
+    // By the name the listing gave it: the separator is the platform's.
+    let name = out["relations"][1]["name"].as_str().unwrap();
+    let one = s.object(&["schema", "many", "--table", name]);
+    assert_eq!(one["files_truncated"], true);
+
+    std::fs::create_dir_all(s.0.join("few")).unwrap();
+    std::fs::write(s.0.join("few/a.csv"), "a\n1\n").unwrap();
+    let out = s.object(&["schema", "few"]);
+    assert!(out.get("files_truncated").is_none(), "{out}");
+}

@@ -46,6 +46,23 @@ impl CliError {
         }
     }
 
+    /// A file named on the command line could not be read. The OS's own
+    /// wording ("No such file or directory (os error 2)") names neither the
+    /// file nor where it was looked for.
+    pub(crate) fn unreadable(path: &std::path::Path, error: std::io::Error) -> Self {
+        if error.kind() != std::io::ErrorKind::NotFound {
+            return Self::failure("io", format!("{}: {error}", path.display()));
+        }
+        let failure = Self::failure("io", format!("No file at {}", path.display()));
+        match std::env::current_dir() {
+            Ok(folder) if path.is_relative() => failure.with_hint(format!(
+                "A relative path is read from the current folder, {}",
+                folder.display()
+            )),
+            _ => failure,
+        }
+    }
+
     pub(crate) fn with_hint(mut self, hint: impl Into<String>) -> Self {
         self.hint = Some(hint.into());
         self

@@ -55,7 +55,8 @@ Options:
                      only some columns matter, or one batch is too big
 
 Output: {detail, relations: [{name, kind, from, rows, column_count, columns?}],
-without_columns, hint?}. `from` is the SQL that reads the relation. `rows` is
+without_columns, files_truncated?, hint?}. PATHs give at most 256 files;
+files_truncated says when more were left out (not said with --stats). `from` is the SQL that reads the relation. `rows` is
 an estimate for tables, exact for Parquet, and null where it would need a scan.
 With --stats: {target, row_count, column_count? (with --columns),
 columns: [{name, type, nulls, distinct, ...}]}. A file whose records sit in
@@ -229,22 +230,31 @@ pub(crate) fn run(args: &[OsString]) -> Result<String, CliError> {
     if let Some(wanted) = table {
         let Some(index) = relations.iter().position(|r| names_match(r, &wanted)) else {
             let error = CliError::argument(format!("No relation named {wanted:?}"));
-            return Err(match closest_name(&relations, &wanted) {
-                Some(name) => error.with_hint(format!("Did you mean {name:?}?")),
-                None => error.with_hint("Run the same command without --table to list the names"),
-            });
+            let hint = match closest_name(&relations, &wanted) {
+                Some(name) => format!("Did you mean {name:?}?"),
+                None => "Run the same command without --table to list the names".to_string(),
+            };
+            // The one asked for may be among the files left out.
+            return Err(error.with_hint(match files_left_out(sources.truncated) {
+                Some(left_out) => format!("{left_out}. {hint}"),
+                None => hint,
+            }));
         };
         let found = relations.swap_remove(index);
         if stats {
             drop(connection);
             return profile(&found, database, only.as_deref());
         }
-        return Ok(json!({
+        let mut output = json!({
             "detail": "full",
             "relations": [entry(&found, true)],
             "without_columns": 0,
-        })
-        .to_string());
+        });
+        if let Some(left_out) = files_left_out(sources.truncated) {
+            output["files_truncated"] = json!(true);
+            output["hint"] = json!(left_out);
+        }
+        return Ok(output.to_string());
     }
 
     if stats {
@@ -288,13 +298,32 @@ pub(crate) fn run(args: &[OsString]) -> Result<String, CliError> {
             .collect::<Vec<_>>(),
         "without_columns": without_columns,
     });
+    let mut hints = Vec::new();
+    if let Some(left_out) = files_left_out(sources.truncated) {
+        // Said in the output: a folder cut off here otherwise reads as whole.
+        output["files_truncated"] = json!(true);
+        hints.push(left_out);
+    }
     if !whole {
-        output["hint"] = json!(format!(
+        hints.push(format!(
             "{without_columns} relations are listed without columns; \
              add --table NAME for one of them, or --full for all"
         ));
     }
+    if !hints.is_empty() {
+        output["hint"] = json!(hints.join(". "));
+    }
     Ok(output.to_string())
+}
+
+/// What to say when the PATHs held more files than one request reads.
+fn files_left_out(truncated: bool) -> Option<String> {
+    truncated.then(|| {
+        format!(
+            "Only the first {} files were read; name a narrower folder or a glob for the rest",
+            crate::storage::sources::MAX_FILES
+        )
+    })
 }
 
 /// `--stats` for one relation, with what its shape hides said beside it.

@@ -125,7 +125,7 @@ pub fn check(args: &[OsString]) -> Result<String, CliError> {
     }
     limits.validate()?;
     let file = file.ok_or_else(|| CliError::argument("Name a .dash file to check"))?;
-    let source = std::fs::read_to_string(&file).map_err(|e| CliError::failure("io", e))?;
+    let source = std::fs::read_to_string(&file).map_err(|e| CliError::unreadable(&file, e))?;
     limits
         .policy()
         .and_then(|policy| check_source(&file, &source, database, summary, true, policy.as_ref()))

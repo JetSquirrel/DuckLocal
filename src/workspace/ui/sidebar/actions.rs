@@ -189,20 +189,37 @@ impl Sidebar {
     fn remove_files(&mut self, files: Vec<FileRef>, window: &mut Window, cx: &mut Context<Self>) {
         let state = self.state.clone();
         cx.spawn_in(window, async move |_, cx| {
-            let removed = smol::unblock(move || {
-                files
-                    .iter()
-                    .filter(|file| {
-                        let result = crate::compute::db::with_connection(|conn| {
-                            crate::compute::db::drop_registered_relation(conn, &file.view_name)?;
-                            crate::workspace::history::remove_attached_file(file.id)
-                        });
-                        result.is_ok()
-                    })
-                    .count()
+            let (removed, failed) = smol::unblock(move || {
+                let mut failed = Vec::new();
+                for file in &files {
+                    let result = crate::compute::db::with_connection(|conn| {
+                        crate::compute::db::drop_registered_relation(conn, &file.view_name)?;
+                        crate::workspace::history::remove_attached_file(file.id)
+                    });
+                    if let Err(error) = result {
+                        failed.push((file.view_name.clone(), error.to_string()));
+                    }
+                }
+                (files.len() - failed.len(), failed)
             })
             .await;
-            if removed > 0 {
+            // A file still in the list after "Remove" needs its reason said.
+            if let Some((name, error)) = failed.first() {
+                let message = match failed.len() {
+                    1 => trf("notify.remove_file.failed", &[name, error]),
+                    many => trf(
+                        "notify.remove_file.failed_many",
+                        &[&many.to_string(), name, error],
+                    ),
+                };
+                cx.update(|window, cx| {
+                    window.push_notification(Notification::error(message), cx);
+                })
+                .ok();
+            }
+            // A removal that failed halfway may still have dropped its view,
+            // so the lists are read again whenever anything was tried.
+            if removed > 0 || !failed.is_empty() {
                 let (catalog, attached) = smol::unblock(|| {
                     (
                         crate::context::catalog::schema::load_catalog().unwrap_or_default(),
