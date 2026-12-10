@@ -94,29 +94,129 @@ pub fn save_from_menu(cx: &mut App) {
 }
 
 fn request_quit(state: Entity<AppState>, window: &mut Window, cx: &mut App) {
-    match state.read(cx).unsaved_objects() {
-        0 => cx.quit(),
-        count => confirm(state, count, After::Quit, window, cx),
+    if !ask_before_leaving(state.clone(), After::Quit, window, cx) {
+        cx.quit();
     }
 }
 
 fn request_restart_for_update(state: Entity<AppState>, window: &mut Window, cx: &mut App) {
-    match state.read(cx).unsaved_objects() {
-        0 => crate::workspace::ui::update::execute_restart(cx),
-        count => confirm(state, count, After::RestartUpdate, window, cx),
+    if !ask_before_leaving(state.clone(), After::RestartUpdate, window, cx) {
+        crate::workspace::ui::update::execute_restart(cx);
     }
 }
 
-/// Whether the window may close now. With tables or views that would be lost
-/// it stays, and asks; the answer closes it.
+/// Whether the window may close now. With notebooks or dashboards holding
+/// unsaved edits, or tables or views that would be lost, it stays, and asks;
+/// the answer closes it.
 pub fn may_close(state: Entity<AppState>, window: &mut Window, cx: &mut App) -> bool {
+    !ask_before_leaving(state, After::Quit, window, cx)
+}
+
+/// Ask about whatever leaving would lose, and say whether a question was
+/// asked: first the notebooks and dashboards with unsaved edits, then the
+/// tables and views held only in memory. With nothing to lose it asks
+/// nothing, and the caller leaves.
+fn ask_before_leaving(
+    state: Entity<AppState>,
+    after: After,
+    window: &mut Window,
+    cx: &mut App,
+) -> bool {
+    let workspace = crate::workspace::ui::workspace::Workspace::of_window(window, cx);
+    let documents = workspace
+        .as_ref()
+        .map(|workspace| workspace.read(cx).unsaved_documents(cx))
+        .unwrap_or_default();
+    if let (Some(workspace), false) = (workspace, documents.is_empty()) {
+        confirm_documents(state, workspace, documents, after, window, cx);
+        return true;
+    }
+    ask_about_tables(state, after, window, cx)
+}
+
+/// The second question, and the only one once the documents are settled.
+fn ask_about_tables(
+    state: Entity<AppState>,
+    after: After,
+    window: &mut Window,
+    cx: &mut App,
+) -> bool {
     match state.read(cx).unsaved_objects() {
-        0 => true,
+        0 => false,
         count => {
-            confirm(state, count, After::Quit, window, cx);
-            false
+            confirm(state, count, after, window, cx);
+            true
         }
     }
+}
+
+/// About to lose the edits in these notebooks and dashboards: go back to
+/// them, or leave without them. Going back puts the first one in front, so
+/// the next thing on screen is what to save.
+fn confirm_documents(
+    state: Entity<AppState>,
+    workspace: Entity<crate::workspace::ui::workspace::Workspace>,
+    documents: Vec<(u64, String)>,
+    after: After,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let first = documents[0].0;
+    let body = match documents.as_slice() {
+        [(_, title)] => trf("leave_unsaved.body.one", &[title]),
+        many => {
+            // Enough names to recognise them by; the count says the rest.
+            let mut titles: Vec<&str> = many.iter().take(4).map(|(_, t)| t.as_str()).collect();
+            if many.len() > titles.len() {
+                titles.push("…");
+            }
+            trf(
+                "leave_unsaved.body.many",
+                &[
+                    &many.len().to_string(),
+                    &titles.join(tr("leave_unsaved.joiner").as_ref()),
+                ],
+            )
+        }
+    };
+    window.open_dialog(cx, move |dialog, _, _| {
+        dialog
+            .title(tr("dashboard.close_unsaved.title"))
+            .w(crate::workspace::ui::scale::design(460.))
+            .child(div().text_sm().child(body.clone()))
+            .footer(
+                DialogFooter::new()
+                    .gap_2()
+                    .child(
+                        Button::new("leave-without-saving")
+                            .danger()
+                            .label(tr("dashboard.close_unsaved.discard"))
+                            .on_click({
+                                let (state, after) = (state.clone(), after.clone());
+                                move |_: &ClickEvent, window: &mut Window, cx: &mut App| {
+                                    window.close_dialog(cx);
+                                    if !ask_about_tables(state.clone(), after.clone(), window, cx) {
+                                        proceed(state.clone(), after.clone(), window, cx);
+                                    }
+                                }
+                            }),
+                    )
+                    .child(
+                        Button::new("go-back")
+                            .primary()
+                            .label(tr("leave_unsaved.go_back"))
+                            .on_click({
+                                let workspace = workspace.clone();
+                                move |_: &ClickEvent, window: &mut Window, cx: &mut App| {
+                                    window.close_dialog(cx);
+                                    workspace.update(cx, |workspace, cx| {
+                                        workspace.show_tab(first, window, cx);
+                                    });
+                                }
+                            }),
+                    ),
+            )
+    });
 }
 
 /// An open request was held back because it would end the in-memory

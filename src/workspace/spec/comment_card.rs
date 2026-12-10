@@ -283,6 +283,7 @@ impl Render for CommentCard {
                                 .xsmall()
                                 .ghost()
                                 .icon(IconName::Close)
+                                .tooltip(tr("dashboard.comments.cancel"))
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.replying = None;
                                     cx.notify();

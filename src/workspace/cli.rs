@@ -441,9 +441,19 @@ fn parse(args: &[OsString]) -> Result<Options, CliError> {
             Arg::Flag("--format", Some(value)) => options.format = Format::parse(&value)?,
             Arg::Flag("--limit", Some(value)) => options.limit = row_limit(&value)?,
             Arg::Positional(value) => {
-                return Err(CliError::argument(format!(
-                    "Unknown query option: {}",
-                    value.to_string_lossy()
+                let text = value.to_string_lossy();
+                let error = CliError::argument(format!("Unknown query option: {text}"));
+                // Only when the SQL has no flag yet is this likely the SQL.
+                if args.iter().any(|arg| arg == "--sql" || arg == "--sql-file") {
+                    return Err(error);
+                }
+                let flag = if text.to_ascii_lowercase().ends_with(".sql") {
+                    "--sql-file"
+                } else {
+                    "--sql"
+                };
+                return Err(error.with_hint(format!(
+                    "The SQL goes after a flag: ducklocal query {flag} …"
                 )));
             }
             _ => {
@@ -501,7 +511,7 @@ fn query(args: &[OsString]) -> Result<String, CliError> {
                     .map_err(|e| CliError::failure("io", e))?;
                 sql
             } else {
-                std::fs::read_to_string(path).map_err(|e| CliError::failure("io", e))?
+                std::fs::read_to_string(path).map_err(|e| CliError::unreadable(path, e))?
             }
         }
     };
@@ -761,28 +771,57 @@ pub(crate) fn profile_target(
     serde_json::to_string(&profile).map_err(|e| CliError::failure("output", e))
 }
 
-pub fn dispatch(args: &[OsString]) -> Option<i32> {
-    let first = args.first()?.to_str()?;
-    if !matches!(
-        first,
-        "query"
-            | "schema"
-            | "profile"
-            | "open"
-            | "check"
-            | "metrics"
-            | "comments"
-            | "propose"
-            | "project"
-            | "presence"
-            | "notebook"
-            | "lsp"
-            | "--help"
-            | "--version"
-    ) && !first.starts_with("--")
+/// Every command, as its first word.
+const COMMANDS: [&str; 12] = [
+    "query", "schema", "profile", "open", "check", "metrics", "comments", "propose", "project",
+    "presence", "notebook", "lsp",
+];
+
+/// Commands the help does not list, so a slip is never corrected to one.
+const HIDDEN: [&str; 2] = ["profile", "lsp"];
+
+/// What a first word that is no command was meant as, when it is not a path
+/// to open in the window: the help, or a command spelled wrong. `None` leaves
+/// it to the window, as a file or folder.
+fn stray_command(first: &str) -> Option<Result<String, CliError>> {
+    if std::path::Path::new(&crate::storage::files::expand_tilde(first)).exists() {
+        return None;
+    }
+    if matches!(first, "help" | "-h") {
+        return Some(Ok(HELP.to_string()));
+    }
+    // A bare word only: `sales.csv` and `./query` are paths.
+    if !first
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
     {
         return None;
     }
+    let wanted = first.to_ascii_lowercase();
+    // A short word is near too many things: `tmp`, `map` and `ls` are two
+    // edits from a command and are far likelier a folder that is not there.
+    let allowed = if wanted.len() <= 4 { 1 } else { 2 };
+    let (distance, command) = COMMANDS
+        .iter()
+        .filter(|command| !HIDDEN.contains(command))
+        .map(|command| (crate::text::edit_distance(&wanted, command), *command))
+        .min()?;
+    (distance <= allowed).then(|| {
+        Err(
+            CliError::argument(format!("Unknown command: {first}")).with_hint(format!(
+                "Did you mean `ducklocal {command}`? A file or folder named {first} opens as ./{first}"
+            )),
+        )
+    })
+}
+
+pub fn dispatch(args: &[OsString]) -> Option<i32> {
+    let first = args.first()?.to_str()?;
+    let stray = if COMMANDS.contains(&first) || first.starts_with("--") {
+        None
+    } else {
+        Some(stray_command(first)?)
+    };
     #[cfg(windows)]
     crate::windows::attach_cli_console();
     // The CLI speaks English whatever the window does; shared code that
@@ -802,6 +841,7 @@ pub fn dispatch(args: &[OsString]) -> Option<i32> {
     // work failed, and says so with the exit code instead of an error.
     let mut exit_code = 0;
     let result = match (first, args.len()) {
+        _ if stray.is_some() => stray.unwrap_or_else(|| Ok(String::new())),
         ("--help", 1) => Ok(HELP.to_string()),
         ("notebook", 2) if args[1] == "--help" => {
             Ok(crate::workspace::notebook::cli::HELP.to_string())
@@ -876,6 +916,42 @@ pub fn dispatch(args: &[OsString]) -> Option<i32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_near_miss_of_a_command_is_kept_from_the_window() {
+        let suggested = |word: &str| match stray_command(word) {
+            Some(Err(error)) => error.hint,
+            Some(Ok(_)) => Some("help".to_string()),
+            None => None,
+        };
+        for (word, command) in [("querry", "query"), ("shcema", "schema"), ("chek", "check")] {
+            let hint = suggested(word).unwrap_or_else(|| panic!("{word} went to the window"));
+            assert!(hint.contains(&format!("`ducklocal {command}`")), "{hint}");
+        }
+        assert_eq!(suggested("help").as_deref(), Some("help"));
+        assert_eq!(suggested("-h").as_deref(), Some("help"));
+        // Paths, short words near a command by chance, and the hidden
+        // commands' neighbours all stay the window's to open or refuse.
+        for word in [
+            "sales.csv",
+            "./query",
+            "data/query",
+            "tmp",
+            "map",
+            "ls",
+            "lsd",
+            "warehouse",
+            "-psn_0_1",
+        ] {
+            assert_eq!(suggested(word), None, "{word}");
+        }
+        // Something that exists is opened, whatever it is called.
+        let folder = std::env::temp_dir().join(format!("ducklocal_stray_{}", std::process::id()));
+        std::fs::create_dir_all(folder.join("querry")).unwrap();
+        let named = folder.join("querry");
+        assert_eq!(suggested(&named.to_string_lossy()), None);
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
 
     #[test]
     fn a_remote_failure_says_what_to_do_and_a_refusal_differs() {
