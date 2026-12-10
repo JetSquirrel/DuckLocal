@@ -13,7 +13,7 @@ use super::ast::Sql;
 use super::model::{self, Model};
 use super::{compile, Refusal};
 
-pub(crate) use super::compile::{Request, GRAINS};
+pub(crate) use super::compile::{Order, Request, GRAINS};
 
 /// What can be asked of a model: every metric, and every field to break the
 /// metrics down by.
@@ -74,11 +74,16 @@ pub(crate) struct Session {
 impl Session {
     /// Load the model at `path`, and say what can be asked of it.
     pub(crate) fn open(path: &Path) -> Result<(Self, Vocabulary), Refusal> {
-        let sql = Sql::open().map_err(|e| Refusal::new("internal", e))?;
-        let model = model::load(path, &sql)?;
-        let session = Self { sql, model };
+        let session = Self::load(path)?;
         let vocabulary = session.vocabulary();
         Ok((session, vocabulary))
+    }
+
+    /// Load the model at `path`, to compile requests against it.
+    pub(crate) fn load(path: &Path) -> Result<Self, Refusal> {
+        let sql = Sql::open().map_err(|e| Refusal::new("internal", e))?;
+        let model = model::load(path, &sql)?;
+        Ok(Self { sql, model })
     }
 
     fn vocabulary(&self) -> Vocabulary {

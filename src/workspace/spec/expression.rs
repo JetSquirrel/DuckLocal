@@ -140,7 +140,8 @@ pub(crate) fn check(kind: Kind, text: &str) -> Result<(), String> {
     }
 }
 
-/// The predicate `text` stands for on `column`, read at `clock`. Blank text
+/// The predicate `text` stands for on `column` — SQL that names a column,
+/// quoted, as `Filter::column_sql` writes it — read at `clock`. Blank text
 /// filters nothing: `TRUE`, as a filter with nothing picked is.
 pub(crate) fn predicate(
     kind: Kind,
@@ -151,11 +152,10 @@ pub(crate) fn predicate(
     if text.trim().is_empty() {
         return Ok("TRUE".into());
     }
-    let column = crate::sql::ident(column);
     match kind {
-        Kind::String => strings(text).map(|clauses| string_sql(&column, &clauses)),
-        Kind::Number => numbers(text).map(|clauses| number_sql(&column, &clauses)),
-        Kind::Time => time(text).map(|filter| time_sql(&column, &filter, clock)),
+        Kind::String => strings(text).map(|clauses| string_sql(column, &clauses)),
+        Kind::Number => numbers(text).map(|clauses| number_sql(column, &clauses)),
+        Kind::Time => time(text).map(|filter| time_sql(column, &filter, clock)),
     }
 }
 
@@ -657,7 +657,7 @@ mod tests {
     }
 
     fn time_of(text: &str) -> String {
-        predicate(Kind::Time, "t", text, &clock()).unwrap()
+        predicate(Kind::Time, "\"t\"", text, &clock()).unwrap()
     }
 
     fn span_of(start: &str, end: &str) -> String {
@@ -759,7 +759,7 @@ mod tests {
     }
 
     fn string_of(text: &str) -> String {
-        predicate(Kind::String, "c", text, &clock()).unwrap()
+        predicate(Kind::String, "\"c\"", text, &clock()).unwrap()
     }
 
     #[test]
@@ -803,7 +803,7 @@ mod tests {
     }
 
     fn number_of(text: &str) -> String {
-        predicate(Kind::Number, "n", text, &clock()).unwrap()
+        predicate(Kind::Number, "\"n\"", text, &clock()).unwrap()
     }
 
     #[test]
@@ -835,7 +835,10 @@ mod tests {
 
     #[test]
     fn blank_text_filters_nothing() {
-        assert_eq!(predicate(Kind::Time, "t", "  ", &clock()).unwrap(), "TRUE");
+        assert_eq!(
+            predicate(Kind::Time, "\"t\"", "  ", &clock()).unwrap(),
+            "TRUE"
+        );
     }
 
     /// The predicates select the rows they say, on the bundled DuckDB — a
@@ -845,7 +848,7 @@ mod tests {
     fn predicates_select_their_rows_in_duckdb() {
         let conn = duckdb::Connection::open_in_memory().unwrap();
         let count = |table: &str, kind: Kind, text: &str| -> i64 {
-            let predicate = predicate(kind, "x", text, &clock()).unwrap();
+            let predicate = predicate(kind, "\"x\"", text, &clock()).unwrap();
             conn.query_row(
                 &format!("SELECT count(*) FROM ({table}) AS t(x) WHERE {predicate}"),
                 [],

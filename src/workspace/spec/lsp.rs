@@ -275,7 +275,7 @@ fn diagnose(source: &str, database: Option<&std::path::Path>) -> Vec<lsp_types::
         // Point at the sql attribute's name: the query's line is `check`'s
         // contract, but an editor wants a span, and the name is the precise
         // place a broken statement can be fixed.
-        for query in &spec.queries {
+        for query in spec.queries.iter().filter(|q| q.metric.is_none()) {
             if let Err(message) = super::validate_query_sql(&query.sql) {
                 let span = file
                     .blocks
@@ -434,11 +434,14 @@ fn hover_at(source: &str, position: Position) -> Option<Hover> {
         Hit::Ref { segments, .. } => {
             if segments.len() == 2 && segments[0] == "query" {
                 let query = spec.queries.iter().find(|q| q.name == segments[1])?;
-                format!(
-                    "**query \"{}\"**\n\n```sql\n{}\n```",
-                    query.name,
-                    sql_summary(&query.sql)
-                )
+                match query.metric {
+                    Some(_) => format!("**query \"{}\"**\n\nAsks the semantic model: {}", query.name, query.text()),
+                    None => format!(
+                        "**query \"{}\"**\n\n```sql\n{}\n```",
+                        query.name,
+                        sql_summary(&query.sql)
+                    ),
+                }
             } else if segments.len() == 2 && segments[0] == "plot" {
                 let plot = spec.plots.iter().find(|p| p.name == segments[1])?;
                 format!("**plot \"{}\"**\n\nA `{}` of query `{}`.", plot.name, plot.kind, plot.query)
@@ -494,7 +497,13 @@ fn validate(source: &str) -> Option<Spec> {
 /// vocabulary, not sentences.
 fn attr_doc(name: &str) -> Option<&'static str> {
     Some(match name {
-        "sql" => "**sql**\n\nOne statement, as a heredoc or a string. A query or view block holds only this.",
+        "sql" => "**sql**\n\nOne statement, as a heredoc or a string. A view block holds only this; a query block holds this or a metric request.",
+        "metrics" => "**metrics**\n\nA query that asks the semantic model instead of holding SQL: the metrics it computes, `metrics = [revenue, orders]`. Compiled as `ducklocal metrics compile` compiles them; a request the model cannot answer exactly fails `check` with the compiler's kind.",
+        "by" => "**by**\n\nOptional, in a metric query: the fields to break the metrics down by, `by = [orders.channel, \"orders.day:month\"]` — `:grain` truncates a time field.",
+        "where" => "**where**\n\nOptional, in a metric query: conditions over `dataset.field` (on rows) or metric names (on groups), a string or a list. May read filters as `$name`; such a filter names its column by dataset, `column = orders.day`.",
+        "order_by" => "**order_by**\n\nOptional, in a metric query: output columns to sort by, `:desc` for descending: `order_by = [\"revenue:desc\"]`. Default: the `by` columns.",
+        "limit" => "**limit**\n\nOptional, in a metric query: at most this many rows.",
+        "model" => "**model**\n\nThe semantic model this dashboard's metric queries ask: a file, or a folder holding `model.ossie.yaml`, relative to this file. Left out, the `model.ossie.yaml` in this file's folder or one above it.",
         "type" => "**type**\n\nThe plot's kind: one of `line`, `bar`, `area`, `scatter`, `pie`, `map`, `timeline`, `table`, `card`, `text`.",
         "query" => "**query**\n\nThe query block this plot draws: `query = query.some_name`.",
         "x" => "**x**\n\nA column of the query's result, as a bare identifier or a quoted string; a `pie`'s slices. Not for a `map` or a `card`, and optional for a `table`.",

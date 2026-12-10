@@ -63,9 +63,15 @@ pub(crate) struct Pick {
 }
 
 impl Pick {
-    /// The predicate that stands in for the placeholder.
+    /// The predicate on the bare column, as the tests write it.
+    #[cfg(test)]
     pub(crate) fn predicate(&self) -> String {
-        let column = crate::sql::ident(&self.column);
+        self.predicate_on(&crate::sql::ident(&self.column))
+    }
+
+    /// The predicate, comparing `column` — quoted SQL naming the column,
+    /// after its relation when the filter names one.
+    pub(crate) fn predicate_on(&self, column: &str) -> String {
         let null = self.values.iter().any(Option::is_none);
         let literals: Vec<String> = self
             .values
@@ -176,7 +182,7 @@ pub(crate) fn predicates_for(
                     let text = typed.get(&filter.name).or(kind.default.as_ref())?;
                     // Text is shown to parse before it is kept, and a default
                     // when the file is read; one that does not filters nothing.
-                    expression::predicate(kind.kind, &filter.column, text, clock).ok()?
+                    expression::predicate(kind.kind, &filter.column_sql(), text, clock).ok()?
                 }
                 None => {
                     let picking = spec.plots.iter().find(|plot| plot.name == filter.plot);
@@ -190,7 +196,7 @@ pub(crate) fn predicates_for(
                         column: filter.column.clone(),
                         values: pick.values.clone(),
                     }
-                    .predicate()
+                    .predicate_on(&filter.column_sql())
                 }
             };
             Some((filter.name.clone(), predicate))

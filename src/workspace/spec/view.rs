@@ -1710,7 +1710,7 @@ impl Dashboard {
                     spec.queries
                         .iter()
                         .find(|q| q.name == plot.query)
-                        .map(|q| q.sql.clone())
+                        .map(|q| q.text())
                 })
             })
             .unwrap_or_default()
@@ -3556,13 +3556,13 @@ fn plot_prints(spec: &Spec, blocks: &HashMap<String, String>) -> HashMap<String,
                 .queries
                 .iter()
                 .find(|query| query.name == plot.query)
-                .map(|query| query.sql.as_str())
+                .map(|query| query.text())
                 .unwrap_or_default();
             // Whitespace aside: an editor that rewrites line endings or
             // re-indents the file has changed no plot.
             // With the views it reads: an edit to one changes what every
             // plot over it shows.
-            let sql = super::source::expand(sql, &[], &spec.views, Path::new(""));
+            let sql = super::source::expand(&sql, &[], &spec.views, Path::new(""));
             let text = format!("{block}\n{sql}");
             let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
             (plot.name.clone(), text)
@@ -3740,6 +3740,8 @@ fn load(path: &Path, inline: Option<&str>, chosen: Chosen, reuse: &Outcomes) -> 
     let zone = spec.timezone.as_deref().and_then(super::zone::Zone::parse);
     // One clock for the whole run: every query reads "today" as the same day.
     let clock = super::expression::Clock::now(zone);
+    // The model metric queries ask, opened once for the run if one does.
+    let mut models = super::metric::Models::of(path, &spec);
     let mut outcomes: Outcomes = HashMap::new();
     // A view's SQL goes in front of the queries that name it, so it is held
     // to the same check first; a file with a view that fails it runs nothing.
@@ -3748,16 +3750,11 @@ fn load(path: &Path, inline: Option<&str>, chosen: Chosen, reuse: &Outcomes) -> 
         None => Ok(()),
     };
     for query in &spec.queries {
-        let sql = views_sound
-            .clone()
-            .and_then(|()| super::validate_query_sql(&query.sql))
-            .map(|()| {
-                let narrowed = super::filter::apply(
-                    &query.sql,
-                    &super::filter::predicates_for(&spec, query, chosen.0, chosen.1, &clock),
-                );
-                super::source::expand(&narrowed, &spec.sources, &spec.views, &base)
-            });
+        let sql = views_sound.clone().and_then(|()| {
+            let predicates =
+                super::filter::predicates_for(&spec, query, chosen.0, chosen.1, &clock);
+            super::runnable(&spec, query, &predicates, &mut models, &base)
+        });
         let entry = match sql {
             Err(error) => (String::new(), Err(error)),
             Ok(sql) => match reuse.get(&query.name) {
@@ -5211,6 +5208,67 @@ filter "channel" { plot = plot.channels }
             total(&load(&path, None, (&none, &typed), &narrowed.outcomes)),
             "36",
             "blank filters nothing, default or not"
+        );
+    }
+
+    /// A metric query runs what the model writes for it, under a comment
+    /// naming the request and the model — the SQL a plot hands a query tab
+    /// or a notebook — and a typed filter narrows it through its conditions.
+    #[test]
+    fn a_metric_query_runs_the_models_sql_and_says_whose_it_is() {
+        let _guard = crate::compute::db::connection_guard();
+        crate::compute::db::open_memory().unwrap();
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("target/view-tests")
+            .join(format!("metric-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("model.ossie.yaml"),
+            "version: 0.2.0.dev0\nname: shop\ndatasets:\n- name: orders\n  source: orders\n  fields:\n  \
+             - name: channel\n    expression: {dialects: [{dialect: ANSI_SQL, expression: channel}]}\n    \
+             dimension: {is_time: false}\n  - name: amount\n    \
+             expression: {dialects: [{dialect: ANSI_SQL, expression: amount}]}\n    \
+             dimension: {is_time: false}\nmetrics:\n- name: revenue\n  \
+             expression: {dialects: [{dialect: ANSI_SQL, expression: SUM(orders.amount)}]}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("orders.csv"),
+            "channel,amount\nweb,10\nshop,20\nweb,5\n",
+        )
+        .unwrap();
+        let path = dir.join("board.dash");
+        std::fs::write(
+            &path,
+            r#"
+source "orders" { path = "orders.csv" }
+query "total" { metrics = [revenue] where = "$channel" }
+plot "total" { type = "card" query = query.total }
+filter "channel" {
+  type   = "string"
+  column = orders.channel
+}
+"#,
+        )
+        .unwrap();
+        let none = HashMap::new();
+        let mut typed = HashMap::new();
+        let fresh = load(&path, None, (&none, &typed), &HashMap::new());
+        assert_eq!(fresh.spec_error, None);
+        assert_eq!(total(&fresh), "35");
+        let (sql, _) = &fresh.outcomes["total"];
+        assert!(
+            sql.starts_with("-- Metric revenue, from model shop"),
+            "{sql}"
+        );
+
+        typed.insert("channel".to_string(), "web".to_string());
+        let narrowed = load(&path, None, (&none, &typed), &fresh.outcomes);
+        assert_eq!(total(&narrowed), "15");
+        let (sql, _) = &narrowed.outcomes["total"];
+        assert!(
+            sql.contains("where (\"orders\".\"channel\" = 'web')"),
+            "{sql}"
         );
     }
 

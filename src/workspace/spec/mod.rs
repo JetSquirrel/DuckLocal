@@ -10,6 +10,7 @@
 //! src/workspace/spec/source.rs   `source` blocks: named data files, as each query's CTEs
 //! src/workspace/spec/filter.rs   `filter` blocks: a click's pick, as `$name` predicates
 //! src/workspace/spec/expression.rs  what a typed filter reads: Malloy-style filter expressions
+//! src/workspace/spec/metric.rs   `query` blocks that ask the semantic model by metric name
 //! src/workspace/spec/mod.rs      `ducklocal check`, the command half
 //! src/workspace/spec/prepare.rs  a plot's data, derived from its query's result once
 //! src/workspace/spec/plot.rs     the plots the catalog charts cannot draw honestly
@@ -40,6 +41,7 @@ pub mod highlight;
 pub mod histogram;
 pub mod html;
 pub mod lsp;
+pub mod metric;
 pub mod model;
 pub mod plot;
 pub mod prepare;
@@ -188,8 +190,13 @@ pub(crate) fn check_source_on(
     // executes, so no table needs to exist and no side effect can happen. A
     // query that fails it is not run.
     let mut keyword_hint = None;
-    spec.queries
-        .retain(|query| match validate_query_sql(&query.sql) {
+    // A metric query has no SQL until the model writes it; the model's
+    // refusals are said where it is compiled, below.
+    spec.queries.retain(|query| {
+        if query.metric.is_some() {
+            return true;
+        }
+        match validate_query_sql(&query.sql) {
             Ok(()) => true,
             Err(message) => {
                 if keyword_hint.is_none() {
@@ -207,7 +214,8 @@ pub(crate) fn check_source_on(
                 });
                 false
             }
-        });
+        }
+    });
 
     // A view's SQL runs inside every query that names it, so it is checked
     // as a query's is; one that fails takes the queries that name it with it,
@@ -285,6 +293,7 @@ pub(crate) fn check_source_on(
     let no_picks = std::collections::HashMap::new();
     let no_typing = std::collections::HashMap::new();
     let clock = expression::Clock::now(spec.timezone.as_deref().and_then(zone::Zone::parse));
+    let models = std::cell::RefCell::new(metric::Models::of(&file, &spec));
     for (index, query) in spec.queries.iter().enumerate() {
         let plots: Vec<String> = spec
             .plots
@@ -304,15 +313,21 @@ pub(crate) fn check_source_on(
         // What runs is the query with the sources it names in front of
         // it — the same SQL the dashboard opens with: nothing picked, and
         // every typed filter at its default.
-        let sql = source::expand(
-            &filter::apply(
-                &query.sql,
-                &filter::predicates_for(&spec, query, &no_picks, &no_typing, &clock),
-            ),
-            &spec.sources,
-            &spec.views,
-            &base,
-        );
+        let predicates = filter::predicates_for(&spec, query, &no_picks, &no_typing, &clock);
+        let sql = match runnable(&spec, query, &predicates, &mut models.borrow_mut(), &base) {
+            Ok(sql) => sql,
+            // Only a metric query can fail here, its SQL checked above: the
+            // model refused the request, which is the spec's mistake.
+            Err(message) => {
+                diagnostics.push(model::Diagnostic {
+                    line: query.line,
+                    col: query.col,
+                    span: query.span,
+                    message: format!("query {:?}: {message}", query.name),
+                });
+                continue;
+            }
+        };
         if let Some(policy) = policy {
             if let Err(mut error) = policy.admit(connection, &sql) {
                 error.message = located(error.message);
@@ -378,12 +393,9 @@ pub(crate) fn check_source_on(
         if query_columns[index].is_none() {
             continue;
         }
-        let bind = |sql: &str| {
-            describe(
-                connection,
-                &source::expand(sql, &spec.sources, &spec.views, &base),
-            )
-            .map(drop)
+        let bind = |predicates: &std::collections::HashMap<String, String>| {
+            let sql = runnable(&spec, query, predicates, &mut models.borrow_mut(), &base)?;
+            describe(connection, &sql).map(drop)
         };
         for message in unpickable(&spec, query, returns, bind) {
             failures.push(format!(
@@ -515,7 +527,10 @@ pub(crate) fn check_source_on(
             "plot": (!f.plot.is_empty()).then_some(&f.plot),
             "type": f.typed.as_ref().map(|typed| typed.kind.name()),
             "default": f.typed.as_ref().and_then(|typed| typed.default.as_ref()),
-            "column": f.column,
+            "column": match &f.qualifier {
+                Some(relation) => format!("{relation}.{}", f.column),
+                None => f.column.clone(),
+            },
             "queries": spec.queries.iter()
                 .filter(|q| spec.filters_of(q).iter().any(|used| used.name == f.name))
                 .map(|q| q.name.clone())
@@ -614,6 +629,34 @@ pub(crate) fn names_a_missing_table(message: &str) -> bool {
         && message.contains("does not exist")
 }
 
+/// What `query` runs, as the dashboard runs it: `predicates` standing for
+/// its `$name`s, and the sources and views it names in front of it. A metric
+/// query runs the SQL the model writes for its request, under a comment that
+/// names the request and the model. Why it cannot run, otherwise: SQL that
+/// is not one read-only statement, or a request the model refuses.
+pub(crate) fn runnable(
+    spec: &model::Spec,
+    query: &model::Query,
+    predicates: &std::collections::HashMap<String, String>,
+    models: &mut metric::Models,
+    base: &std::path::Path,
+) -> Result<String, String> {
+    match &query.metric {
+        None => {
+            validate_query_sql(&query.sql)?;
+            let narrowed = filter::apply(&query.sql, predicates);
+            Ok(source::expand(&narrowed, &spec.sources, &spec.views, base))
+        }
+        Some(request) => {
+            let compiled =
+                metric::compile(request, predicates, models).map_err(|r| metric::said(&r))?;
+            let sql = source::expand(&compiled.sql, &spec.sources, &spec.views, base);
+            // After the expansion, which drops a leading comment.
+            Ok(format!("{}\n{sql}", compiled.provenance))
+        }
+    }
+}
+
 /// Each filter `query` names whose column it cannot see, as a message: the
 /// query bound by `bind` with that one filter picked. A filter names a column
 /// of the plot it is picked on, and the other queries must have one by the
@@ -625,9 +668,9 @@ fn unpickable(
     spec: &model::Spec,
     query: &model::Query,
     returns: impl Fn(&str, &str) -> bool,
-    bind: impl Fn(&str) -> Result<(), String>,
+    bind: impl Fn(&std::collections::HashMap<String, String>) -> Result<(), String>,
 ) -> Vec<String> {
-    let mut named: Vec<String> = filter::placeholders(&query.sql)
+    let mut named: Vec<String> = filter::placeholders(&query.filter_text())
         .into_iter()
         .map(|p| p.name)
         .collect();
@@ -643,15 +686,15 @@ fn unpickable(
         // column fails.
         if let Some(typed) = &picked.typed {
             let clock = expression::Clock::now(None);
-            let Ok(predicate) = expression::predicate(typed.kind, &picked.column, "null", &clock)
+            let Ok(predicate) =
+                expression::predicate(typed.kind, &picked.column_sql(), "null", &clock)
             else {
                 continue;
             };
-            let sql = filter::apply(
-                &query.sql,
-                &std::collections::HashMap::from([(name.clone(), predicate)]),
-            );
-            if let Err(error) = bind(&sql) {
+            if let Err(error) = bind(&std::collections::HashMap::from([(
+                name.clone(),
+                predicate,
+            )])) {
                 let reason = error.lines().next().unwrap_or_default().to_string();
                 problems.push(format!(
                     "${name} compares {:?}, a typed filter, and this query has \
@@ -673,11 +716,11 @@ fn unpickable(
             column: picked.column.clone(),
             values: vec![None],
         };
-        let sql = filter::apply(
-            &query.sql,
-            &std::collections::HashMap::from([(name.clone(), pick.predicate())]),
-        );
-        if let Err(error) = bind(&sql) {
+        let predicates = std::collections::HashMap::from([(
+            name.clone(),
+            pick.predicate_on(&picked.column_sql()),
+        )]);
+        if let Err(error) = bind(&predicates) {
             let reason = error.lines().next().unwrap_or_default().to_string();
             problems.push(format!(
                 "${name} compares {:?}, picked on plot {:?}, and this query has \
@@ -769,19 +812,25 @@ plot "daily" {
                 .map_err(|e| e.to_string())
         };
         let query = |name: &str| spec.queries.iter().find(|q| q.name == name).unwrap();
+        let bind_daily = |predicates: &std::collections::HashMap<String, String>| {
+            bind(&super::filter::apply(&query("daily").sql, predicates))
+        };
+        let bind_kinds = |predicates: &std::collections::HashMap<String, String>| {
+            bind(&super::filter::apply(&query("kinds").sql, predicates))
+        };
         // Named twice, said once; the picking plot's own query is not asked.
         let returns = |query: &str, column: &str| query == "kinds" && column == "kind";
-        let problems = unpickable(&spec, query("daily"), returns, bind);
+        let problems = unpickable(&spec, query("daily"), returns, bind_daily);
         assert_eq!(problems.len(), 1, "{problems:?}");
         assert!(problems[0].contains("\"kind\""), "{}", problems[0]);
-        assert!(unpickable(&spec, query("kinds"), returns, bind).is_empty());
+        assert!(unpickable(&spec, query("kinds"), returns, bind_kinds).is_empty());
         // A column the picking query does not return is not asked about.
-        assert!(unpickable(&spec, query("daily"), |_: &str, _: &str| false, bind).is_empty());
+        assert!(unpickable(&spec, query("daily"), |_: &str, _: &str| false, bind_daily).is_empty());
         // Once the table has the column, the pick binds.
         connection
             .execute_batch("ALTER TABLE t ADD COLUMN kind VARCHAR")
             .unwrap();
-        assert!(unpickable(&spec, query("daily"), returns, bind).is_empty());
+        assert!(unpickable(&spec, query("daily"), returns, bind_daily).is_empty());
     }
 
     #[test]
