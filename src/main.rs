@@ -123,6 +123,9 @@ fn main() {
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(window_bounds)),
             window_min_size: Some(size(px(960.), px(600.))),
+            // Wayland app_id and X11 WM_CLASS: how a Linux desktop matches the
+            // window to its launcher and icon. The macOS bundle identifier.
+            app_id: Some("com.ducklocal.app".into()),
             ..TitleBar::window_options()
         };
         // The helper wraps the view in the Root that hosts overlays and
