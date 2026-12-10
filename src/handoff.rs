@@ -128,11 +128,11 @@ pub(crate) fn publish(mut body: Value, actions: &ActionLog) -> Value {
 }
 
 /// Keep SQL that may hold a key out of what an agent reads, by the check a
-/// session file uses: a tab of `CREATE SECRET` is the person's, and the agent
+/// notebook's run record uses: a tab of `CREATE SECRET` is the person's, and the agent
 /// can ask. Before the revision is taken, so its hash cannot be tried against
 /// guesses either.
 pub(crate) fn withhold_credentials(snapshot: &mut Value) {
-    use crate::session::{may_hold_credentials, REDACTED};
+    use crate::lineage::{may_hold_credentials, REDACTED};
     let holds = |value: &Value| value.as_str().is_some_and(may_hold_credentials);
     for tab in snapshot["tabs"].as_array_mut().into_iter().flatten() {
         // A notebook's SQL cells are held to the same check, one by one.
@@ -334,7 +334,7 @@ mod tests {
         }));
         withhold_credentials(&mut state);
         let cells = &state["tabs"][1]["notebook"]["cells"];
-        assert_eq!(cells[1]["source"], json!(crate::session::REDACTED));
+        assert_eq!(cells[1]["source"], json!(crate::lineage::REDACTED));
         assert_eq!(cells[1]["source_withheld"], json!(true));
         assert_eq!(cells[0]["source"], "# Review");
         assert_eq!(cells[2]["source"], "SELECT 1");

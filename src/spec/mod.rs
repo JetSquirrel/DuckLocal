@@ -126,11 +126,9 @@ pub fn check(args: &[OsString]) -> Result<String, CliError> {
     limits.validate()?;
     let file = file.ok_or_else(|| CliError::argument("Name a .dash file to check"))?;
     let source = std::fs::read_to_string(&file).map_err(|e| CliError::failure("io", e))?;
-    let outcome = limits
+    limits
         .policy()
-        .and_then(|policy| check_source(&file, &source, database, summary, true, policy.as_ref()));
-    crate::session::record_check(&file, &source, limits.restricted, outcome.as_deref());
-    outcome
+        .and_then(|policy| check_source(&file, &source, database, summary, true, policy.as_ref()))
 }
 
 /// The checks on `source`, as the spec at `file`: its paths start from that

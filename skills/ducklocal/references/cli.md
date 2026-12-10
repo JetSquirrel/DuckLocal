@@ -109,18 +109,14 @@ An optional `ducklocal-project.json` in a folder: `{"version": 1, "name", "dashb
 
 `relink` points a source at a new path in every dashboard naming it, keeping each old one as `NAME.dash.bak`, or changes a manifest data entry. It works everything out before writing, and refuses a path that isn't there. Exit 2 for arguments, 1 with kind `project` (the manifest doesn't read), `exists` (`init` won't replace one) or `not_found`.
 
-## Record an analysis session
+## Resume an analysis: a notebook's run record
 
 ```bash
-export DUCKLOCAL_SESSION=analysis.session.jsonl    # query, check, propose and open now record themselves
-ducklocal session note --text "EU revenue fell 12%" --refs 3,4
-ducklocal session show --last 20                   # or --format md, for reading
-ducklocal session get --seq 4                      # one step whole, such as a spec's text
-ducklocal session snapshot                         # what the window shows: tabs, SQL, filter picks; no rows
-ducklocal session clear analysis.session.jsonl
+ducklocal notebook run analysis.sql                # runs the cells, and writes analysis.sql.run.json
+ducklocal notebook cells analysis.sql              # each SQL cell's last_run: holds, and since
 ```
 
-Nothing is recorded without `DUCKLOCAL_SESSION`. The file holds SQL and spec text, references to sources with size and modification time, DuckDB and extension versions, and each result's shape and completeness, never its rows. SQL or a spec that may hold credentials is left out (`[not recorded: may hold credentials]`, no hash), which also catches false positives such as a column named `secret`. Errors are kept up to 500 characters and can quote values. `show` gives `{session, steps, latest_seq, omitted_steps, conclusions, events}`. Each event has `doubts`, recomputed on reading: what failed, was truncated, went unchecked, or whose source, database or spec has changed since. Each conclusion has `refs`, `latest`, `steps_since` and the doubts of what it rests on. An empty list means nothing is known against it, not that it is right. `origin` is what the environment says (`DUCKLOCAL_AGENT`), and nothing checks it. What the person does in the window is recorded only through `snapshot` and how a proposal ended. `clear` needs the file named, and refuses one that is not a session file (kind `not_session`). Writing to a file that isn't a session is refused the same way: the command still runs, with a warning on stderr.
+Each `notebook run` writes `NAME.run.json` beside the notebook, keeping each SQL cell's last run; a cell that did not run keeps the run before, and the notebook itself is never written. Per cell: `ran_at`, `elapsed_ms`, `by` (`cli`), `origin` (what `DUCKLOCAL_AGENT` or the environment says; nothing checks it), `status` (`ok` or `failed`, with `error` `{kind, message}` cut at 500 characters, which can quote values), `result` `{columns, row_count, truncated, total_rows, total_rows_exact}`, `sources` (each file read, as written, relative to the notebook's folder, with size, modification time and, up to 32 MiB, a hash of its contents; a remote one by its address only), `tables` it read and `creates`. No rows and no SQL. A cell whose SQL may hold credentials keeps no column names and no error message. `cells` adds the record to each SQL cell as `last_run` (null before any run), with `holds`: `unchanged`; `changed`, when the cell was edited since it ran, a file it read changed or went missing, or it reads a table an earlier cell made and that cell changed; or `unchecked`, when that cannot be told (a statement other than a SELECT, `CREATE TABLE/VIEW … AS`, or `INSERT … SELECT`; a remote file; a table function that may read anything; SQL that may hold credentials). `since` lists why. An empty `since` means nothing is known against the run, not that it is right. A record that cannot be written is a warning on stderr, and the run still stands.
 
 ## Review comments on a dashboard
 

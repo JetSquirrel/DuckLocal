@@ -54,7 +54,7 @@ An address has its query string removed, and anything that still looks like a cr
 
 ### SQL that may hold a key
 
-A query tab whose SQL may hold a credential has `sql_withheld: true`, and its `sql`, `result.sql`, `result.error` and chart text read as `[not recorded: may hold credentials]`. The check is the one a session file uses, and it errs towards leaving text out: it goes by words such as `secret`, `token` and `access_key`, so a column called `access_key` hides the query too. Ask the person if you need that text. The result's rows aren't withheld: they are what the person's query returned.
+A query tab whose SQL may hold a credential has `sql_withheld: true`, and its `sql`, `result.sql`, `result.error` and chart text read as `[not recorded: may hold credentials]`. The check is the one a notebook's run record uses, and it errs towards leaving text out: it goes by words such as `secret`, `token` and `access_key`, so a column called `access_key` hides the query too. Ask the person if you need that text. The result's rows aren't withheld: they are what the person's query returned.
 
 ## Acting: `ducklocal open`
 

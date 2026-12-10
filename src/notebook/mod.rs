@@ -42,6 +42,7 @@ use crate::spec::tabs::OpenDocument;
 
 pub mod cli;
 pub mod plot;
+pub mod run;
 
 /// The extension a notebook carries.
 pub const EXTENSION: &str = "sql";

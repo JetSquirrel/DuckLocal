@@ -6,7 +6,7 @@
 use duckdb::Connection;
 use serde_json::{json, Value};
 
-use crate::session::{self, Reads};
+use crate::lineage::{self, Reads};
 
 /// A database the window's connection has attached.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -41,7 +41,7 @@ impl Database {
             // A local path is what `database` already reports; an address may
             // carry a key.
             "address": self.path.as_deref().map(|path| {
-                if remote { session::safe_address(path) } else { path.to_string() }
+                if remote { lineage::safe_address(path) } else { path.to_string() }
             }),
             "read_only": self.read_only,
         })
@@ -70,8 +70,8 @@ pub(crate) fn databases_of(conn: &Connection) -> anyhow::Result<Vec<Database>> {
 pub(crate) fn describe(s3: Option<&crate::s3::S3Config>, databases: Option<&[Database]>) -> Value {
     json!({
         "s3": s3.map(|config| json!({
-            "endpoint": session::safe_address(&config.endpoint),
-            "region": session::safe_address(&config.region),
+            "endpoint": lineage::safe_address(&config.endpoint),
+            "region": lineage::safe_address(&config.region),
         })),
         "databases": databases.map(|databases| {
             databases.iter().map(Database::describe).collect::<Vec<_>>()
@@ -95,7 +95,7 @@ pub(crate) fn reach(
     s3_configured: bool,
 ) -> Value {
     let unknown = || json!({"reach": "unknown", "remote_sources": [], "uses_credentials": false});
-    let Some(reads) = session::reads_of(sql) else {
+    let Some(reads) = lineage::reads_of(sql) else {
         return unknown();
     };
     let Reads {
@@ -121,7 +121,7 @@ pub(crate) fn reach(
     let mut uses_credentials = false;
     let mut note_address = |address: &str| {
         uses_credentials |= s3_configured && address.starts_with("s3://");
-        remote.push(session::safe_address(address));
+        remote.push(lineage::safe_address(address));
     };
     for name in &files_and_tables {
         if name.contains("://") {
@@ -159,7 +159,7 @@ pub(crate) fn reach(
         !attached
             .iter()
             .any(|file| file.name.eq_ignore_ascii_case(name))
-            && !session::names_a_file(name, std::path::Path::new(""))
+            && !lineage::names_a_file(name, std::path::Path::new(""))
     });
     if other_function || (any_remote_database && unattached_bare) {
         return unknown();

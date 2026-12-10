@@ -34,7 +34,6 @@ impl Copy {
             .env("HOME", self.root.join("home"))
             .env("XDG_CONFIG_HOME", self.root.join("home"))
             .env("XDG_DATA_HOME", self.root.join("home"))
-            .env("DUCKLOCAL_SESSION", "investigation.session.jsonl")
             .env("DUCKLOCAL_AGENT", "ExampleAgent")
             .output()
             .unwrap()
@@ -50,16 +49,29 @@ impl Copy {
         serde_json::from_slice(&output.stdout).unwrap()
     }
 
-    /// A step of the investigation, under the limits the README asks for.
-    fn step(&self, file: &str) -> Value {
-        self.json(&[
-            "query",
+    /// The investigation notebook's cells, by name, run under the limits
+    /// the README asks for: each SQL cell's result.
+    fn investigate(&self) -> std::collections::HashMap<String, Value> {
+        let report = self.json(&[
+            "notebook",
+            "run",
+            "investigation.sql",
             "--restricted",
             "--allow-read",
             "data",
-            "--sql-file",
-            &format!("sql/{file}"),
-        ])
+            "--limit",
+            "20",
+        ]);
+        assert_eq!(report["ok"], true, "{report}");
+        let names = ["who", "outside_hours", "changes", "new_user", "timeline"];
+        report["cells"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|cell| cell["kind"] == "sql")
+            .zip(names)
+            .map(|(cell, name)| (name.to_string(), cell["result"].clone()))
+            .collect()
     }
 }
 
@@ -113,18 +125,19 @@ fn the_investigation_finds_what_the_readme_says() {
         "{hint}"
     );
     let flat = hint.split("with: ").nth(1).unwrap();
-    // In a copy of its own, so the session below holds only the investigation.
+    // In a copy of its own, so the investigation's copy holds only its own work.
     let aside = Copy::new("hint");
     let events = aside.json(&["query", "--sql", flat, "--limit", "1"]);
     assert_eq!(events["total_rows"], 795);
 
-    let who = copy.step("01_who.sql");
+    let results = copy.investigate();
+    let who = &results["who"];
     assert_eq!(who["row_count"], 5);
-    let by_address = row(&who, &["ci-deploy", "203.0.113.77"]);
+    let by_address = row(who, &["ci-deploy", "203.0.113.77"]);
     assert_eq!(by_address[2], 33, "events");
     assert_eq!(by_address[3], 28, "refused");
-    assert_eq!(row(&who, &["ci-deploy", "198.51.100.20"])[3], 0);
-    let new_user = row(&who, &["svc-backup", "203.0.113.78"]);
+    assert_eq!(row(who, &["ci-deploy", "198.51.100.20"])[3], 0);
+    let new_user = row(who, &["svc-backup", "203.0.113.78"]);
     assert_eq!(new_user[2], 243);
     assert_eq!(new_user[3], 1);
     let total: i64 = who["rows"]
@@ -135,11 +148,11 @@ fn the_investigation_finds_what_the_readme_says() {
         .sum();
     assert_eq!(total, 795);
 
-    let hours = copy.step("02_outside_hours.sql");
-    assert_eq!(row(&hours, &["198.51.100.20"])[2], 0);
-    assert_eq!(row(&hours, &["203.0.113.77"])[2], 33);
+    let hours = &results["outside_hours"];
+    assert_eq!(row(hours, &["198.51.100.20"])[2], 0);
+    assert_eq!(row(hours, &["203.0.113.77"])[2], 33);
 
-    let changes = copy.step("03_changes.sql");
+    let changes = &results["changes"];
     let names: Vec<&str> = changes["rows"]
         .as_array()
         .unwrap()
@@ -152,40 +165,49 @@ fn the_investigation_finds_what_the_readme_says() {
         "arn:aws:iam::aws:policy/AdministratorAccess"
     );
 
-    let after = copy.step("04_new_user.sql");
-    assert_eq!(row(&after, &["GetObject", "customer-exports"])[3], 240);
-    assert_eq!(row(&after, &["StopLogging"])[2], "AccessDenied");
+    let after = &results["new_user"];
+    assert_eq!(row(after, &["GetObject", "customer-exports"])[3], 240);
+    assert_eq!(row(after, &["StopLogging"])[2], "AccessDenied");
 
     // The whole timeline does not fit, and the output says so rather than
     // passing the first rows off as all of them.
-    let timeline = copy.json(&[
-        "query",
-        "--restricted",
-        "--allow-read",
-        "data",
-        "--limit",
-        "5",
-        "--sql-file",
-        "sql/05_timeline.sql",
-    ]);
-    assert_eq!(timeline["row_count"], 5);
+    let timeline = &results["timeline"];
+    assert_eq!(timeline["row_count"], 20);
     assert_eq!(timeline["truncated"], true);
     assert_eq!(timeline["total_rows"], 276);
 
-    // The session keeps that doubt for whoever picks the work up.
-    let session = copy.json(&["session", "show"]);
-    let events = session["events"].as_array().unwrap();
-    // Each step keeps its SQL and knows what it read: a column named for a key
-    // would cost both, since the session errs towards leaving text out.
-    assert_eq!(events[0]["sources"][0]["ref"], "data/cloudtrail.json.gz");
-    assert!(events[0]["sql"].as_str().unwrap().contains("user_name"));
-    assert_eq!(events[0]["doubts"], json!([]));
-    let last = events.last().unwrap();
-    assert_eq!(last["complete"], false);
-    assert!(last["doubts"][0].as_str().unwrap().contains("only 5 of"));
-    let text = std::fs::read_to_string(copy.folder.join("investigation.session.jsonl")).unwrap();
-    // A value only the rows hold: the session keeps the SQL, never the results.
+    // The run record keeps that for whoever picks the work up, with what each
+    // cell read, and says the runs still hold.
+    let cells = copy.json(&["notebook", "cells", "investigation.sql"]);
+    let runs: Vec<&Value> = cells["cells"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|cell| cell["kind"] == "sql")
+        .map(|cell| &cell["last_run"])
+        .collect();
+    assert_eq!(runs.len(), 5);
+    for run in &runs {
+        assert_eq!(run["sources"][0]["ref"], "data/cloudtrail.json.gz");
+        assert_eq!(run["restricted"], true);
+        assert_eq!(run["holds"], "unchanged", "{run}");
+        assert_eq!(run["origin"], "ExampleAgent");
+    }
+    assert_eq!(runs[4]["result"]["truncated"], true);
+    let text = std::fs::read_to_string(copy.folder.join("investigation.sql.run.json")).unwrap();
+    // A value only the rows hold: the record keeps the shape, never the results.
     assert!(!text.contains("GetCallerIdentity"), "{text}");
+
+    // The log moves on: every cell that read it says so.
+    std::fs::write(copy.folder.join("data/cloudtrail.json.gz"), b"").unwrap();
+    let cells = copy.json(&["notebook", "cells", "investigation.sql"]);
+    let changed = cells["cells"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|cell| cell["last_run"]["holds"] == json!("changed"))
+        .count();
+    assert_eq!(changed, 5);
 }
 
 #[test]

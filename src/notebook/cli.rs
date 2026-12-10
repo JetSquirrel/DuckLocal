@@ -34,7 +34,8 @@ without it, the nearest SQL cell above. A dash cell holds any .dash blocks
 (source, query, plot, filter); its relative paths start beside the notebook.
 
 cells  Print the cells as JSON: {file, cells: [{index, kind, line, source}]},
-       line being where the cell's text starts. Nothing runs.
+       line being where the cell's text starts. A SQL cell adds last_run, from
+       the run record (null before any run). Nothing runs.
 
 run    Run the SQL cells in order on one connection, so what one cell creates
        the next can read; each cell may hold several statements. Relative
@@ -68,6 +69,28 @@ a table an earlier SQL cell made is listed under unresolved. With
 
 The report is printed whether or not a cell failed; exit 1 when one did, 2 for
 argument mistakes.
+
+The run record: run writes FILE.run.json beside the notebook (orders.sql ->
+orders.sql.run.json), keeping each SQL cell's last run; a cell that did not run
+keeps the run before. The notebook itself is never written. The record holds no
+rows and no SQL: when the cell ran (ran_at, elapsed_ms, by, origin as
+DUCKLOCAL_AGENT or the environment says), status (ok or failed, with error
+{kind, message}, cut at 500 characters, which can quote values), result
+{columns, row_count, truncated, total_rows, total_rows_exact}, sources (each
+file read, as written, with its size, modification time and, up to 32 MiB, a
+hash of its contents; a remote one by its address only), tables (read) and
+creates (made). A cell whose SQL may hold a credential keeps no column names
+and no error message. It is meant to travel with the notebook: relative paths
+are read from the notebook's folder. A record that cannot be written is a
+warning on stderr, and the run stands.
+
+cells reads it back as last_run, adding holds and since: unchanged; changed
+(the cell was edited since it ran, or a file it read changed or went missing,
+or it reads a table an earlier cell made and that cell has changed); or
+unchecked, when that cannot be told (a statement other than a SELECT, CREATE
+TABLE/VIEW ... AS, or INSERT ... SELECT; a remote file; a table function that
+may read anything; SQL that may hold a credential). since says which. An empty
+since means nothing is known against the run, not that it is right.
 ";
 
 const RUN_SPEC: &[FlagSpec] = &[
@@ -173,18 +196,27 @@ fn cells(args: &[OsString]) -> Result<String, CliError> {
         }
     }
     let (file, doc, lines) = read_notebook(file)?;
+    let record = super::run::load(&file);
+    let last_runs = record
+        .as_ref()
+        .map(|record| super::run::last_runs(&doc, record, super::run::base_of(&file)));
     let cells: Vec<Value> = doc
         .cells
         .iter()
         .zip(&lines)
         .enumerate()
         .map(|(ix, (cell, line))| {
-            json!({
+            let mut entry = json!({
                 "index": ix + 1,
                 "kind": kind_name(cell.kind),
                 "line": line,
                 "source": cell.source,
-            })
+            });
+            if cell.kind == CellKind::Sql {
+                let last = last_runs.as_ref().and_then(|runs| runs[ix].as_ref());
+                entry["last_run"] = last.map_or(Value::Null, super::run::report);
+            }
+            entry
         })
         .collect();
     Ok(json!({"file": file.display().to_string(), "cells": cells}).to_string())
@@ -448,6 +480,8 @@ fn run_cells(args: &[OsString]) -> Result<(String, i32), CliError> {
     };
 
     let mut ran: Vec<Option<Ran>> = Vec::with_capacity(doc.cells.len());
+    let mut record: Vec<super::run::CellRun> = Vec::new();
+    let origin = crate::spec::presence::agent_name();
     let mut stopped = false;
     for (ix, cell) in doc.cells.iter().enumerate() {
         let index = ix + 1;
@@ -459,19 +493,47 @@ fn run_cells(args: &[OsString]) -> Result<(String, i32), CliError> {
             ran.push(Some(Ran::Skipped));
             continue;
         }
-        let outcome = run_cell(
+        let started = std::time::Instant::now();
+        let (outcome, reading) = run_cell(
             &conn,
             &cell.source,
             options.limit,
-            options.database.as_deref(),
+            base,
             policy.as_ref().zip(watch.as_ref()),
         );
+        let ended = match &outcome {
+            Ran::Ok { result, .. } => Some(super::run::Ended::Ok(result.as_ref())),
+            Ran::Failed { error, .. } => Some(super::run::Ended::Failed(error)),
+            _ => None,
+        };
+        if let Some(ended) = ended {
+            let mut run = super::run::cell_run(
+                index,
+                &cell.source,
+                reading,
+                ended,
+                started.elapsed().as_millis(),
+                policy.is_some(),
+                options.database.as_deref(),
+                "cli",
+            );
+            run.entry["origin"] = json!(origin);
+            record.push(run);
+        }
         if let Ran::Failed { error, .. } = &outcome {
             // Past a time or memory limit the rest would only fail too.
             let limit_hit = matches!(error.kind, "timeout" | "resource_limit");
             stopped = limit_hit || !options.keep_going;
         }
         ran.push(Some(outcome));
+    }
+    // A record that cannot be written must not fail the run, or pass
+    // unnoticed.
+    if let Err(message) = super::run::save(&file, &doc, record) {
+        eprintln!(
+            "{}",
+            json!({"warning": format!("The run record was not written: {message}")})
+        );
     }
     // Plots after every SQL cell has had its turn: a plot may draw a cell
     // below it, by name.
@@ -529,16 +591,18 @@ fn run_cells(args: &[OsString]) -> Result<(String, i32), CliError> {
 }
 
 /// Run one cell's statements in order, stopping at the first that fails.
-/// The cell's result is its last statement's.
+/// The cell's result is its last statement's; with it, what the statements
+/// that ran read and made, relative paths from `base`, for the run record.
 fn run_cell(
     conn: &duckdb::Connection,
     source: &str,
     limit: usize,
-    database: Option<&Path>,
+    base: &Path,
     policy: Option<(&crate::restricted::Policy, &crate::restricted::Watch)>,
-) -> Ran {
+) -> (Ran, super::run::Reading) {
     let pieces = crate::script::split(source);
     let statements = pieces.len();
+    let mut reading = super::run::Reading::new();
     let mut result = None;
     for piece in pieces {
         let text = &source[piece.range.clone()];
@@ -547,13 +611,15 @@ fn run_cell(
             PieceKind::Dot => match crate::script::dot_command_sql(text) {
                 Ok(sql) => sql,
                 Err(error) => {
-                    return Ran::Failed {
+                    let failed = Ran::Failed {
                         statements,
                         error: CliError::failure("sql", error),
-                    }
+                    };
+                    return (failed, reading);
                 }
             },
         };
+        reading.statement(&sql, base);
         let outcome = (|| {
             if let Some((policy, _)) = policy {
                 policy.admit(conn, &sql)?;
@@ -567,13 +633,12 @@ fn run_cell(
                     })
             })
         })();
-        crate::session::record_query(&sql, database, policy.is_some(), outcome.as_ref());
         match outcome {
             Ok(cell_result) => result = Some(cell_result),
-            Err(error) => return Ran::Failed { statements, error },
+            Err(error) => return (Ran::Failed { statements, error }, reading),
         }
     }
-    Ran::Ok { statements, result }
+    (Ran::Ok { statements, result }, reading)
 }
 
 fn error_json(error: &CliError) -> Value {

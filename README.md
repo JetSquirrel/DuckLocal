@@ -156,7 +156,7 @@ ducklocal query --sql "SELECT * FROM 'sales.csv'" --limit 20
 ducklocal check dashboard.dash                            # validate a dashboard spec
 ducklocal notebook run analysis.sql --format md           # run a notebook's cells, print a report
 ducklocal propose dashboard.dash --from new.dash          # suggest a change for a person to review
-ducklocal session show                                    # how an analysis got here, and what no longer holds
+ducklocal notebook cells analysis.sql                     # each cell's last run, and what changed since
 ducklocal open --run --sql "SELECT ..."                   # hand a result to the running window
 ducklocal open --state                                    # read back what the window shows
 ducklocal project check                                   # will this analysis folder work here, and if not, why
