@@ -156,7 +156,10 @@ pub(crate) fn complete(source: &str, line: usize, col: usize) -> Vec<Completion>
             .into_iter()
             .map(|name| attribute(name, "plot"))
             .collect(),
-        Some(kind) if kind == "query" => vec![attribute("sql", "query")],
+        Some(kind) if kind == "query" => QUERY_ATTRS
+            .into_iter()
+            .map(|name| attribute(name, "query"))
+            .collect(),
         Some(kind) if kind == "source" => vec![attribute("path", "source")],
         Some(kind) if kind == "view" => vec![attribute("sql", "view")],
         Some(kind) if kind == "filter" => {
@@ -168,7 +171,10 @@ pub(crate) fn complete(source: &str, line: usize, col: usize) -> Vec<Completion>
                 attribute("default", "filter"),
             ]
         }
-        Some(kind) if kind == "dashboard" => vec![attribute("timezone", "dashboard")],
+        Some(kind) if kind == "dashboard" => vec![
+            attribute("timezone", "dashboard"),
+            attribute("model", "dashboard"),
+        ],
         // An unknown block kind has no known attributes to offer.
         Some(_) => Vec::new(),
         None => BLOCKS
@@ -246,6 +252,9 @@ fn value(text: &str, quoted: bool, detail: &str, kind: CompletionKind) -> Comple
         },
     }
 }
+
+/// A query block's attributes: `sql`, or a metric request.
+const QUERY_ATTRS: [&str; 6] = ["sql", "metrics", "by", "where", "order_by", "limit"];
 
 fn attribute(name: &str, block: &str) -> Completion {
     Completion {
@@ -522,7 +531,7 @@ mod tests {
         assert_eq!(candidates[0].insert_text, "type = ");
 
         let candidates = complete("query \"q\" {\n  s\n}", 2, 3);
-        assert_eq!(labels(&candidates), ["sql"]);
+        assert_eq!(labels(&candidates), super::QUERY_ATTRS);
 
         let candidates = complete("source \"orders\" {\n  \n}", 2, 3);
         assert_eq!(labels(&candidates), ["path"]);
@@ -639,7 +648,7 @@ mod tests {
         assert_eq!(complete(SPEC, 3, 5), Vec::new());
         // The attribute context returns on the line after the delimiter.
         let candidates = complete("query \"q\" {\n  sql = <<SQL\nx\nSQL\n  \n}", 5, 3);
-        assert_eq!(labels(&candidates), ["sql"]);
+        assert_eq!(labels(&candidates), super::QUERY_ATTRS);
     }
 
     #[test]

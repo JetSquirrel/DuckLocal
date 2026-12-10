@@ -130,9 +130,13 @@ query "revenue_by_channel" {
 ```
 
 - The attributes mirror `ducklocal metrics compile`'s flags: `metrics`, `by` (with `:GRAIN`), `where`, `order_by`, `limit`.
+- Without a `model`, the model is the `model.ossie.yaml` in the file's folder or one above it, stopping at a project's root, as the sidebar finds one.
 - Compiling needs no data, so `ducklocal check` reports a request the model refuses (`metric_fanout`, `metric_unknown_name`, ...) as a diagnostic on the query, with the refusal's kind.
+- `$name` in `where` is replaced by its predicate before compiling, so the compiler reads it as any condition. The model names every field by its dataset, so a filter a metric query reads names its column the same way: `column = orders.channel`. A click still picks the bare `channel` from its plot's row.
 - The compiled SQL then runs as any query's SQL does, filters included.
-- In a notebook, a metric query lives in a dash cell. To bring one into SQL, the compiled SQL is written into a new SQL cell, headed by a comment naming the request and the model's sha256. The cell stays plain SQL that `duckdb` runs. The run record can then say the cell has changed when the model's sha256 no longer matches.
+- The SQL that runs opens with a comment naming the request and the model, with its sha256 (the comment the sidebar's Metrics tab already writes).
+- In a notebook, a metric query lives in a dash cell. A plot's SQL is brought into the notebook as a SQL cell by the plot's own action, as for any plot, and keeps that comment. The cell stays plain SQL that `duckdb` runs.
+- Not done: the run record does not yet compare that sha256 with the model's, to say the cell has changed when the model has.
 
 ## Consequences
 
@@ -145,4 +149,4 @@ query "revenue_by_channel" {
 
 1. Dash cells on the notebook's connection (section 2). Done.
 2. Typed filters and the expression grammar (section 3). Done.
-3. Metric queries, and bringing them into SQL cells (section 4).
+3. Metric queries, and bringing them into SQL cells (section 4). Done, except the run record's check of the model's sha256.

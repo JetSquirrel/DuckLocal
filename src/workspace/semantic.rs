@@ -81,8 +81,9 @@ pub(crate) fn discover(dashboards: &[PathBuf]) -> Vec<ModelEntry> {
 }
 
 /// The model file in `dashboard`'s folder or one above it, stopping at the
-/// folder that holds the project's manifest.
-fn model_near(dashboard: &Path) -> Option<PathBuf> {
+/// folder that holds the project's manifest: what the sidebar lists, and
+/// what a dashboard's metric queries ask.
+pub(crate) fn model_near(dashboard: &Path) -> Option<PathBuf> {
     let start = std::path::absolute(dashboard).ok()?;
     for folder in start.ancestors().skip(1).take(MAX_LEVELS_UP + 1) {
         let candidate = folder.join(MODEL_FILE);

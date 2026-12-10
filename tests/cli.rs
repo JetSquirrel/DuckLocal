@@ -2979,6 +2979,87 @@ filter "channel" {
     );
 }
 
+const SHOP_MODEL: &str = "\
+version: 0.2.0.dev0
+name: shop
+datasets:
+- name: orders
+  source: orders
+  fields:
+  - name: channel
+    expression: {dialects: [{dialect: ANSI_SQL, expression: channel}]}
+    dimension: {is_time: false}
+  - name: amount
+    expression: {dialects: [{dialect: ANSI_SQL, expression: amount}]}
+    dimension: {is_time: false}
+metrics:
+- name: revenue
+  expression: {dialects: [{dialect: ANSI_SQL, expression: SUM(orders.amount)}]}
+";
+
+/// A query that names metrics is compiled by the model beside the file and
+/// run as any query is, its filters in its conditions; a request the model
+/// refuses is the spec's mistake. In a notebook, a dash cell's metric query
+/// reads the table a SQL cell made.
+#[test]
+fn check_compiles_metric_queries_with_the_model_beside_the_file() {
+    let s = Sandbox::new();
+    std::fs::write(s.0.join("model.ossie.yaml"), SHOP_MODEL).unwrap();
+    std::fs::write(
+        s.0.join("orders.csv"),
+        "channel,amount\nweb,10\nshop,20\nweb,5\n",
+    )
+    .unwrap();
+    let spec = r#"
+source "orders" { path = "orders.csv" }
+query "by_channel" {
+  metrics  = [revenue]
+  by       = [orders.channel]
+  where    = "$channel"
+  order_by = ["revenue:desc"]
+}
+plot "by_channel" { type = "bar" query = query.by_channel x = channel y = revenue }
+filter "channel" {
+  type    = "string"
+  column  = orders.channel
+  default = "-shop"
+}
+"#;
+    std::fs::write(s.0.join("board.dash"), spec).unwrap();
+    let out = s.object(&["check", "board.dash"]);
+    assert_eq!(out["queries"][0]["rows"], 1, "web alone: {out}");
+    assert_eq!(out["filters"][0]["column"], "orders.channel");
+    assert_eq!(out["filters"][0]["queries"], json!(["by_channel"]));
+
+    std::fs::write(s.0.join("typo.dash"), spec.replace("[revenue]", "[revenu]")).unwrap();
+    let error = s.error(&["check", "typo.dash"], 2, "spec");
+    let message = error["error"]["message"].as_str().unwrap();
+    assert!(message.contains("typo.dash:3:"), "{message}");
+    assert!(message.contains("metric_unknown_name"), "{message}");
+
+    // A filter a metric query reads names its column by dataset.
+    std::fs::write(
+        s.0.join("bare.dash"),
+        spec.replace("column  = orders.channel", "column  = channel"),
+    )
+    .unwrap();
+    let error = s.error(&["check", "bare.dash"], 2, "spec");
+    let message = error["error"]["message"].as_str().unwrap();
+    assert!(message.contains("Write orders.channel"), "{message}");
+
+    std::fs::write(
+        s.0.join("nb.sql"),
+        "-- %%\nCREATE TEMP TABLE orders AS SELECT * FROM 'orders.csv';\n\n\
+         -- %% [dash]\n-- query \"total\" { metrics = [revenue] }\n\
+         -- plot \"t\" { type = \"card\" query = query.total }\n",
+    )
+    .unwrap();
+    let out = s.object(&["notebook", "run", "nb.sql"]);
+    let check = &out["cells"][1]["check"];
+    assert_eq!(check["ok"], true, "{out}");
+    assert_eq!(check["unresolved"], json!([]), "{out}");
+}
+
 /// An agent answers review threads by id, and starts them only on a plot the
 /// spec has.
 #[test]
