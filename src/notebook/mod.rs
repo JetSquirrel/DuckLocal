@@ -40,6 +40,7 @@ use std::path::{Path, PathBuf};
 use crate::i18n::trf;
 use crate::spec::tabs::OpenDocument;
 
+pub mod cache;
 pub mod cli;
 pub mod plot;
 pub mod run;
