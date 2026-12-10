@@ -82,7 +82,9 @@ pub(crate) fn discover(dashboards: &[PathBuf]) -> Vec<ModelEntry> {
 
 /// The model file in `dashboard`'s folder or one above it, stopping at the
 /// folder that holds the project's manifest.
-fn model_near(dashboard: &Path) -> Option<PathBuf> {
+/// The model a dashboard's metric queries ask: `model.ossie.yaml` in its
+/// folder or one above, stopping at a project's root.
+pub(crate) fn model_near(dashboard: &Path) -> Option<PathBuf> {
     let start = std::path::absolute(dashboard).ok()?;
     for folder in start.ancestors().skip(1).take(MAX_LEVELS_UP + 1) {
         let candidate = folder.join(MODEL_FILE);

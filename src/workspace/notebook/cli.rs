@@ -64,9 +64,10 @@ truncated, total_rows, total_rows_exact, elapsed_ms}, or error {kind, message,
 hint}. A plot cell adds status, data (the cell it draws), plot {type, x, y,
 series, title}, and error when the cell is wrong or names a column its data
 cell does not return; in md it is a line saying what it draws. A dash cell is
-checked as `ducklocal check FILE --summary` checks a .dash file, on its own
-connection: it adds status and check, that summary, or error; a query reading
-a table an earlier SQL cell made is listed under unresolved. With
+checked as `ducklocal check FILE --summary` checks a .dash file, after the SQL
+cells and on their connection, so it reads the tables they made: it adds status
+and check, that summary, or error; a query reading a table no cell that ran
+made is listed under unresolved. With
 --restricted the output adds {restricted}, the limits it ran under.
 
 The report is printed whether or not a cell failed; exit 1 when one did, 2 for
@@ -562,16 +563,21 @@ fn run_cells(args: &[OsString]) -> Result<(String, i32), CliError> {
         }
     }
     // A dash cell is a dashboard of its own: checked the way `check` checks
-    // a .dash file beside the notebook — its sources start there — on its
-    // own connection, in memory unless --database names one. A table an
-    // earlier SQL cell made is not there, so a query reading one is listed
-    // under `unresolved` rather than failed. Its errors name the notebook,
-    // so the source is shifted down to where the cell starts in it: the
-    // line an error gives is then the notebook's line, not the cell's.
+    // a .dash file beside the notebook — its sources start there — on the
+    // notebook's connection, after every SQL cell has had its turn, as the
+    // window re-runs its dashboards after Run all: a table a SQL cell made is
+    // there for it. One that is not, because the cell that makes it did not
+    // run, is listed under `unresolved` rather than failed. Its errors name
+    // the notebook, so the source is shifted down to where the cell starts in
+    // it: the line an error gives is then the notebook's line, not the cell's.
     for (ix, cell) in doc.cells.iter().enumerate() {
         if cell.kind == CellKind::Dash && selected(ix + 1) {
             let source = "\n".repeat(lines[ix].saturating_sub(1)) + &cell.source;
-            let checked = crate::workspace::spec::check_source(
+            let checked = crate::workspace::spec::check_source_on(
+                crate::workspace::spec::On::Shared {
+                    conn: &conn,
+                    watch: watch.as_ref(),
+                },
                 &file,
                 &source,
                 options.database.clone(),
@@ -1056,6 +1062,41 @@ SELECT 'a' AS channel, 3 AS revenue UNION ALL SELECT 'b', 5;
         assert!(
             output.contains("_Dashboard: 1 plots from 1 queries_"),
             "{output}"
+        );
+    }
+
+    #[test]
+    fn a_dash_cell_reads_the_tables_the_sql_cells_made() {
+        let text = "\
+-- %%
+CREATE TEMP TABLE picks AS SELECT 'Web' AS channel, 3 AS n;
+
+-- %% [dash]
+-- query \"total\" {
+--   sql = \"SELECT sum(n) AS total FROM picks\"
+-- }
+-- plot \"t\" {
+--   type  = \"card\"
+--   query = query.total
+--   value = total
+-- }
+";
+        let (_dir, path) = notebook(text);
+        let (report, code) = run_json(&path, &[]);
+        assert_eq!(code, 0, "{report}");
+        let check = &report["cells"][1]["check"];
+        assert_eq!(check["ok"], true, "{report}");
+        assert_eq!(check["unresolved"], json!([]), "{report}");
+        assert_eq!(check["empty"], json!([]), "{report}");
+
+        // Without the cell that makes it, the table is not there: unresolved,
+        // as `check` says of a table it was not given.
+        let (report, code) = run_json(&path, &["--cell", "2"]);
+        assert_eq!(code, 0, "{report}");
+        assert_eq!(
+            report["cells"][0]["check"]["unresolved"],
+            json!(["total"]),
+            "{report}"
         );
     }
 
