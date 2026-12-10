@@ -112,8 +112,49 @@ impl Reading {
 
 /// How a cell's run ended, for its record.
 pub(crate) enum Ended<'a> {
-    Ok(Option<&'a crate::query::CliResult>),
-    Failed(&'a crate::cli::CliError),
+    /// Its result's shape, from [`shape`]; `None` for a statement that
+    /// returned no rows.
+    Ok(Option<Value>),
+    Failed {
+        kind: &'a str,
+        message: &'a str,
+    },
+}
+
+/// A result's shape as the record keeps it: columns with their types, and
+/// how many rows, never the rows.
+pub(crate) fn shape<'a>(
+    columns: impl IntoIterator<Item = (&'a str, &'a str)>,
+    row_count: usize,
+    truncated: bool,
+    total_rows: Option<u64>,
+    total_rows_exact: bool,
+) -> Value {
+    json!({
+        "columns": columns
+            .into_iter()
+            .map(|(name, kind)| json!({"name": name, "type": kind}))
+            .collect::<Vec<_>>(),
+        "row_count": row_count,
+        "truncated": truncated,
+        "total_rows": total_rows,
+        "total_rows_exact": total_rows_exact,
+    })
+}
+
+/// The shape of a result the window holds: it knows no total past the rows
+/// it kept.
+pub(crate) fn shape_of(result: &crate::query::QueryResult) -> Value {
+    shape(
+        result
+            .columns
+            .iter()
+            .map(|c| (c.name.as_str(), c.duck_type.as_str())),
+        result.row_count(),
+        result.truncated,
+        (!result.truncated).then_some(result.row_count() as u64),
+        !result.truncated,
+    )
 }
 
 /// What the run of one cell leaves in the record.
@@ -162,36 +203,76 @@ pub(crate) fn cell_run(
     match ended {
         Ended::Ok(result) => {
             entry["status"] = json!("ok");
-            entry["result"] = match result {
-                Some(result) => json!({
-                    "columns": result
-                        .columns
-                        .iter()
-                        .map(|column| match withheld {
-                            true => json!({"name": Value::Null, "type": column.arrow_type}),
-                            false => json!({"name": column.name, "type": column.arrow_type}),
-                        })
-                        .collect::<Vec<_>>(),
-                    "row_count": result.row_count,
-                    "truncated": result.truncated,
-                    "total_rows": result.total_rows,
-                    "total_rows_exact": result.total_rows_exact,
-                }),
-                None => Value::Null,
-            };
+            let mut result = result.unwrap_or(Value::Null);
+            if withheld {
+                for column in result["columns"].as_array_mut().into_iter().flatten() {
+                    column["name"] = Value::Null;
+                }
+            }
+            entry["result"] = result;
         }
-        Ended::Failed(error) => {
+        Ended::Failed { kind, message } => {
             entry["status"] = json!("failed");
             entry["error"] = json!({
-                "kind": error.kind,
+                "kind": kind,
                 "message": match withheld {
                     true => lineage::REDACTED.to_string(),
-                    false => lineage::capped(&error.message, MAX_ERROR_CHARS),
+                    false => lineage::capped(message, MAX_ERROR_CHARS),
                 },
             });
         }
     }
     CellRun { index, entry }
+}
+
+/// The record entry for a script the window ran: what its statements that
+/// ran read and made, from `base`, and the outcome its results panel opens
+/// on. Its index is the caller's to set, once it knows where the cell is.
+pub(crate) fn window_run(
+    sql: &str,
+    steps: &[crate::script::Step],
+    base: &Path,
+    database: Option<&Path>,
+) -> CellRun {
+    use crate::query::QueryOutcome;
+    use crate::script::PieceKind;
+    let mut reading = Reading::new();
+    let mut elapsed_ms = 0u128;
+    for step in steps {
+        let Some(outcome) = &step.outcome else {
+            continue;
+        };
+        if let Ok(outcome) = outcome {
+            elapsed_ms += crate::ui::run::outcome_elapsed(outcome);
+        }
+        let text = sql.get(step.piece.range.clone()).unwrap_or_default();
+        match step.piece.kind {
+            PieceKind::Sql => reading.statement(text, base),
+            PieceKind::Dot => match crate::script::dot_command_sql(text) {
+                Ok(sql) => reading.statement(&sql, base),
+                Err(_) => {
+                    reading.statements += 1;
+                    reading.known = false;
+                }
+            },
+        }
+    }
+    let primary = crate::script::primary_step(steps).and_then(|ix| steps[ix].outcome.as_ref());
+    let message;
+    let ended = match primary {
+        Some(Err(error)) => {
+            message = error.to_string();
+            Ended::Failed {
+                kind: "sql",
+                message: &message,
+            }
+        }
+        Some(Ok(QueryOutcome::Rows(result))) => Ended::Ok(Some(shape_of(result))),
+        _ => Ended::Ok(None),
+    };
+    cell_run(
+        0, sql, reading, ended, elapsed_ms, false, database, "window",
+    )
 }
 
 /// The notebook's run record, if it has one that reads.
@@ -282,12 +363,43 @@ impl Holds {
     }
 }
 
+/// One reason a run may no longer hold: an i18n key and what fills it, so
+/// the window says it in the person's language and the CLI in English.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Reason {
+    key: &'static str,
+    args: Vec<String>,
+}
+
+impl Reason {
+    fn new(key: &'static str, args: &[&str]) -> Self {
+        Self {
+            key,
+            args: args.iter().map(|arg| arg.to_string()).collect(),
+        }
+    }
+
+    fn args(&self) -> Vec<&str> {
+        self.args.iter().map(String::as_str).collect()
+    }
+
+    /// As the CLI and the record's readers get it.
+    pub(crate) fn english(&self) -> String {
+        crate::i18n::trf_in(crate::i18n::Language::En, self.key, &self.args())
+    }
+
+    /// In the window's language.
+    pub(crate) fn shown(&self) -> String {
+        crate::i18n::trf(self.key, &self.args())
+    }
+}
+
 /// A cell's last run, and whether it holds, with why not.
 pub(crate) struct LastRun<'a> {
     pub entry: &'a Value,
     pub holds: Holds,
     /// What changed, or could not be checked. Empty only when unchanged.
-    pub since: Vec<String>,
+    pub since: Vec<Reason>,
 }
 
 /// Each cell's last run in `record` and whether it still holds, read from
@@ -311,30 +423,33 @@ pub(crate) fn last_runs<'a>(
         let mut unchecked = Vec::new();
         match (lineage::safe_hash(&cell.source), entry["sql_hash"].as_str()) {
             (Some(now), Some(then)) if now != then => {
-                changed.push("the cell was edited since it ran".to_string())
+                changed.push(Reason::new("notebook.since.edited", &[]))
             }
             (Some(_), Some(_)) => {}
-            _ => unchecked
-                .push("its SQL may hold credentials, so an edit since cannot be told".to_string()),
+            _ => unchecked.push(Reason::new("notebook.since.edit_unknown", &[])),
         }
         if entry["sources_known"] != json!(true) {
             unchecked.push(if entry["withheld"] == json!(true) {
-                "a statement may hold credentials, so what it reads was not recorded".to_string()
+                Reason::new("notebook.since.withheld", &[])
             } else {
-                "what it reads cannot be told from its SQL".to_string()
+                Reason::new("notebook.since.unreadable", &[])
             });
         }
         if entry["reads_anything"] == json!(true) {
-            unchecked.push("it calls a table function that may read anything".to_string());
+            unchecked.push(Reason::new("notebook.since.reads_anything", &[]));
         }
         for source in entry["sources"].as_array().into_iter().flatten() {
             let name = source["ref"].as_str().unwrap_or("?");
             match lineage::source_status(source, base) {
                 SourceStatus::Same => {}
-                SourceStatus::Changed => changed.push(format!("{name} has changed since")),
-                SourceStatus::Missing => changed.push(format!("{name} is no longer there")),
+                SourceStatus::Changed => {
+                    changed.push(Reason::new("notebook.since.source_changed", &[name]))
+                }
+                SourceStatus::Missing => {
+                    changed.push(Reason::new("notebook.since.source_missing", &[name]))
+                }
                 SourceStatus::Unknown => {
-                    unchecked.push(format!("{name} is remote and cannot be checked from here"))
+                    unchecked.push(Reason::new("notebook.since.remote", &[name]))
                 }
             }
         }
@@ -342,7 +457,7 @@ pub(crate) fn last_runs<'a>(
         if let Some(database) = database {
             let path = database["path"].as_str().unwrap_or("");
             if !lineage::same_print(&database["seen"], &lineage::fingerprint(Path::new(path))) {
-                changed.push(format!("the database {path} has changed since"));
+                changed.push(Reason::new("notebook.since.database_changed", &[path]));
             }
         }
         for table in entry["tables"].as_array().into_iter().flatten() {
@@ -350,22 +465,24 @@ pub(crate) fn last_runs<'a>(
                 continue;
             };
             match makers.get(&table.to_lowercase()) {
-                Some(&maker) => match runs[maker - 1].as_ref().map(|run| run.holds) {
-                    Some(Holds::Changed) => changed.push(format!(
-                        "it reads {table}, made by cell {maker}, which has changed since"
-                    )),
-                    Some(Holds::Unchecked) => unchecked.push(format!(
-                        "it reads {table}, made by cell {maker}, which is unchecked"
-                    )),
-                    Some(Holds::Unchanged) => {}
-                    None => unchecked.push(format!(
-                        "it reads {table}, made by cell {maker}, which has no run on record"
-                    )),
-                },
+                Some(&maker) => {
+                    let cell = maker.to_string();
+                    let args = [table, cell.as_str()];
+                    match runs[maker - 1].as_ref().map(|run| run.holds) {
+                        Some(Holds::Changed) => {
+                            changed.push(Reason::new("notebook.since.maker_changed", &args))
+                        }
+                        Some(Holds::Unchecked) => {
+                            unchecked.push(Reason::new("notebook.since.maker_unchecked", &args))
+                        }
+                        Some(Holds::Unchanged) => {}
+                        None => unchecked.push(Reason::new("notebook.since.maker_no_run", &args)),
+                    }
+                }
                 // A table of the database the run opened, which its
                 // fingerprint covers; or one from wherever, unknown.
                 None if database.is_some() => {}
-                None => unchecked.push(format!("it reads {table}, which no cell on record makes")),
+                None => unchecked.push(Reason::new("notebook.since.no_maker", &[table])),
             }
         }
         let holds = if !changed.is_empty() {
@@ -400,7 +517,7 @@ pub(crate) fn report(run: &LastRun) -> Value {
         }
     }
     shown["holds"] = json!(run.holds.name());
-    shown["since"] = json!(run.since);
+    shown["since"] = json!(run.since.iter().map(Reason::english).collect::<Vec<_>>());
     shown
 }
 
@@ -449,7 +566,7 @@ mod tests {
         let record = load(notebook).expect("a record");
         last_runs(&doc, &record, dir)
             .into_iter()
-            .map(|run| run.map(|run| (run.holds, run.since)))
+            .map(|run| run.map(|run| (run.holds, run.since.iter().map(Reason::english).collect())))
             .collect()
     }
 

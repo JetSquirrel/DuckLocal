@@ -502,8 +502,21 @@ fn run_cells(args: &[OsString]) -> Result<(String, i32), CliError> {
             policy.as_ref().zip(watch.as_ref()),
         );
         let ended = match &outcome {
-            Ran::Ok { result, .. } => Some(super::run::Ended::Ok(result.as_ref())),
-            Ran::Failed { error, .. } => Some(super::run::Ended::Failed(error)),
+            Ran::Ok { result, .. } => Some(super::run::Ended::Ok(result.as_ref().map(|r| {
+                super::run::shape(
+                    r.columns
+                        .iter()
+                        .map(|c| (c.name.as_str(), c.arrow_type.as_str())),
+                    r.row_count,
+                    r.truncated,
+                    Some(r.total_rows as u64),
+                    r.total_rows_exact,
+                )
+            }))),
+            Ran::Failed { error, .. } => Some(super::run::Ended::Failed {
+                kind: error.kind,
+                message: &error.message,
+            }),
             _ => None,
         };
         if let Some(ended) = ended {

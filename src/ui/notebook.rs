@@ -11,10 +11,14 @@
 //! stopping at the first failure as a script does.
 //!
 //! The file format is `crate::notebook`'s. What is on disk is the cells'
-//! text; results live only in the window.
+//! text. A saved notebook also remembers its runs: each run writes the cell's
+//! entry in the run record beside it (`crate::notebook::run`) and keeps its
+//! result in this machine's cache (`crate::notebook::cache`), so reopening it
+//! shows each cell's last result and says whether that run still holds —
+//! without running anything.
 
-use std::collections::VecDeque;
-use std::path::PathBuf;
+use std::collections::{HashMap, VecDeque};
+use std::path::{Path, PathBuf};
 
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::{
@@ -33,7 +37,8 @@ use gpui_kit::*;
 use gpui_kit::assets::IconName as AssetIcon;
 
 use crate::i18n::{tr, trf};
-use crate::notebook::{Cell, CellKind, Document};
+use crate::notebook::run::{Holds, Reason};
+use crate::notebook::{cache, run, Cell, CellKind, Document};
 use crate::spec::prepare::PreparedPlot;
 use crate::spec::view::{Dashboard, DashboardEvent};
 use crate::state::AppState;
@@ -72,6 +77,46 @@ gpui_kit::actions!(
 /// row sizes on its id.
 static NEXT_DASHBOARD_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1 << 40);
 
+/// A SQL cell's last run, from the run record: shown above its result until
+/// it runs in this window.
+struct LastRunView {
+    holds: Holds,
+    since: Vec<Reason>,
+    /// `2026-12-10 14:03`.
+    ran_at: String,
+    failed: bool,
+    /// How many rows, and whether that was all of them.
+    rows: Option<(u64, bool)>,
+    /// The cell's text this was worked out against: an edit since makes it
+    /// changed.
+    text: String,
+}
+
+/// What a run leaves to write once its result is on screen: the record's
+/// entry and the result to cache.
+struct RunToKeep {
+    notebook: PathBuf,
+    doc: Document,
+    run: run::CellRun,
+    sql: String,
+    rows: Option<crate::query::QueryResult>,
+}
+
+impl RunToKeep {
+    /// Write the record, then cache the result. Neither may fail the run, or
+    /// pass unnoticed.
+    fn write(self) {
+        if let Err(error) = run::save(&self.notebook, &self.doc, vec![self.run]) {
+            tracing::warn!("Run record not written: {error}");
+        }
+        if let Some(rows) = &self.rows {
+            if let Err(error) = cache::store(&self.notebook, &self.sql, rows) {
+                tracing::debug!("Result not cached: {error}");
+            }
+        }
+    }
+}
+
 /// Where a cell is in the run queue.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum RunState {
@@ -97,6 +142,8 @@ struct NotebookCell {
     editing: bool,
     /// What a plot's `data` calls this SQL cell: `name=` on its marker.
     name: Option<String>,
+    /// Its results are the cached ones of a run before this window's.
+    cached: bool,
     /// Bumped by every result this SQL cell gets, so a plot drawing it
     /// knows to prepare its chart again.
     result_version: u64,
@@ -155,6 +202,9 @@ pub struct Notebook {
     focus_handle: FocusHandle,
     /// The reason a file could not be read, shown in place of the cells.
     load_error: Option<String>,
+    /// Each SQL cell's last run from the record, by cell id.
+    last_runs: HashMap<u64, LastRunView>,
+    _last_runs_task: Option<Task<()>>,
     _worker: Option<Task<()>>,
     _subscriptions: Vec<Subscription>,
 }
@@ -183,6 +233,8 @@ impl Notebook {
             scroll: ScrollHandle::new(),
             focus_handle: cx.focus_handle(),
             load_error: None,
+            last_runs: HashMap::new(),
+            _last_runs_task: None,
             _worker: None,
             _subscriptions: Vec::new(),
         };
@@ -227,7 +279,91 @@ impl Notebook {
             cell.editing = false;
         }
         this.selected = this.cells.first().map(|cell| cell.id);
+        this.load_last_runs(true, window, cx);
         this
+    }
+
+    /// Read the run record again and work out whether each cell's last run
+    /// holds; with `results`, also show each SQL cell that has no result yet
+    /// its cached one. In the background: fingerprints read files.
+    fn load_last_runs(&mut self, results: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(path) = self.path.clone() else {
+            return;
+        };
+        let doc = self.document(cx);
+        let ids: Vec<u64> = self.cells.iter().map(|cell| cell.id).collect();
+        let wanted: Vec<(u64, String)> = self
+            .cells
+            .iter()
+            .filter(|cell| results && cell.kind == CellKind::Sql && cell.results.is_none())
+            .map(|cell| (cell.id, cell.editor.read(cx).value().to_string()))
+            .filter(|(_, sql)| !sql.trim().is_empty())
+            .collect();
+        self._last_runs_task = Some(cx.spawn_in(window, async move |this, cx| {
+            let notebook = path.clone();
+            let views = smol::unblock(move || last_run_views(&notebook, &doc)).await;
+            let shown = this.update(cx, |this, cx| {
+                this.last_runs = ids
+                    .into_iter()
+                    .zip(views)
+                    .filter_map(|(id, view)| Some((id, view?)))
+                    .collect();
+                cx.notify();
+            });
+            if shown.is_err() {
+                return;
+            }
+            for (id, sql) in wanted {
+                let notebook = path.clone();
+                let text = sql.clone();
+                let Some(result) = smol::unblock(move || cache::load(&notebook, &text)).await
+                else {
+                    continue;
+                };
+                let shown = this.update_in(cx, |this, window, cx| {
+                    this.show_cached(id, sql, result, window, cx);
+                });
+                if shown.is_err() {
+                    return;
+                }
+            }
+        }));
+    }
+
+    /// Show a cell's cached result, unless it has run, or been edited, since
+    /// the cache was asked.
+    fn show_cached(
+        &mut self,
+        id: u64,
+        sql: String,
+        result: crate::query::QueryResult,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(ix) = self.index_of(id) else {
+            return;
+        };
+        let cell = &self.cells[ix];
+        if cell.results.is_some()
+            || cell.run != RunState::Idle
+            || cell.editor.read(cx).value() != sql
+        {
+            return;
+        }
+        let results = cx.new(|cx| ResultsPanel::new(window, cx));
+        results.update(cx, |results, cx| {
+            results.set_outcome(
+                Ok(crate::query::QueryOutcome::Rows(result)),
+                sql,
+                window,
+                cx,
+            )
+        });
+        let cell = &mut self.cells[ix];
+        cell.results = Some(results);
+        cell.cached = true;
+        cell.result_version += 1;
+        cx.notify();
     }
 
     pub fn is_running(&self) -> bool {
@@ -362,6 +498,7 @@ impl Notebook {
             failed: false,
             editing: kind != CellKind::Sql,
             name: None,
+            cached: false,
             result_version: 0,
             plot: None,
         }
@@ -890,27 +1027,60 @@ impl Notebook {
         self._worker = Some(cx.spawn_in(window, async move |this, cx| loop {
             // The next cell's SQL is read when its turn comes, not when it
             // was queued: an edit made while it waited is what runs.
-            let Ok(Some((id, sql, folder))) = this.update(cx, |this, cx| {
+            let Ok(Some((id, sql, folder, notebook, database))) = this.update(cx, |this, cx| {
                 let next = this.take_next(cx)?;
                 // Read per cell: a Save As between cells moves the folder.
                 let folder = this.path.as_deref().and_then(|path| {
                     crate::spec::source::search_path(path.parent().unwrap_or(path))
                 });
-                Some((next.0, next.1, folder))
+                let database = match &this.state.read(cx).target {
+                    Some(crate::db::DatabaseTarget::File(path)) => Some(PathBuf::from(path)),
+                    _ => None,
+                };
+                Some((next.0, next.1, folder, this.path.clone(), database))
             }) else {
                 return;
             };
             let run_sql = sql.clone();
-            let executed = smol::unblock(move || {
-                crate::ui::run::execute_searching(folder.as_deref(), &run_sql)
+            // An untitled notebook has nowhere to keep a record.
+            let (executed, kept) = smol::unblock(move || {
+                let executed = crate::ui::run::execute_searching(folder.as_deref(), &run_sql);
+                let kept = notebook.map(|notebook| {
+                    let entry = run::window_run(
+                        &run_sql,
+                        &executed.script.steps,
+                        run::base_of(&notebook),
+                        database.as_deref(),
+                    );
+                    let rows = match executed.primary() {
+                        Some((_, Ok(crate::query::QueryOutcome::Rows(result)))) => {
+                            Some(result.clone())
+                        }
+                        _ => None,
+                    };
+                    (notebook, entry, rows)
+                });
+                (executed, kept)
             })
             .await;
             let state = state.clone();
             let delivered = this.update_in(cx, |this, window, cx| {
-                this.deliver(id, sql, executed, &state, window, cx);
+                this.deliver(id, sql, executed, kept, &state, window, cx)
             });
-            if delivered.is_err() {
-                return;
+            match delivered {
+                Ok(Some(keep)) => {
+                    // One at a time, in the worker: two writes of the record
+                    // must not interleave.
+                    smol::unblock(move || keep.write()).await;
+                    let refreshed = this.update_in(cx, |this, window, cx| {
+                        this.load_last_runs(false, window, cx)
+                    });
+                    if refreshed.is_err() {
+                        return;
+                    }
+                }
+                Ok(None) => {}
+                Err(_) => return,
             }
         }));
     }
@@ -950,15 +1120,17 @@ impl Notebook {
         None
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn deliver(
         &mut self,
         id: u64,
         sql: String,
         executed: crate::ui::run::Executed,
+        kept: Option<(PathBuf, run::CellRun, Option<crate::query::QueryResult>)>,
         state: &Entity<AppState>,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) {
+    ) -> Option<RunToKeep> {
         let failed = matches!(executed.primary(), Some((_, Err(_))));
         let index = self.index_of(id);
         if let (Some(ix), Some((step, Err(error)))) = (index, executed.primary()) {
@@ -969,9 +1141,7 @@ impl Notebook {
         let steps = executed.publish(state, &sql, cx);
         // The cell may have been deleted while it ran: the history and the
         // catalog still took the run, but there is nowhere to show it.
-        let Some(ix) = index else {
-            return;
-        };
+        let ix = index?;
         let results = match &self.cells[ix].results {
             Some(results) => results.clone(),
             None => {
@@ -980,10 +1150,14 @@ impl Notebook {
                 results
             }
         };
-        results.update(cx, |results, cx| results.set_script(steps, sql, window, cx));
+        let shown_sql = sql.clone();
+        results.update(cx, |results, cx| {
+            results.set_script(steps, shown_sql, window, cx)
+        });
         let cell = &mut self.cells[ix];
         cell.run = RunState::Idle;
         cell.failed = failed;
+        cell.cached = false;
         cell.result_version += 1;
         if failed && self.stop_on_failure {
             for queued in std::mem::take(&mut self.queue) {
@@ -993,6 +1167,16 @@ impl Notebook {
             }
         }
         cx.notify();
+        let (notebook, mut run, rows) = kept?;
+        run.index = ix + 1;
+        run.entry["index"] = serde_json::json!(ix + 1);
+        Some(RunToKeep {
+            notebook,
+            doc: self.document(cx),
+            run,
+            sql,
+            rows,
+        })
     }
 
     /// Write the cells to the file. An untitled notebook asks where first;
@@ -1217,11 +1401,18 @@ impl Notebook {
                     }
                 })
         };
+        // Until the cell runs here, what its last run was and whether it
+        // still holds.
+        let last_run = (cell.kind == CellKind::Sql && cell.run_number.is_none())
+            .then(|| self.last_runs.get(&id))
+            .flatten()
+            .map(|view| render_last_run(view, cell, cx));
         let body = match cell.kind {
             CellKind::Sql => v_flex()
                 .w_full()
                 .gap_1p5()
                 .child(code_box(&cell.editor))
+                .children(last_run)
                 .children(cell.results.clone().map(|results| {
                     // A statement that returned no rows is one line of news,
                     // not a panel of empty space.
@@ -1613,6 +1804,94 @@ impl Render for Notebook {
 }
 
 /// Where Save asks to put an untitled notebook first: the documents folder.
+/// Each cell's last run in the notebook at `notebook`'s record, as `doc`
+/// stands, for the cells to show.
+fn last_run_views(notebook: &Path, doc: &Document) -> Vec<Option<LastRunView>> {
+    let Some(record) = run::load(notebook) else {
+        return doc.cells.iter().map(|_| None).collect();
+    };
+    run::last_runs(doc, &record, run::base_of(notebook))
+        .into_iter()
+        .zip(&doc.cells)
+        .map(|(last, cell)| {
+            let last = last?;
+            let entry = last.entry;
+            let rows = entry["result"]["row_count"].as_u64().map(|count| {
+                (
+                    count,
+                    entry["result"]["truncated"] == serde_json::json!(true),
+                )
+            });
+            Some(LastRunView {
+                holds: last.holds,
+                since: last.since,
+                ran_at: entry["ran_at"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .chars()
+                    .take(16)
+                    .collect::<String>()
+                    .replace('T', " "),
+                failed: entry["status"] != serde_json::json!("ok"),
+                rows,
+                text: cell.source.clone(),
+            })
+        })
+        .collect()
+}
+
+/// A cell's last run in a line: when, what it returned, whether it still
+/// holds and, when not, why.
+fn render_last_run(view: &LastRunView, cell: &NotebookCell, cx: &App) -> AnyElement {
+    let theme = cx.theme();
+    let edited = cell.editor.read(cx).value() != view.text;
+    let (holds, since): (Holds, Vec<String>) = if edited {
+        (
+            Holds::Changed,
+            vec![tr("notebook.since.edited").to_string()],
+        )
+    } else {
+        (view.holds, view.since.iter().map(Reason::shown).collect())
+    };
+    let outcome = if view.failed {
+        tr("notebook.last_run.failed").to_string()
+    } else {
+        match view.rows {
+            Some((count, false)) => trf("notebook.last_run.rows", &[&count.to_string()]),
+            Some((count, true)) => trf("notebook.last_run.rows_truncated", &[&count.to_string()]),
+            None => tr("notebook.last_run.no_rows").to_string(),
+        }
+    };
+    let (word, color) = match holds {
+        Holds::Unchanged => (tr("notebook.last_run.unchanged"), theme.muted_foreground),
+        Holds::Changed => (tr("notebook.last_run.changed"), theme.warning),
+        Holds::Unchecked => (tr("notebook.last_run.unchecked"), theme.muted_foreground),
+    };
+    let mut line = format!(
+        "{} · {outcome} · {word}",
+        trf("notebook.last_run", &[&view.ran_at])
+    );
+    if let Some(first) = since.first() {
+        line.push_str(&format!(": {first}"));
+        if since.len() > 1 {
+            line.push_str(&format!(" (+{})", since.len() - 1));
+        }
+    }
+    v_flex()
+        .px_1()
+        .gap_0p5()
+        .text_xs()
+        .child(div().text_color(color).child(line))
+        .when(cell.cached, |this| {
+            this.child(
+                div()
+                    .text_color(theme.muted_foreground)
+                    .child(tr("notebook.last_run.cached")),
+            )
+        })
+        .into_any_element()
+}
+
 fn start_directory() -> PathBuf {
     directories::UserDirs::new()
         .map(|dirs| {
@@ -1636,5 +1915,128 @@ fn with_extension(path: PathBuf) -> PathBuf {
         name.push(".");
         name.push(crate::notebook::EXTENSION);
         PathBuf::from(name)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::notebook::run::Holds;
+    use crate::test_support::Opened as _;
+    use gpui_kit::{AnyWindowHandle, AppContext as _, Entity, TestAppContext};
+    use std::path::{Path, PathBuf};
+
+    fn open(cx: &mut TestAppContext, path: &Path) -> (AnyWindowHandle, Entity<super::Notebook>) {
+        let path = path.to_path_buf();
+        let (window, notebook) = cx
+            .update(|cx| {
+                gpui_kit::open_window(gpui_kit::WindowOptions::default(), cx, move |window, cx| {
+                    let state = cx.new(crate::state::AppState::new);
+                    cx.new(|cx| super::Notebook::new(state, Some(path), window, cx))
+                })
+            })
+            .opened(cx)
+            .expect("open test window");
+        (window, notebook)
+    }
+
+    /// Run the app until `done`, or fail after a while: the work happens on
+    /// real threads the test executor does not wait for.
+    fn wait_for(cx: &mut TestAppContext, what: &str, done: impl Fn(&gpui_kit::App) -> bool) {
+        for _ in 0..500 {
+            cx.run_until_parked();
+            if cx.update(|cx| done(cx)) {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        panic!("timed out waiting for {what}");
+    }
+
+    /// A saved notebook's run is remembered: the record beside it and the
+    /// result in the cache. Opened again, it shows that result without
+    /// running anything, and says whether the run still holds.
+    #[gpui_kit::test]
+    fn a_saved_notebook_shows_its_last_run_without_running(cx: &mut TestAppContext) {
+        use gpui_kit::component::{Theme, ThemeMode};
+
+        cx.executor().allow_parking();
+        let _guard = crate::db::connection_guard();
+        crate::db::open_memory().unwrap();
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::ui::init(cx);
+            Theme::change(ThemeMode::Light, None, cx);
+        });
+        let dir: PathBuf =
+            std::env::temp_dir().join(format!("ducklocal_nb_runs_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("o.csv"), "n\n1\n2\n").unwrap();
+        let path = dir.join("n.sql");
+        let sql = "SELECT * FROM 'o.csv'";
+        std::fs::write(&path, format!("-- %%\n{sql}\n")).unwrap();
+
+        let (window, first) = open(cx, &path);
+        // Nothing on record yet, so nothing to show.
+        cx.run_until_parked();
+        assert!(cx.update(|cx| first.read(cx).cells[0].results.is_none()));
+        cx.update_window(window, |_, window, cx| {
+            first.update(cx, |notebook, cx| notebook.run_all(window, cx))
+        })
+        .unwrap();
+        let record = crate::notebook::run::record_path(&path);
+        wait_for(cx, "the run record", |cx| {
+            !first.read(cx).is_running() && record.exists()
+        });
+        let written: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&record).unwrap()).unwrap();
+        assert_eq!(written["cells"][0]["by"], "window", "{written}");
+        assert_eq!(written["cells"][0]["result"]["row_count"], 2, "{written}");
+        assert_eq!(written["cells"][0]["sources"][0]["ref"], "o.csv");
+        // The notebook itself is left as it was.
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            format!("-- %%\n{sql}\n")
+        );
+        wait_for(cx, "the cached result", |_| {
+            crate::notebook::cache::load(&path, &format!("{sql}\n")).is_some()
+                || crate::notebook::cache::load(&path, sql).is_some()
+        });
+
+        let (_, again) = open(cx, &path);
+        wait_for(cx, "the cached result on screen", |cx| {
+            again.read(cx).cells[0].results.is_some()
+        });
+        cx.update(|cx| {
+            let notebook = again.read(cx);
+            let cell = &notebook.cells[0];
+            assert!(cell.cached);
+            assert!(cell.run_number.is_none(), "nothing ran");
+            let rows = cell
+                .results
+                .as_ref()
+                .unwrap()
+                .read(cx)
+                .primary_rows()
+                .unwrap();
+            assert_eq!(
+                rows.rows,
+                vec![vec!["1".to_string()], vec!["2".to_string()]]
+            );
+            assert_eq!(notebook.last_runs[&cell.id].holds, Holds::Unchanged);
+        });
+
+        // The file moves on: opened once more, the cell says so.
+        std::fs::write(dir.join("o.csv"), "n\n1\n2\n3\n").unwrap();
+        let (_, changed) = open(cx, &path);
+        wait_for(cx, "the last run", |cx| {
+            !changed.read(cx).last_runs.is_empty()
+        });
+        cx.update(|cx| {
+            let notebook = changed.read(cx);
+            let view = &notebook.last_runs[&notebook.cells[0].id];
+            assert_eq!(view.holds, Holds::Changed);
+            assert_eq!(view.since[0].english(), "o.csv has changed since");
+        });
     }
 }
