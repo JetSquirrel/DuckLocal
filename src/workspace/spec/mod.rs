@@ -145,6 +145,33 @@ pub fn check_source(
     announce: bool,
     policy: Option<&crate::compute::restricted::Policy>,
 ) -> Result<String, CliError> {
+    check_source_on(On::Own, file, source, database, summary, announce, policy)
+}
+
+/// The connection a check runs its queries on.
+pub(crate) enum On<'a> {
+    /// One of the check's own: on `database` when one is named, in memory
+    /// otherwise, its search path the spec's folder and `policy` enforced.
+    Own,
+    /// One a caller has set up — search path, `policy` and its watch — and
+    /// already run SQL on: a notebook's, whose dash cells read the tables its
+    /// SQL cells made, as they do in the window.
+    Shared {
+        engine: &'a crate::compute::engine::Engine,
+        watch: Option<&'a crate::compute::restricted::Watch>,
+    },
+}
+
+/// `check_source`, its queries run `on` the connection given.
+pub(crate) fn check_source_on(
+    on: On<'_>,
+    file: &std::path::Path,
+    source: &str,
+    database: Option<PathBuf>,
+    summary: bool,
+    announce: bool,
+    policy: Option<&crate::compute::restricted::Policy>,
+) -> Result<String, CliError> {
     let file = file.to_path_buf();
     let path_display = file.display().to_string();
 
@@ -201,8 +228,8 @@ pub fn check_source(
     // cast the build cannot perform or a value deep in the data that will
     // not convert surfaces only once rows are read, and a check that passes a
     // dashboard the GUI then cannot draw is no check. The SQL has been shown
-    // read-only above and the connection is read-only (or holds nothing), so
-    // running it changes nothing; it goes through the view's own `run_of`, so
+    // read-only above, so running it changes nothing, whatever the
+    // connection allows; it goes through the view's own `run_of`, so
     // the two stop at the same row budget and fail on the same statements.
     // Every failing query is reported, not only the first.
     //
@@ -217,25 +244,34 @@ pub fn check_source(
     let mut query_rows: Vec<Option<(usize, bool)>> = vec![None; spec.queries.len()];
     let mut unresolved = Vec::new();
     let base = source::base_of(&file);
-    let engine = crate::compute::engine::Engine::open(database.clone(), false)?;
-    // Paths written into the SQL start from the spec's folder too, as the
-    // view runs them: a dashboard beside its data checks from anywhere.
-    if let Some(search_path) = source::search_path(&base) {
-        engine
-            .execute(&crate::compute::query::set_file_search_path(&search_path))
-            .map_err(|e| CliError::failure("database", e))?;
-    }
-    // After the search path: the policy locks every setting.
-    let watch = match policy {
-        Some(policy) => {
-            engine.enforce(policy)?;
-            Some(engine.watch(policy))
+    let own_engine;
+    let own_watch;
+    let (engine, watch) = match on {
+        On::Shared { engine, watch } => (engine, watch),
+        On::Own => {
+            own_engine = crate::compute::engine::Engine::open(database.clone(), false)?;
+            // Paths written into the SQL start from the spec's folder too, as
+            // the view runs them: a dashboard beside its data checks from
+            // anywhere.
+            if let Some(search_path) = source::search_path(&base) {
+                own_engine
+                    .execute(&crate::compute::query::set_file_search_path(&search_path))
+                    .map_err(|e| CliError::failure("database", e))?;
+            }
+            // After the search path: the policy locks every setting.
+            own_watch = match policy {
+                Some(policy) => {
+                    own_engine.enforce(policy)?;
+                    Some(own_engine.watch(policy))
+                }
+                None => None,
+            };
+            (&own_engine, own_watch.as_ref())
         }
-        None => None,
     };
     let limited = |message: &str| {
         policy
-            .zip(watch.as_ref())
+            .zip(watch)
             .and_then(|(policy, watch)| policy.classify(message, watch))
     };
     // Every query refused, so one run names every path to ask the person about.
