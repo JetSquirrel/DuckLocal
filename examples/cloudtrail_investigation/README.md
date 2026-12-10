@@ -101,7 +101,7 @@ Copy this folder anywhere and run it again: `ok` and `portable` stay true. Delet
 | `check`, comments, `propose`, `--status`, reply | Asserted, with the question asked from the CLI as a stand-in for the person |
 | `project check`, a moved folder, missing data | Asserted |
 | `open investigation.sql`, `open FILE` | **Not run in this walkthrough** |
-| The window's parts: drawing the dashboard, commenting, Review, Apply | **Not run in this walkthrough.** Applying has its own unit tests in `src/spec/proposal.rs`, but nobody has clicked through this example |
+| The window's parts: drawing the dashboard, commenting, Review, Apply | **Not run in this walkthrough.** Applying has its own unit tests in `src/workspace/spec/proposal.rs`, but nobody has clicked through this example |
 
 The window was left out because on Windows it can't be started with its own state, so it would have changed the saved workspace of whoever ran it.
 

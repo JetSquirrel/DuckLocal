@@ -22,7 +22,7 @@ use std::path::{Path, PathBuf};
 
 use duckdb::Connection;
 
-use crate::query::{run_of, QueryOutcome};
+use crate::compute::query::{run_of, QueryOutcome};
 
 fn mem() -> Connection {
     Connection::open_in_memory().unwrap()
@@ -155,7 +155,7 @@ fn a_missing_table_is_told_from_other_failures() {
     ] {
         let message = error_of(&conn, sql);
         assert!(
-            crate::spec::names_a_missing_table(&message),
+            crate::workspace::spec::names_a_missing_table(&message),
             "{sql}: {message}"
         );
     }
@@ -166,7 +166,7 @@ fn a_missing_table_is_told_from_other_failures() {
     ] {
         let message = error_of(&conn, sql);
         assert!(
-            !crate::spec::names_a_missing_table(&message),
+            !crate::workspace::spec::names_a_missing_table(&message),
             "{sql}: {message}"
         );
     }
@@ -186,7 +186,7 @@ fn the_c_api_counts_statements() {
         "SELECT 1 /* ; */",
     ];
     for sql in one {
-        assert!(crate::cli::validate_sql(sql).is_ok(), "{sql:?}");
+        assert!(crate::workspace::cli::validate_sql(sql).is_ok(), "{sql:?}");
     }
     for (sql, count) in [
         ("SELECT 1; SELECT 2", 2),
@@ -195,7 +195,7 @@ fn the_c_api_counts_statements() {
         ("   ", 0),
         ("-- only a comment", 0),
     ] {
-        let message = crate::cli::validate_sql(sql)
+        let message = crate::workspace::cli::validate_sql(sql)
             .unwrap_err()
             .message()
             .to_string();
@@ -205,7 +205,7 @@ fn the_c_api_counts_statements() {
             "{sql:?}"
         );
     }
-    let message = crate::cli::validate_sql("SELEC 1")
+    let message = crate::workspace::cli::validate_sql("SELEC 1")
         .unwrap_err()
         .message()
         .to_string();
@@ -253,11 +253,18 @@ fn json_serialize_sql_refuses_all_but_reads() {
         assert!(refused(sql), "{sql} is refused");
     }
     // End to end, the gate keeps its promise either way.
-    assert!(crate::spec::validate_query_sql("PIVOT t ON a IN ('x', 'y') USING sum(b)").is_ok());
-    assert!(crate::spec::validate_query_sql("UNPIVOT t ON a, b INTO NAME k VALUE v").is_ok());
-    assert!(crate::spec::validate_query_sql("FROM t PIVOT (sum(b) FOR a IN ('x'))").is_ok());
-    assert!(crate::spec::validate_query_sql("COPY t TO 'x.csv'").is_err());
-    assert!(crate::spec::validate_query_sql("SELECT 1; DROP TABLE t").is_err());
+    assert!(
+        crate::workspace::spec::validate_query_sql("PIVOT t ON a IN ('x', 'y') USING sum(b)")
+            .is_ok()
+    );
+    assert!(
+        crate::workspace::spec::validate_query_sql("UNPIVOT t ON a, b INTO NAME k VALUE v").is_ok()
+    );
+    assert!(
+        crate::workspace::spec::validate_query_sql("FROM t PIVOT (sum(b) FOR a IN ('x'))").is_ok()
+    );
+    assert!(crate::workspace::spec::validate_query_sql("COPY t TO 'x.csv'").is_err());
+    assert!(crate::workspace::spec::validate_query_sql("SELECT 1; DROP TABLE t").is_err());
 }
 
 /// Since DuckDB 2.0 a PIVOT without an `IN` list is one statement to the C
@@ -272,12 +279,13 @@ fn a_pivot_without_values_is_one_statement() {
         "SELECT * FROM (PIVOT t ON a USING sum(b))",
         "WITH p AS (PIVOT t ON a USING sum(b)) SELECT * FROM p",
     ] {
-        assert!(crate::cli::validate_sql(sql).is_ok(), "{sql}");
+        assert!(crate::workspace::cli::validate_sql(sql).is_ok(), "{sql}");
     }
-    assert!(crate::spec::validate_query_sql("PIVOT t ON a USING sum(b)").is_ok());
-    let nested = crate::spec::validate_query_sql("SELECT * FROM (PIVOT t ON a USING sum(b))");
+    assert!(crate::workspace::spec::validate_query_sql("PIVOT t ON a USING sum(b)").is_ok());
+    let nested =
+        crate::workspace::spec::validate_query_sql("SELECT * FROM (PIVOT t ON a USING sum(b))");
     assert!(nested.unwrap_err().contains("names its values with IN"));
-    let message = crate::cli::validate_sql("SELECT 1; SELECT 2")
+    let message = crate::workspace::cli::validate_sql("SELECT 1; SELECT 2")
         .unwrap_err()
         .message()
         .to_string();
@@ -408,7 +416,7 @@ fn a_corrupt_header_is_not_called_a_version() {
     let message = Connection::open(&path).err().unwrap().to_string();
     assert!(message.contains("Corrupt database file"), "{message}");
     assert!(
-        !crate::storage::refused_for_its_version(&message),
+        !crate::storage::duckdb_file::refused_for_its_version(&message),
         "{message}"
     );
 }
@@ -452,15 +460,15 @@ fn files_written_by_v1_5_5_still_open() {
 
     let conn = Connection::open(copy("history.duckdb")).unwrap();
     // Already at the current schema version: preparing it is a no-op.
-    crate::history::prepare_schema(&conn).unwrap();
-    let recent = crate::history::recent_of(&conn, 10).unwrap();
+    crate::workspace::history::prepare_schema(&conn).unwrap();
+    let recent = crate::workspace::history::recent_of(&conn, 10).unwrap();
     assert_eq!(recent.len(), 1);
     assert_eq!(recent[0].sql, "SELECT 42");
     assert_eq!(recent[0].row_count, Some(1));
-    let files = crate::history::attached_files_of(&conn).unwrap();
+    let files = crate::workspace::history::attached_files_of(&conn).unwrap();
     assert_eq!(files[0].view_name, "orders");
     assert_eq!(
-        crate::history::get_setting_of(&conn, "language")
+        crate::workspace::history::get_setting_of(&conn, "language")
             .unwrap()
             .as_deref(),
         Some("zh")
@@ -521,7 +529,7 @@ fn fixture_rows() -> Vec<Vec<String>> {
 #[ignore]
 fn write_fixtures() {
     assert_eq!(
-        crate::storage::library_version(),
+        crate::storage::duckdb_file::library_version(),
         "v1.5.5",
         "the fixtures are v1.5.5's"
     );
@@ -555,10 +563,10 @@ fn write_fixtures() {
     drop(conn);
 
     let conn = Connection::open(dir.join("history.duckdb")).unwrap();
-    crate::history::prepare_schema(&conn).unwrap();
-    crate::history::record_to(
+    crate::workspace::history::prepare_schema(&conn).unwrap();
+    crate::workspace::history::record_to(
         &conn,
-        &crate::history::HistoryEntry {
+        &crate::workspace::history::HistoryEntry {
             id: 0,
             sql: "SELECT 42".into(),
             started_at: "2026-10-11 12:00:00".into(),
@@ -569,8 +577,14 @@ fn write_fixtures() {
         },
     )
     .unwrap();
-    crate::history::register_attached_file_to(&conn, "/data/orders.csv", "orders", "csv").unwrap();
-    crate::history::set_setting_of(&conn, "language", "zh").unwrap();
+    crate::workspace::history::register_attached_file_to(
+        &conn,
+        "/data/orders.csv",
+        "orders",
+        "csv",
+    )
+    .unwrap();
+    crate::workspace::history::set_setting_of(&conn, "language", "zh").unwrap();
     conn.execute_batch("CHECKPOINT").unwrap();
     drop(conn);
 
@@ -799,7 +813,8 @@ fn connections_never_install_extensions_on_their_own() {
         "true",
         "DuckDB's own default"
     );
-    let ours = Connection::open_in_memory_with_flags(crate::db::config().unwrap()).unwrap();
+    let ours =
+        Connection::open_in_memory_with_flags(crate::compute::db::config().unwrap()).unwrap();
     assert_eq!(setting(&ours, "autoinstall_known_extensions"), "false");
     assert_eq!(setting(&ours, "autoload_known_extensions"), "true");
 }
@@ -823,7 +838,7 @@ fn a_preloaded_icu_formats_a_converted_timestamp_first_time() {
         return;
     }
     let preloaded = mem();
-    crate::db::preload_extensions(&preloaded);
+    crate::compute::db::preload_extensions(&preloaded);
     let formatted: String = preloaded.query_row(sql, [], |r| r.get(0)).unwrap();
     assert_eq!(formatted, "10-20");
 }
@@ -843,7 +858,8 @@ fn an_untyped_null_is_typed_by_the_legacy_setting() {
     };
     let free = types(&mem());
     assert_eq!(free[0], DataType::Null);
-    let configured = Connection::open_in_memory_with_flags(crate::db::config().unwrap()).unwrap();
+    let configured =
+        Connection::open_in_memory_with_flags(crate::compute::db::config().unwrap()).unwrap();
     assert!(
         !format!("{:?}", types(&configured)).contains("Null"),
         "{:?}",
@@ -871,9 +887,11 @@ fn a_new_database_file_opens_in_duckdb_1() {
         .unwrap()
     };
     let dir = scratch("storage");
-    let pinned =
-        Connection::open_with_flags(dir.join("pinned.duckdb"), crate::db::config().unwrap())
-            .unwrap();
+    let pinned = Connection::open_with_flags(
+        dir.join("pinned.duckdb"),
+        crate::compute::db::config().unwrap(),
+    )
+    .unwrap();
     assert_eq!(tags(&pinned), "{storage_version=v1.0.0+}");
     // Unpinned, the default is 2.0's own format.
     let free = Connection::open(dir.join("free.duckdb")).unwrap();
@@ -914,7 +932,7 @@ fn a_file_in_2_0_format_opens_with_the_pinned_config() {
         .execute_batch("CREATE TABLE t AS SELECT 1 AS n; CHECKPOINT;")
         .unwrap();
 
-    let pinned = Connection::open_with_flags(&path, crate::db::config().unwrap()).unwrap();
+    let pinned = Connection::open_with_flags(&path, crate::compute::db::config().unwrap()).unwrap();
     pinned
         .execute_batch("INSERT INTO t VALUES (2); CHECKPOINT;")
         .unwrap();
@@ -929,7 +947,8 @@ fn a_file_in_2_0_format_opens_with_the_pinned_config() {
     assert!(tags.contains("v2."), "{tags}");
     drop(pinned);
 
-    let attached = Connection::open_in_memory_with_flags(crate::db::config().unwrap()).unwrap();
+    let attached =
+        Connection::open_in_memory_with_flags(crate::compute::db::config().unwrap()).unwrap();
     let path = path.to_str().unwrap().replace('\\', "/");
     attached
         .execute_batch(&format!("ATTACH '{path}' AS other (READ_ONLY)"))
