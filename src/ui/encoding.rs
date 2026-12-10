@@ -328,6 +328,8 @@ impl Encoding {
             caption: None,
             text: None,
             width: None,
+            left: None,
+            height: None,
             line: 0,
             col: 0,
             span: (0, 0),

@@ -34,6 +34,7 @@ pub mod comments;
 pub mod complete;
 pub mod filter;
 pub mod format;
+pub mod grid;
 pub mod highlight;
 pub mod histogram;
 pub mod html;
@@ -502,6 +503,8 @@ pub fn check_source(
             "title": p.title,
             "description": p.description,
             "width": p.width(),
+            "left": p.left,
+            "height": p.height,
             "line": p.line,
         })).collect::<Vec<_>>(),
         "database": database.as_ref().map(|p| p.display().to_string()),

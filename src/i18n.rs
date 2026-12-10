@@ -1492,6 +1492,16 @@ static STRINGS: &[(&str, &str, &str)] = &[
     ("dashboard.sql.hide_tooltip", "回到图表", "Back to the plot"),
     ("dashboard.maximize.tooltip", "放大这张图", "Enlarge this plot"),
     (
+        "dashboard.move.tooltip",
+        "拖动可移动这张图；拖右下角可调整大小",
+        "Drag to move this plot; drag its bottom-right corner to resize it",
+    ),
+    (
+        "dashboard.layout.unwritten",
+        "布局没能写进源码：{}",
+        "Couldn't write the layout into the source: {}",
+    ),
+    (
         "dashboard.restore_plot.tooltip",
         "放回看板（Esc）",
         "Back to the dashboard (Esc)",
