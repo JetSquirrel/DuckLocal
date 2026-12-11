@@ -606,7 +606,7 @@ pub(crate) fn write_result(
 }
 
 /// The connection every subcommand runs on: its own, never the GUI's, from
-/// the shared [`crate::compute::db::config`] (no extension auto-installation), with a
+/// the shared [`crate::storage::duckdb_file::config`] (no extension auto-installation), with a
 /// file database read-only unless the caller asked for writes.
 #[hotpath::measure]
 pub(crate) fn open(database: Option<PathBuf>, read_write: bool) -> Result<Connection, CliError> {

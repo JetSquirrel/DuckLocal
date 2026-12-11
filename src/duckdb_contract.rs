@@ -790,7 +790,7 @@ fn running_out_of_memory_says_so() {
 }
 
 /// DuckDB installs a known extension the moment a query needs one — a
-/// download — unless told not to, so `db::config`, where every DuckLocal
+/// download — unless told not to, so `duckdb_file::config`, where every DuckLocal
 /// connection starts, says so; loading what is already installed stays on.
 #[test]
 fn connections_never_install_extensions_on_their_own() {
@@ -840,7 +840,7 @@ fn a_preloaded_icu_formats_a_converted_timestamp_first_time() {
 }
 
 /// DuckDB 2.0 lets the NULL type leave the binder, and duckdb-rs panics on
-/// the Arrow Null it becomes, top-level or nested. `db::config` sets
+/// the Arrow Null it becomes, top-level or nested. `duckdb_file::config` sets
 /// `legacy_disable_null_type` to keep it in; this pins both halves, so the
 /// day the setting goes (or duckdb-rs learns Null) says so here.
 #[test]
@@ -871,7 +871,7 @@ fn an_untyped_null_is_typed_by_the_legacy_setting() {
 
 /// A database DuckLocal creates is written in the format DuckDB 1.x wrote
 /// (`v1.0.0+`, as the v1.5.5 fixtures are), not 2.0's own, which 1.x cannot
-/// open; `db::config` pins `storage_compatibility_version` for it.
+/// open; `duckdb_file::config` pins `storage_compatibility_version` for it.
 #[test]
 fn a_new_database_file_opens_in_duckdb_1() {
     let tags = |conn: &Connection| -> String {
@@ -917,7 +917,7 @@ fn bundled_duckdb_is_v2_0_1() {
 
 /// The pin above lowers what a new file is written as, never what an
 /// existing one is read as: a file in 2.0's own format — from the duckdb
-/// CLI, Python, or DuckLocal before the pin — opens with `db::config`, by
+/// CLI, Python, or DuckLocal before the pin — opens with `duckdb_file::config`, by
 /// path or by ATTACH, and takes writes without being rewritten as 1.x.
 #[test]
 fn a_file_in_2_0_format_opens_with_the_pinned_config() {

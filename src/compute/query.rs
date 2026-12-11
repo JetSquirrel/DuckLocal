@@ -683,7 +683,7 @@ pub fn run_of(conn: &Connection, sql: &str) -> Result<QueryOutcome> {
         });
     }
 
-    // `db::config` keeps DuckDB 2.0's NULL type out of results, but a script
+    // `duckdb_file::config` keeps DuckDB 2.0's NULL type out of results, but a script
     // can `RESET legacy_disable_null_type`; an untyped NULL column then comes
     // back as Arrow's Null, which `Row::get_ref` panics on. Every cell of one
     // is NULL. (Nested in a struct or list it still panics in duckdb-rs.)

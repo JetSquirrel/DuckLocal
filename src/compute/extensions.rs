@@ -337,7 +337,7 @@ fn loaded_by_hand_of(conn: &Connection) -> Result<BTreeSet<String>> {
 /// Load everything on the launch list into `conn`, a connection just opened.
 /// Returns a line for each extension that would not load (removed, or built
 /// for another DuckDB), which stays on the list so that it loads again once
-/// reinstalled. Nothing is downloaded: [`crate::compute::db::config`] turns
+/// reinstalled. Nothing is downloaded: [`crate::storage::duckdb_file::config`] turns
 /// autoinstall off, and `LOAD` never installs.
 pub fn load_at_launch_of(conn: &Connection) -> Vec<String> {
     let mut problems = Vec::new();
