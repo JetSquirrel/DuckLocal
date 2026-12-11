@@ -418,6 +418,7 @@ impl Notebook {
     ) -> NotebookCell {
         let id = self.next_cell_id;
         self.next_cell_id += 1;
+        let notebook = cx.entity().downgrade();
         let editor = cx.new(|cx| {
             let state = EditorState::new(window, cx).tab_size(TabSize {
                 tab_size: 2,
@@ -425,7 +426,10 @@ impl Notebook {
             });
             match kind {
                 CellKind::Sql => state.language("sql").line_number(true),
-                CellKind::Markdown | CellKind::Plot => state.line_number(false),
+                CellKind::Markdown => state.line_number(false),
+                CellKind::Plot => state
+                    .language(crate::workspace::spec::highlight::LANGUAGE)
+                    .line_number(false),
                 CellKind::Dash => state
                     .language(crate::workspace::spec::highlight::LANGUAGE)
                     .line_number(true),
@@ -439,6 +443,15 @@ impl Notebook {
                 state.lsp_mut().completion_provider = Some(std::rc::Rc::new(
                     crate::workspace::spec::view::SpecCompletionProvider,
                 ));
+                state.set_highlighter_factory(crate::workspace::spec::highlight::factory(), cx);
+            }
+            // A plot cell is a plot block's body: the same colours, and
+            // completion that knows the notebook's SQL cells and columns.
+            if kind == CellKind::Plot {
+                state.lsp_mut().completion_provider = Some(std::rc::Rc::new(PlotCompletion {
+                    notebook: notebook.clone(),
+                    cell: id,
+                }));
                 state.set_highlighter_factory(crate::workspace::spec::highlight::factory(), cx);
             }
             if kind == CellKind::Sql {
@@ -1958,6 +1971,75 @@ fn with_extension(path: PathBuf) -> PathBuf {
         name.push(".");
         name.push(crate::workspace::notebook::EXTENSION);
         PathBuf::from(name)
+    }
+}
+
+/// Completion in a plot cell: `.dash` plot attributes, the notebook's named
+/// SQL cells after `data =`, and the drawn cell's columns after `x =` and
+/// the other column attributes.
+struct PlotCompletion {
+    notebook: WeakEntity<Notebook>,
+    cell: u64,
+}
+
+impl PlotCompletion {
+    /// The named SQL cells, and the columns of the result this plot draws.
+    fn context(&self, text: &str, cx: &App) -> (Vec<String>, Vec<String>) {
+        let Some(notebook) = self.notebook.upgrade() else {
+            return Default::default();
+        };
+        let notebook = notebook.read(cx);
+        let index: Vec<Cell> = notebook
+            .cells
+            .iter()
+            .map(|cell| Cell {
+                kind: cell.kind,
+                source: String::new(),
+                name: cell.name.clone(),
+            })
+            .collect();
+        let names = index
+            .iter()
+            .filter(|cell| cell.kind == CellKind::Sql)
+            .filter_map(|cell| cell.name.clone())
+            .collect();
+        let columns = notebook
+            .index_of(self.cell)
+            .and_then(|ix| {
+                let read = crate::workspace::notebook::plot::read(text, self.cell);
+                crate::workspace::notebook::data_cell(&index, ix, read.data.as_deref()).ok()
+            })
+            .and_then(|data| notebook.cells[data].results.as_ref())
+            .and_then(|results| results.read(cx).primary_rows())
+            .map(|rows| rows.columns.iter().map(|c| c.name.clone()).collect())
+            .unwrap_or_default();
+        (names, columns)
+    }
+}
+
+impl gpui_kit::component::input::CompletionProvider for PlotCompletion {
+    fn completions(
+        &self,
+        text: &gpui_kit::component::input::Rope,
+        offset: usize,
+        _trigger: lsp_types::CompletionContext,
+        _window: &mut Window,
+        cx: &mut App,
+    ) -> Task<anyhow::Result<lsp_types::CompletionResponse>> {
+        let (cells, columns) = self.context(&text.to_string(), cx);
+        Task::ready(Ok(crate::workspace::spec::view::completion_response(
+            text,
+            offset,
+            |source, line, col| {
+                crate::workspace::spec::complete::complete_plot_cell(
+                    source, line, col, &cells, &columns,
+                )
+            },
+        )))
+    }
+
+    fn is_completion_trigger(&self, offset: usize, new_text: &str, cx: &mut App) -> bool {
+        crate::workspace::spec::view::is_spec_completion_trigger(offset, new_text, cx)
     }
 }
 

@@ -175,6 +175,70 @@ pub(crate) fn complete(source: &str, line: usize, col: usize) -> Vec<Completion>
     }
 }
 
+/// The plot attributes whose value names a column of the data it draws.
+const COLUMN_ATTRS: [&str; 11] = [
+    "x", "y", "series", "lat", "lng", "color", "size", "tooltip", "value", "delta", "caption",
+];
+
+/// Completion in a notebook's plot cell, which is a plot block's body
+/// without the block around it, and with `data` in place of `query`:
+/// `data` names one of the notebook's SQL cells (`cells`), and the column
+/// attributes name a column of that cell's result (`columns`, empty while
+/// it has not run). Everything else is answered as inside a `.dash` plot.
+pub(crate) fn complete_plot_cell(
+    source: &str,
+    line: usize,
+    col: usize,
+    cells: &[String],
+    columns: &[String],
+) -> Vec<Completion> {
+    let lines: Vec<&str> = source.lines().collect();
+    let cursor_line = lines.get(line.saturating_sub(1)).copied().unwrap_or("");
+    let before: String = cursor_line.chars().take(col.saturating_sub(1)).collect();
+    if let Some(quoted) = after_attr_equals(&before, "data") {
+        return cells
+            .iter()
+            .map(|name| value(name, quoted, "SQL cell", CompletionKind::Reference))
+            .collect();
+    }
+    if let Some(quoted) = COLUMN_ATTRS
+        .iter()
+        .find_map(|attr| after_attr_equals(&before, attr))
+    {
+        return columns
+            .iter()
+            .map(|name| value(name, quoted, "column", CompletionKind::Reference))
+            .collect();
+    }
+    let wrapped = format!("plot \"cell\" {{\n{source}\n}}");
+    let mut candidates = complete(&wrapped, line + 1, col);
+    let names_attributes = !candidates.is_empty()
+        && candidates
+            .iter()
+            .all(|candidate| candidate.kind == CompletionKind::Attribute);
+    if names_attributes {
+        candidates.retain(|candidate| candidate.label != "query");
+        // After `type`, which every plot starts with.
+        candidates.insert(1.min(candidates.len()), attribute("data", "plot cell"));
+    }
+    candidates
+}
+
+/// A string value: inside an opened quote the bare text, otherwise quoted.
+fn value(text: &str, quoted: bool, detail: &str, kind: CompletionKind) -> Completion {
+    let escaped = text.replace('\\', "\\\\").replace('"', "\\\"");
+    Completion {
+        label: text.to_string(),
+        kind,
+        detail: Some(detail.to_string()),
+        insert_text: if quoted {
+            escaped
+        } else {
+            format!("\"{escaped}\"")
+        },
+    }
+}
+
 fn attribute(name: &str, block: &str) -> Completion {
     Completion {
         label: name.to_string(),
@@ -463,6 +527,36 @@ mod tests {
         // Outside a quote the value comes quoted: it is a string.
         assert_eq!(candidates[1].insert_text, "\"log\"");
         assert_eq!(candidates[0].detail.as_deref(), Some("size scale"));
+    }
+
+    #[test]
+    fn a_plot_cell_completes_its_attributes_cells_and_columns() {
+        let cells = ["monthly".to_string(), "by_region".to_string()];
+        let columns = ["month".to_string(), "revenue".to_string()];
+        let at = |source: &str, line: usize, col: usize| {
+            complete_plot_cell(source, line, col, &cells, &columns)
+        };
+
+        // A new line: the plot's attributes, `data` for `query`.
+        let names = at("type = \"bar\"\n", 2, 1);
+        let offered = labels(&names);
+        assert_eq!(&offered[..3], ["type", "data", "x"]);
+        assert!(!offered.contains(&"query"), "{offered:?}");
+        assert_eq!(names[1].insert_text, "data = ");
+
+        // `data =` offers the SQL cells; a column attribute the columns.
+        let data = at("data = ", 1, 8);
+        assert_eq!(labels(&data), ["monthly", "by_region"]);
+        assert_eq!(data[0].insert_text, "\"monthly\"");
+        let x = at("type = \"bar\"\nx = \"mo", 2, 9);
+        assert_eq!(labels(&x), ["month", "revenue"]);
+        assert_eq!(x[0].insert_text, "month");
+
+        // The rest is a .dash plot's: the types after `type =`.
+        assert_eq!(labels(&at("type = ", 1, 8)), model::PLOT_TYPES);
+        // A column name with a quote in it stays one string.
+        let odd = complete_plot_cell("y = ", 1, 5, &[], &["a\"b".to_string()]);
+        assert_eq!(odd[0].insert_text, "\"a\\\"b\"");
     }
 
     #[test]
