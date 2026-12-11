@@ -8,7 +8,7 @@ use gpui_kit::{Context, EventEmitter};
 use crate::compute::db::{DatabaseTarget, ServerInfo};
 use crate::context::catalog::schema::DatabaseInfo;
 use crate::i18n::trf;
-use crate::workspace::history::HistoryEntry;
+use crate::storage::history::HistoryEntry;
 
 /// The window moved to another database (or first connected).
 #[derive(Clone, Debug)]
@@ -119,7 +119,7 @@ impl AppState {
             is_ready: false,
             // Read once, at construction: the history store is opened before
             // the window, and a store that cannot be read means "shown".
-            sidebar_collapsed: crate::workspace::history::get_setting(SIDEBAR_COLLAPSED)
+            sidebar_collapsed: crate::storage::history::get_setting(SIDEBAR_COLLAPSED)
                 .ok()
                 .flatten()
                 .is_some_and(|value| value == "true"),
@@ -139,7 +139,7 @@ impl AppState {
         } else {
             "false"
         };
-        if let Err(e) = crate::workspace::history::set_setting(SIDEBAR_COLLAPSED, value) {
+        if let Err(e) = crate::storage::history::set_setting(SIDEBAR_COLLAPSED, value) {
             tracing::warn!("Failed to persist the sidebar state: {e}");
         }
         cx.emit(SidebarToggled);
@@ -334,7 +334,7 @@ fn unsaved_objects_of(
 /// Blocking helper: load catalog + history together off the UI thread.
 pub fn load_sidebar_data() -> (Vec<DatabaseInfo>, Vec<HistoryEntry>) {
     let catalog = crate::context::catalog::schema::load_catalog().unwrap_or_default();
-    let history = crate::workspace::history::recent(200).unwrap_or_default();
+    let history = crate::storage::history::recent(200).unwrap_or_default();
     (catalog, history)
 }
 
@@ -350,7 +350,7 @@ pub fn reload_workspace() -> (Vec<DatabaseInfo>, Vec<HistoryEntry>, Vec<Attached
 /// longer exist are skipped (their registration is kept, so they reappear when
 /// the file comes back).
 pub fn reattach_registered_files() -> Vec<String> {
-    reattach_files(&crate::workspace::history::attached_files().unwrap_or_default())
+    reattach_files(&crate::storage::history::attached_files().unwrap_or_default())
 }
 
 /// Blocking: attach the database at `path` beside the open one, registering
@@ -363,14 +363,14 @@ pub fn attach_database(path: &str, read_only: bool) -> anyhow::Result<String> {
     let path = crate::storage::sources::canonical_file_path(&expanded)
         .or_else(|_| std::path::absolute(&expanded).map(|p| p.to_string_lossy().into_owned()))?;
     crate::compute::db::with_connection(|conn| {
-        let registered = crate::workspace::history::attached_databases()?;
+        let registered = crate::storage::history::attached_databases()?;
         let open = open_databases(conn)?;
         if let Some(alias) = database_at(&open, &path) {
             anyhow::bail!(trf("error.database_already_attached", &[alias]));
         }
         // Keep the alias it had, so SQL written against it still runs.
         let same_path = |stored: &str| {
-            crate::workspace::recents::same_file(
+            crate::storage::files::same_file(
                 std::path::Path::new(&crate::storage::files::expand_tilde(stored)),
                 std::path::Path::new(&path),
             )
@@ -392,8 +392,8 @@ pub fn attach_database(path: &str, read_only: bool) -> anyhow::Result<String> {
             read_only,
         };
         crate::compute::db::attach_database_of(conn, &attachment)?;
-        let result = crate::workspace::history::register_attached_database(
-            &crate::workspace::history::AttachedDatabase {
+        let result = crate::storage::history::register_attached_database(
+            &crate::storage::history::AttachedDatabase {
                 path: attachment.path,
                 alias: attachment.alias.clone(),
                 read_only: attachment.read_only,
@@ -413,9 +413,9 @@ pub fn attach_database(path: &str, read_only: bool) -> anyhow::Result<String> {
 /// come back with the next connection.
 pub fn detach_database(alias: &str) -> anyhow::Result<()> {
     crate::compute::db::with_connection(|conn| {
-        crate::workspace::history::with_connection(|registry| {
+        crate::storage::history::with_connection(|registry| {
             let tx = registry.unchecked_transaction()?;
-            crate::workspace::history::remove_attached_database_of(&tx, alias)?;
+            crate::storage::history::remove_attached_database_of(&tx, alias)?;
             let attachment = conn.query_row(
                 "SELECT path, database_name, readonly FROM duckdb_databases() WHERE lower(database_name) = lower(?1) AND NOT internal",
                 [alias],
@@ -441,7 +441,7 @@ pub fn detach_database(alias: &str) -> anyhow::Result<()> {
 /// that is already open, as the main database or otherwise.
 pub fn reattach_registered_databases() -> Vec<String> {
     crate::compute::db::with_connection(|conn| {
-        let registered = crate::workspace::history::attached_databases()?;
+        let registered = crate::storage::history::attached_databases()?;
         if registered.is_empty() {
             return Ok(Vec::new());
         }
@@ -462,7 +462,7 @@ pub fn reattach_registered_databases() -> Vec<String> {
 fn restore_database(
     conn: &duckdb::Connection,
     open: &mut Vec<(String, Option<String>)>,
-    database: crate::workspace::history::AttachedDatabase,
+    database: crate::storage::history::AttachedDatabase,
 ) -> anyhow::Result<()> {
     let path = registered_path(&database.path)?;
     if !std::path::Path::new(&path).exists() || database_at(open, &path).is_some() {
@@ -528,7 +528,7 @@ fn registered_path(path: &str) -> anyhow::Result<String> {
 
 fn attach_registered_file(
     path: &str,
-    file: &crate::workspace::history::AttachedFile,
+    file: &crate::storage::history::AttachedFile,
 ) -> anyhow::Result<()> {
     if crate::storage::files::is_excel_file(path) {
         crate::compute::db::attach_excel_sheet_as(path, file.sheet.as_deref(), &file.view_name)
@@ -537,7 +537,7 @@ fn attach_registered_file(
     }
 }
 
-fn reattach_files(files: &[crate::workspace::history::AttachedFile]) -> Vec<String> {
+fn reattach_files(files: &[crate::storage::history::AttachedFile]) -> Vec<String> {
     let mut problems = Vec::new();
     for file in files {
         match registered_path(&file.path) {
@@ -577,7 +577,7 @@ pub struct RequestReport {
 /// and keeps its place in the registry rather than being written again on
 /// every open.
 pub fn attach_data_files(paths: &[String]) -> RequestReport {
-    let registered = crate::workspace::history::attached_files().unwrap_or_default();
+    let registered = crate::storage::history::attached_files().unwrap_or_default();
     let mut report = RequestReport::default();
     let mut seen = std::collections::BTreeSet::new();
 
@@ -609,8 +609,7 @@ pub fn attach_data_files(paths: &[String]) -> RequestReport {
             match crate::compute::db::attach_data_file(&path) {
                 Ok(pairs) => {
                     if let Some(kind) = crate::storage::files::data_file_kind(&path) {
-                        crate::workspace::history::register_attached_sheets(&path, kind, &pairs)
-                            .ok();
+                        crate::storage::history::register_attached_sheets(&path, kind, &pairs).ok();
                     }
                     report
                         .created
@@ -635,13 +634,13 @@ pub fn attach_data_files(paths: &[String]) -> RequestReport {
         if crate::storage::files::is_excel_file(&path) {
             let result = crate::compute::db::with_connection(|conn| {
                 let stem = crate::compute::db::view_name_for(&path)?;
-                let entries = crate::workspace::history::attached_files()?;
+                let entries = crate::storage::history::attached_files()?;
                 for (index, sheet) in crate::compute::excel::sheets(&path)?
                     .into_iter()
                     .enumerate()
                 {
                     if entries.iter().any(|file| {
-                        crate::workspace::recents::same_file(
+                        crate::storage::files::same_file(
                             std::path::Path::new(&crate::storage::files::expand_tilde(&file.path)),
                             std::path::Path::new(&path),
                         ) && file
@@ -659,7 +658,7 @@ pub fn attach_data_files(paths: &[String]) -> RequestReport {
                     let name = crate::compute::db::available_view_name_of(conn, &base);
                     if crate::compute::excel::attach_sheet(conn, &path, &sheet, &name)? {
                         if let Err(error) =
-                            crate::workspace::history::append_attached_sheet(&path, &sheet, &name)
+                            crate::storage::history::append_attached_sheet(&path, &sheet, &name)
                         {
                             crate::compute::db::drop_registered_relation(conn, &name)?;
                             return Err(error);
@@ -809,7 +808,7 @@ pub fn open_at_launch(paths: &[String]) -> anyhow::Result<OpenOutcome> {
             Some(path) if std::path::Path::new(&path).is_file() => sources.database = Some(path),
             Some(path) => {
                 // Said once: the next launch is in memory without a word.
-                let _ = crate::workspace::history::set_setting(LAST_DATABASE, "");
+                let _ = crate::storage::history::set_setting(LAST_DATABASE, "");
                 gone = Some(trf(
                     "notify.last_database.missing",
                     &[&crate::storage::files::compact_home(&path)],
@@ -830,14 +829,14 @@ pub fn open_at_launch(paths: &[String]) -> anyhow::Result<OpenOutcome> {
 /// so the next launch starts there too.
 pub fn open_memory_database(discard_unsaved: bool) -> anyhow::Result<OpenOutcome> {
     keep_unsaved_work(discard_unsaved)?;
-    let _ = crate::workspace::history::set_setting(LAST_DATABASE, "");
+    let _ = crate::storage::history::set_setting(LAST_DATABASE, "");
     open_sources(crate::storage::sources::resolve(&[]), true, true)
 }
 
 /// The remembered database file, whether or not it is still there. Empty is
 /// the in-memory database, asked for: nothing to go back to.
 fn last_database() -> Option<String> {
-    crate::workspace::history::get_setting(LAST_DATABASE)
+    crate::storage::history::get_setting(LAST_DATABASE)
         .ok()
         .flatten()
         .filter(|path| !path.is_empty())
@@ -849,7 +848,7 @@ fn remember_database(path: &str) {
     let absolute = crate::storage::sources::canonical_file_path(&expanded)
         .or_else(|_| std::path::absolute(&expanded).map(|p| p.to_string_lossy().into_owned()));
     if let Ok(absolute) = absolute {
-        let _ = crate::workspace::history::set_setting(LAST_DATABASE, &absolute);
+        let _ = crate::storage::history::set_setting(LAST_DATABASE, &absolute);
     }
 }
 
@@ -985,7 +984,7 @@ fn attach_outcome(sources: &crate::storage::sources::Sources) -> AttachOutcome {
 /// file's size and modification time, and only an unchanged file reuses it:
 /// attaching a small file next to three 2 GB CSVs no longer re-scans them.
 pub fn load_attached_files() -> Vec<AttachedFileView> {
-    crate::workspace::history::attached_files()
+    crate::storage::history::attached_files()
         .unwrap_or_default()
         .into_iter()
         .map(|file| {
@@ -1014,7 +1013,7 @@ pub fn load_attached_files() -> Vec<AttachedFileView> {
                                 r.get(0)
                             })?;
                         if let Some(stamp) = stamp {
-                            let _ = crate::workspace::history::set_setting(
+                            let _ = crate::storage::history::set_setting(
                                 &count_key(&file.view_name, &path),
                                 &format!("{stamp}|{count}"),
                             );
@@ -1052,7 +1051,7 @@ fn file_stamp(path: &str) -> Option<String> {
 }
 
 fn cached_count(view: &str, path: &str, stamp: &str) -> Option<i64> {
-    let stored = crate::workspace::history::get_setting(&count_key(view, path)).ok()??;
+    let stored = crate::storage::history::get_setting(&count_key(view, path)).ok()??;
     let (stored_stamp, count) = stored.rsplit_once('|')?;
     (stored_stamp == stamp).then(|| count.parse().ok())?
 }
@@ -1112,7 +1111,7 @@ mod tests {
             restore_database(
                 &conn,
                 &mut open,
-                crate::workspace::history::AttachedDatabase {
+                crate::storage::history::AttachedDatabase {
                     path: path.to_string_lossy().into_owned(),
                     alias: alias.into(),
                     read_only: true,
@@ -1132,14 +1131,14 @@ mod tests {
     #[test]
     fn failed_history_write_rolls_back_live_database_attachment() {
         let _guard = crate::compute::db::connection_guard();
-        crate::workspace::history::with_test_history(|| {
+        crate::storage::history::with_test_history(|| {
             crate::compute::db::open_memory().unwrap();
             let path = std::env::temp_dir().join(format!(
                 "ducklocal_attach_rollback_{}.duckdb",
                 std::process::id()
             ));
             let path = path.to_string_lossy().into_owned();
-            crate::workspace::history::with_connection(|conn| {
+            crate::storage::history::with_connection(|conn| {
                 conn.execute_batch("DROP SEQUENCE attached_databases_id")?;
                 Ok(())
             })
@@ -1159,7 +1158,7 @@ mod tests {
     #[test]
     fn an_attached_database_comes_back_with_every_connection_until_detached() {
         let _guard = crate::compute::db::connection_guard();
-        crate::workspace::history::with_test_history(|| {
+        crate::storage::history::with_test_history(|| {
             let dir = std::env::temp_dir().join("ducklocal_state_attach_db");
             std::fs::remove_dir_all(&dir).ok();
             std::fs::create_dir_all(&dir).unwrap();
@@ -1203,7 +1202,7 @@ mod tests {
             crate::compute::db::open_memory().unwrap();
             assert!(reattach_registered_databases().is_empty());
             detach_database("LOGS").unwrap();
-            assert!(crate::workspace::history::attached_databases()
+            assert!(crate::storage::history::attached_databases()
                 .unwrap()
                 .is_empty());
             crate::compute::db::open_memory().unwrap();
@@ -1221,7 +1220,7 @@ mod tests {
     #[test]
     fn a_workbook_registers_every_sheet_and_restores_them() {
         let _guard = crate::compute::db::connection_guard();
-        crate::workspace::history::with_test_history(|| {
+        crate::storage::history::with_test_history(|| {
             let path = std::env::temp_dir().join("ducklocal_state_workbook.xlsx");
             std::fs::remove_file(&path).ok();
             let mut book = rust_xlsxwriter::Workbook::new();
@@ -1242,7 +1241,7 @@ mod tests {
             );
             assert!(report.failed.is_empty());
 
-            let registered = crate::workspace::history::attached_files().unwrap();
+            let registered = crate::storage::history::attached_files().unwrap();
             assert_eq!(registered.len(), 2);
             assert_eq!(registered[0].sheet.as_deref(), Some("Orders"));
             assert_eq!(registered[1].sheet.as_deref(), Some("Meta"));
@@ -1251,10 +1250,7 @@ mod tests {
             // not write the registry again.
             let repeated = attach_data_files(std::slice::from_ref(&path));
             assert_eq!(repeated.created, report.created);
-            assert_eq!(
-                crate::workspace::history::attached_files().unwrap().len(),
-                2
-            );
+            assert_eq!(crate::storage::history::attached_files().unwrap().len(), 2);
 
             book.add_worksheet()
                 .set_name("New")
@@ -1265,7 +1261,7 @@ mod tests {
             let updated = attach_data_files(std::slice::from_ref(&path));
             assert!(updated.failed.is_empty());
             assert_eq!(updated.created.len(), 3);
-            let after = crate::workspace::history::attached_files().unwrap();
+            let after = crate::storage::history::attached_files().unwrap();
             assert_eq!(after[0].id, registered[0].id);
             assert_eq!(after[2].sheet.as_deref(), Some("New"));
 
@@ -1291,7 +1287,7 @@ mod tests {
     #[test]
     fn row_counts_are_reused_until_the_file_changes() {
         let _guard = crate::compute::db::connection_guard();
-        crate::workspace::history::with_test_history(|| {
+        crate::storage::history::with_test_history(|| {
             let path =
                 std::env::temp_dir().join(format!("ducklocal_count_{}.csv", std::process::id()));
             std::fs::write(&path, "n\n1\n2\n3\n").unwrap();
@@ -1303,11 +1299,11 @@ mod tests {
 
             // Unchanged file: the stored count is used, not a new scan. A
             // doctored entry with the same stamp proves which one answered.
-            let registered = &crate::workspace::history::attached_files().unwrap()[0];
+            let registered = &crate::storage::history::attached_files().unwrap()[0];
             let stamp = file_stamp(&registered.path).unwrap();
             let key = count_key(&registered.view_name, &registered.path);
             assert_ne!(count_key("a:b", "/c"), count_key("a", "b:/c"));
-            crate::workspace::history::set_setting(&key, &format!("{stamp}|42")).unwrap();
+            crate::storage::history::set_setting(&key, &format!("{stamp}|42")).unwrap();
             assert_eq!(count(), Some(42));
 
             // A changed file is counted again.
@@ -1328,9 +1324,8 @@ mod tests {
     fn relative_attachments_are_registered_absolutely_and_restored() {
         let _guard = crate::compute::db::connection_guard();
         if let Ok(path) = std::env::var("DUCKLOCAL_TEST_RESTORE_PATH") {
-            crate::workspace::history::with_test_history(|| {
-                crate::workspace::history::register_attached_file(&path, "restored", "csv")
-                    .unwrap();
+            crate::storage::history::with_test_history(|| {
+                crate::storage::history::register_attached_file(&path, "restored", "csv").unwrap();
                 let OpenOutcome::Connected(connected) = open_request(&[], true).unwrap() else {
                     panic!("startup must connect");
                 };
@@ -1345,7 +1340,7 @@ mod tests {
             });
             return;
         }
-        crate::workspace::history::with_test_history(|| {
+        crate::storage::history::with_test_history(|| {
             let relative = format!("target/attachment-{}.csv", std::process::id());
             std::fs::create_dir_all("target").unwrap();
             std::fs::write(&relative, "n\n42\n").unwrap();
@@ -1355,13 +1350,13 @@ mod tests {
             let report = attach_data_files(&[relative.clone(), absolute.clone()]);
             assert_eq!(report.created.len(), 1);
             assert!(report.failed.is_empty());
-            let registered = crate::workspace::history::attached_files().unwrap();
+            let registered = crate::storage::history::attached_files().unwrap();
             assert_eq!(registered.len(), 1);
             assert_eq!(registered[0].path, absolute);
             let repeated = attach_data_files(&[format!("./{relative}")]);
             assert_eq!(repeated.created, report.created);
             assert_eq!(
-                crate::workspace::history::attached_files().unwrap()[0].id,
+                crate::storage::history::attached_files().unwrap()[0].id,
                 registered[0].id
             );
             let output = std::process::Command::new(std::env::current_exe().unwrap())
@@ -1397,11 +1392,11 @@ mod tests {
     #[test]
     fn legacy_relative_attachments_are_unresolved_even_if_the_path_exists() {
         let _guard = crate::compute::db::connection_guard();
-        crate::workspace::history::with_test_history(|| {
+        crate::storage::history::with_test_history(|| {
             let relative = format!("target/legacy-{}.csv", std::process::id());
             std::fs::create_dir_all("target").unwrap();
             std::fs::write(&relative, "n\n99\n").unwrap();
-            crate::workspace::history::register_attached_file(&relative, "legacy", "csv").unwrap();
+            crate::storage::history::register_attached_file(&relative, "legacy", "csv").unwrap();
 
             let OpenOutcome::Connected(connected) = open_request(&[], true).unwrap() else {
                 panic!("startup must connect");
@@ -1542,7 +1537,7 @@ mod tests {
     #[test]
     fn work_built_in_memory_is_saved_and_comes_back_at_the_next_launch() {
         let _guard = crate::compute::db::connection_guard();
-        crate::workspace::history::with_test_history(|| {
+        crate::storage::history::with_test_history(|| {
             let dir =
                 std::env::temp_dir().join(format!("ducklocal_save_as_{}", std::process::id()));
             std::fs::remove_dir_all(&dir).ok();

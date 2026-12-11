@@ -1555,7 +1555,8 @@ mod tests {
     }
 
     fn mem() -> Connection {
-        Connection::open_in_memory_with_flags(crate::compute::db::config().unwrap()).unwrap()
+        Connection::open_in_memory_with_flags(crate::storage::duckdb_file::config().unwrap())
+            .unwrap()
     }
 
     /// The message shapes here are real DuckDB renderings; the assertions are

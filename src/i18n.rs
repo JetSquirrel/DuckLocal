@@ -11,10 +11,11 @@
 //! templates (extra `{}` placeholders are left untouched).
 //!
 //! Language switching (for the title_bar language-toggle UI):
-//! call `i18n::set_language(Language::En)` — it updates the global and
-//! persists the choice to the history store (blocking write, fine from a
-//! click handler) — then call `cx.refresh_windows()` so every view
-//! re-renders in the new language without per-view subscriptions.
+//! call `storage::history::save_language(Language::En)` — it updates the
+//! global and persists the choice to the history store (blocking write,
+//! fine from a click handler) — then call `cx.refresh_windows()` so every
+//! view re-renders in the new language without per-view subscriptions.
+//! This module keeps no store of its own: it is shared, below every layer.
 
 use std::collections::HashMap;
 use std::sync::{LazyLock, RwLock};
@@ -85,16 +86,6 @@ pub fn set_current(lang: Language) {
     *CURRENT.write().unwrap_or_else(|e| e.into_inner()) = lang;
 }
 
-/// Language to use at startup: the persisted `language` setting when the
-/// history store is reachable, otherwise the detected system locale. Never
-/// persists anything — that only happens on an explicit user switch.
-pub fn initial_language() -> Language {
-    if let Ok(Some(code)) = crate::workspace::history::get_setting("language") {
-        return Language::from_code(&code);
-    }
-    detect_system_language()
-}
-
 /// Best-effort system locale detection: LC_ALL / LANG containing "zh"
 /// (`zh_CN.UTF-8`, `zh-Hans`, …) means Chinese, anything else English.
 pub fn detect_system_language() -> Language {
@@ -108,16 +99,6 @@ pub fn detect_system_language() -> Language {
         Language::Zh
     } else {
         Language::En
-    }
-}
-
-/// Switch the UI language and persist the choice. Blocking (writes to the
-/// history store); callers on the UI thread should follow with
-/// `cx.refresh_windows()` to repaint all views in the new language.
-pub fn set_language(lang: Language) {
-    set_current(lang);
-    if let Err(e) = crate::workspace::history::set_setting("language", lang.code()) {
-        tracing::warn!("Failed to persist language setting: {e}");
     }
 }
 

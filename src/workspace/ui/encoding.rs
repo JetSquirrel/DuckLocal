@@ -441,9 +441,10 @@ mod tests {
         assert_eq!(spec.plots[0].kind, kind);
         assert_eq!(spec.plots[0].title.as_deref(), Some("A \"quoted\" title"));
         assert!(spec.queries[0].sql.contains(statement), "{text}");
-        let conn =
-            duckdb::Connection::open_in_memory_with_flags(crate::compute::db::config().unwrap())
-                .unwrap();
+        let conn = duckdb::Connection::open_in_memory_with_flags(
+            crate::storage::duckdb_file::config().unwrap(),
+        )
+        .unwrap();
         match crate::compute::query::run_of(&conn, &spec.queries[0].sql).unwrap() {
             crate::compute::query::QueryOutcome::Rows(result) => {
                 result.columns.into_iter().map(|c| c.name).collect()

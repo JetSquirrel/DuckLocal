@@ -147,11 +147,11 @@ pub fn anchor(target: Target) -> impl IntoElement {
 /// nothing in the history — someone who has run queries knows the window.
 /// Reads the history store; call it off the UI thread.
 pub fn offer_at_launch() -> bool {
-    let done = crate::workspace::history::get_setting(DONE_SETTING)
+    let done = crate::storage::history::get_setting(DONE_SETTING)
         .ok()
         .flatten()
         .is_some();
-    !done && crate::workspace::history::recent(1).is_ok_and(|entries| entries.is_empty())
+    !done && crate::storage::history::recent(1).is_ok_and(|entries| entries.is_empty())
 }
 
 /// The guide asks the window for an editor and its results, which the
@@ -203,7 +203,7 @@ impl Tour {
         FRESH.with(|fresh| fresh.borrow_mut().clear());
         SHOWN.with(|shown| shown.borrow_mut().clear());
         cx.background_spawn(async {
-            if let Err(error) = crate::workspace::history::set_setting(DONE_SETTING, "1") {
+            if let Err(error) = crate::storage::history::set_setting(DONE_SETTING, "1") {
                 tracing::warn!("Could not note the guide as seen: {error}");
             }
         })

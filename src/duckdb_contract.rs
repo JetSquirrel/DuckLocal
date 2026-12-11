@@ -460,15 +460,15 @@ fn files_written_by_v1_5_5_still_open() {
 
     let conn = Connection::open(copy("history.duckdb")).unwrap();
     // Already at the current schema version: preparing it is a no-op.
-    crate::workspace::history::prepare_schema(&conn).unwrap();
-    let recent = crate::workspace::history::recent_of(&conn, 10).unwrap();
+    crate::storage::history::prepare_schema(&conn).unwrap();
+    let recent = crate::storage::history::recent_of(&conn, 10).unwrap();
     assert_eq!(recent.len(), 1);
     assert_eq!(recent[0].sql, "SELECT 42");
     assert_eq!(recent[0].row_count, Some(1));
-    let files = crate::workspace::history::attached_files_of(&conn).unwrap();
+    let files = crate::storage::history::attached_files_of(&conn).unwrap();
     assert_eq!(files[0].view_name, "orders");
     assert_eq!(
-        crate::workspace::history::get_setting_of(&conn, "language")
+        crate::storage::history::get_setting_of(&conn, "language")
             .unwrap()
             .as_deref(),
         Some("zh")
@@ -563,10 +563,10 @@ fn write_fixtures() {
     drop(conn);
 
     let conn = Connection::open(dir.join("history.duckdb")).unwrap();
-    crate::workspace::history::prepare_schema(&conn).unwrap();
-    crate::workspace::history::record_to(
+    crate::storage::history::prepare_schema(&conn).unwrap();
+    crate::storage::history::record_to(
         &conn,
-        &crate::workspace::history::HistoryEntry {
+        &crate::storage::history::HistoryEntry {
             id: 0,
             sql: "SELECT 42".into(),
             started_at: "2026-10-11 12:00:00".into(),
@@ -577,14 +577,9 @@ fn write_fixtures() {
         },
     )
     .unwrap();
-    crate::workspace::history::register_attached_file_to(
-        &conn,
-        "/data/orders.csv",
-        "orders",
-        "csv",
-    )
-    .unwrap();
-    crate::workspace::history::set_setting_of(&conn, "language", "zh").unwrap();
+    crate::storage::history::register_attached_file_to(&conn, "/data/orders.csv", "orders", "csv")
+        .unwrap();
+    crate::storage::history::set_setting_of(&conn, "language", "zh").unwrap();
     conn.execute_batch("CHECKPOINT").unwrap();
     drop(conn);
 
@@ -814,7 +809,8 @@ fn connections_never_install_extensions_on_their_own() {
         "DuckDB's own default"
     );
     let ours =
-        Connection::open_in_memory_with_flags(crate::compute::db::config().unwrap()).unwrap();
+        Connection::open_in_memory_with_flags(crate::storage::duckdb_file::config().unwrap())
+            .unwrap();
     assert_eq!(setting(&ours, "autoinstall_known_extensions"), "false");
     assert_eq!(setting(&ours, "autoload_known_extensions"), "true");
 }
@@ -859,7 +855,8 @@ fn an_untyped_null_is_typed_by_the_legacy_setting() {
     let free = types(&mem());
     assert_eq!(free[0], DataType::Null);
     let configured =
-        Connection::open_in_memory_with_flags(crate::compute::db::config().unwrap()).unwrap();
+        Connection::open_in_memory_with_flags(crate::storage::duckdb_file::config().unwrap())
+            .unwrap();
     assert!(
         !format!("{:?}", types(&configured)).contains("Null"),
         "{:?}",
@@ -889,7 +886,7 @@ fn a_new_database_file_opens_in_duckdb_1() {
     let dir = scratch("storage");
     let pinned = Connection::open_with_flags(
         dir.join("pinned.duckdb"),
-        crate::compute::db::config().unwrap(),
+        crate::storage::duckdb_file::config().unwrap(),
     )
     .unwrap();
     assert_eq!(tags(&pinned), "{storage_version=v1.0.0+}");
@@ -932,7 +929,8 @@ fn a_file_in_2_0_format_opens_with_the_pinned_config() {
         .execute_batch("CREATE TABLE t AS SELECT 1 AS n; CHECKPOINT;")
         .unwrap();
 
-    let pinned = Connection::open_with_flags(&path, crate::compute::db::config().unwrap()).unwrap();
+    let pinned =
+        Connection::open_with_flags(&path, crate::storage::duckdb_file::config().unwrap()).unwrap();
     pinned
         .execute_batch("INSERT INTO t VALUES (2); CHECKPOINT;")
         .unwrap();
@@ -948,7 +946,8 @@ fn a_file_in_2_0_format_opens_with_the_pinned_config() {
     drop(pinned);
 
     let attached =
-        Connection::open_in_memory_with_flags(crate::compute::db::config().unwrap()).unwrap();
+        Connection::open_in_memory_with_flags(crate::storage::duckdb_file::config().unwrap())
+            .unwrap();
     let path = path.to_str().unwrap().replace('\\', "/");
     attached
         .execute_batch(&format!("ATTACH '{path}' AS other (READ_ONLY)"))

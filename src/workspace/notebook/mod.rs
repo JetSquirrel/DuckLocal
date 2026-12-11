@@ -375,7 +375,7 @@ pub struct Restored {
 /// Write the open notebooks, replacing what was there.
 pub fn remember(notebooks: &[OpenDocument]) {
     let json = crate::workspace::spec::tabs::to_json(notebooks);
-    if let Err(error) = crate::workspace::history::set_setting(SETTING, &json) {
+    if let Err(error) = crate::storage::history::set_setting(SETTING, &json) {
         tracing::warn!("Could not remember the open notebooks: {error}");
     }
 }
@@ -383,7 +383,7 @@ pub fn remember(notebooks: &[OpenDocument]) {
 /// The notebooks to reopen at launch, and what happened to the ones that
 /// could not be.
 pub fn restore() -> Restored {
-    let saved = match crate::workspace::history::get_setting(SETTING) {
+    let saved = match crate::storage::history::get_setting(SETTING) {
         Ok(Some(json)) => crate::workspace::spec::tabs::from_json(&json),
         Ok(None) => return Restored::default(),
         Err(error) => {

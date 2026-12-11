@@ -120,7 +120,7 @@ pub fn at_launch(cx: &mut App) -> bool {
     *cx.default_global::<Update>()
         .at_launch
         .get_or_insert_with(|| {
-            crate::workspace::history::get_setting("update_check")
+            crate::storage::history::get_setting("update_check")
                 .ok()
                 .flatten()
                 .is_some_and(|value| value == "on")
@@ -133,7 +133,7 @@ pub fn toggle_at_launch(cx: &mut App) {
     let on = !at_launch(cx);
     cx.default_global::<Update>().at_launch = Some(on);
     if let Err(error) =
-        crate::workspace::history::set_setting("update_check", if on { "on" } else { "off" })
+        crate::storage::history::set_setting("update_check", if on { "on" } else { "off" })
     {
         tracing::warn!("update_check not saved: {error:#}");
     }
@@ -963,7 +963,7 @@ fn close_databases_for_restart() {
     if let Err(error) = crate::compute::db::close() {
         tracing::warn!("closing database before restart failed: {error:#}");
     }
-    if let Err(error) = crate::workspace::history::close() {
+    if let Err(error) = crate::storage::history::close() {
         tracing::warn!("closing history before restart failed: {error:#}");
     }
 }
@@ -1161,7 +1161,7 @@ mod tests {
     #[gpui_kit::test]
     fn no_check_at_launch_until_turned_on(cx: &mut gpui_kit::TestAppContext) {
         let _guard = crate::compute::db::connection_guard();
-        crate::workspace::history::with_test_history(|| {
+        crate::storage::history::with_test_history(|| {
             assert!(!cx.update(super::at_launch));
             cx.update(super::on_launch);
             assert_eq!(cx.update(|cx| super::status(cx)), super::Status::Idle);

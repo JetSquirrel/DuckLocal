@@ -194,7 +194,7 @@ impl Sidebar {
                 for file in &files {
                     let result = crate::compute::db::with_connection(|conn| {
                         crate::compute::db::drop_registered_relation(conn, &file.view_name)?;
-                        crate::workspace::history::remove_attached_file(file.id)
+                        crate::storage::history::remove_attached_file(file.id)
                     });
                     if let Err(error) = result {
                         failed.push((file.view_name.clone(), error.to_string()));

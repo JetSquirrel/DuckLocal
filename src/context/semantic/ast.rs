@@ -29,7 +29,7 @@ const CLAUSES: &[&str] = &["where_clause", "having", "qualify", "sample"];
 
 impl Sql {
     pub(crate) fn open() -> Result<Self, String> {
-        let config = crate::compute::db::config().map_err(|e| e.to_string())?;
+        let config = crate::storage::duckdb_file::config().map_err(|e| e.to_string())?;
         let conn = Connection::open_in_memory_with_flags(config).map_err(|e| e.to_string())?;
         // The same functions the query will run with: ICU's time zone-aware
         // functions are loaded on every connection DuckLocal opens.

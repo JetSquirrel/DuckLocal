@@ -67,7 +67,7 @@ pub fn init() -> Result<()> {
     let path = history_path()?;
     // A few small tables: one thread and a small memory limit, not the
     // defaults sized for analytical work on the main connection.
-    let config = crate::compute::db::config()?
+    let config = crate::storage::duckdb_file::config()?
         .threads(1)?
         .max_memory("64MB")?;
     let conn = Connection::open_with_flags(path, config)?;
@@ -355,7 +355,7 @@ pub fn register_attached_database(database: &AttachedDatabase) -> Result<()> {
 pub fn register_attached_database_to(conn: &Connection, database: &AttachedDatabase) -> Result<()> {
     in_transaction(conn, |conn| {
         for previous in attached_databases_of(conn)? {
-            if crate::workspace::recents::same_file(
+            if crate::storage::files::same_file(
                 std::path::Path::new(&crate::storage::files::expand_tilde(&previous.path)),
                 std::path::Path::new(&database.path),
             ) {
@@ -405,6 +405,26 @@ pub fn remove_attached_database_of(conn: &Connection, alias: &str) -> Result<()>
         [alias],
     )?;
     Ok(())
+}
+
+/// Language to use at startup: the one a person chose, when the history
+/// store is reachable, otherwise the system's. Never persists anything:
+/// only an explicit switch ([`save_language`]) does.
+pub(crate) fn initial_language() -> crate::i18n::Language {
+    match get_setting("language") {
+        Ok(Some(code)) => crate::i18n::Language::from_code(&code),
+        _ => crate::i18n::detect_system_language(),
+    }
+}
+
+/// Switch the UI language and remember the choice. Blocking (writes to the
+/// history store); callers on the UI thread follow with
+/// `cx.refresh_windows()` to repaint every view in the new language.
+pub(crate) fn save_language(lang: crate::i18n::Language) {
+    crate::i18n::set_current(lang);
+    if let Err(e) = set_setting("language", lang.code()) {
+        tracing::warn!("Failed to persist language setting: {e}");
+    }
 }
 
 /// Read a persisted setting (`None` when the key was never set).

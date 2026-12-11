@@ -43,7 +43,7 @@ use gpui_kit::*;
 
 use crate::context::semantic::browse::ModelEntry;
 use crate::i18n::{tr, trf, Language};
-use crate::workspace::history::HistoryEntry;
+use crate::storage::history::HistoryEntry;
 use crate::workspace::recents::{RecentDocument, RecentKind};
 use crate::workspace::state::{
     format_rows, AppState, AttachedFilesChanged, CatalogChanged, ConnectionChanged, HistoryChanged,

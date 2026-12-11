@@ -110,8 +110,8 @@ struct Trace {
 }
 
 pub fn run() {
-    crate::workspace::history::init().ok();
-    crate::i18n::set_current(crate::i18n::initial_language());
+    crate::storage::history::init().ok();
+    crate::i18n::set_current(crate::storage::history::initial_language());
     crate::workspace::ui::scale::load();
 
     let application = gpui_kit::application().with_assets(crate::assets::AppAssets);

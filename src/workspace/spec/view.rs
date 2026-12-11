@@ -4537,7 +4537,7 @@ filter "channel" { plot = plot.channels multiple = true }
         fn a_timeline_draws_in_its_zone_and_a_bar_collects_picks(cx: &mut TestAppContext) {
             cx.executor().allow_parking();
             let _guard = crate::compute::db::connection_guard();
-            crate::workspace::history::with_test_history(|| {
+            crate::storage::history::with_test_history(|| {
                 crate::compute::db::open_memory().unwrap();
                 let dir =
                     std::env::temp_dir().join(format!("ducklocal_board_{}", std::process::id()));
@@ -4688,7 +4688,7 @@ filter "channel" { plot = plot.channels multiple = true }
         fn a_proposal_is_offered_reviewed_and_decided(cx: &mut TestAppContext) {
             cx.executor().allow_parking();
             let _guard = crate::compute::db::connection_guard();
-            crate::workspace::history::with_test_history(|| {
+            crate::storage::history::with_test_history(|| {
                 crate::compute::db::open_memory().unwrap();
 
                 // Rejected: offered, shown, and the spec never moved.

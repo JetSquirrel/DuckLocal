@@ -8,7 +8,6 @@ pub(crate) mod app;
 pub(crate) mod cli;
 pub(crate) mod crash;
 pub(crate) mod handoff;
-pub(crate) mod history;
 pub(crate) mod html_page;
 pub(crate) mod metrics_cli;
 pub(crate) mod notebook;

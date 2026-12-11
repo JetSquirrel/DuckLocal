@@ -594,9 +594,8 @@ impl Workspace {
         // list are read back by a launch from anywhere.
         let path = std::path::absolute(&path).unwrap_or(path);
         let existing = self.tabs.iter().position(|tab| {
-            tab.as_dashboard().is_some_and(|dashboard| {
-                crate::workspace::recents::same_file(&dashboard.path, &path)
-            })
+            tab.as_dashboard()
+                .is_some_and(|dashboard| crate::storage::files::same_file(&dashboard.path, &path))
         });
         if let Some(ix) = existing {
             let title = self.tabs[ix].title().to_string();
@@ -646,7 +645,7 @@ impl Workspace {
         let existing = self.tabs.iter().position(|tab| {
             tab.as_notebook()
                 .and_then(|notebook| notebook.path.as_deref())
-                .is_some_and(|open| crate::workspace::recents::same_file(open, &path))
+                .is_some_and(|open| crate::storage::files::same_file(open, &path))
         });
         if let Some(ix) = existing {
             let title = self.tabs[ix].title().to_string();
@@ -936,7 +935,7 @@ impl Workspace {
         let path = PathBuf::from(&update.path);
         for tab in &self.tabs {
             if let WorkspaceTab::Dashboard(tab) = tab {
-                if crate::workspace::recents::same_file(&tab.path, &path) {
+                if crate::storage::files::same_file(&tab.path, &path) {
                     tab.host
                         .update(cx, |dashboard, cx| dashboard.apply_presence(update, cx));
                 }

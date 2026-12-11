@@ -1697,9 +1697,10 @@ mod tests {
 
     #[test]
     fn a_truncated_time_series_is_redrawn_from_every_row() {
-        let conn =
-            duckdb::Connection::open_in_memory_with_flags(crate::compute::db::config().unwrap())
-                .unwrap();
+        let conn = duckdb::Connection::open_in_memory_with_flags(
+            crate::storage::duckdb_file::config().unwrap(),
+        )
+        .unwrap();
         // More rows than the grid keeps, and a NULL that is no point.
         let statement = "SELECT TIMESTAMP '2026-01-01' + to_seconds(i) AS t, \
                          CASE WHEN i = 5 THEN NULL ELSE i END::DOUBLE AS v \
@@ -1730,9 +1731,10 @@ mod tests {
 
     #[test]
     fn rows_that_share_a_time_make_one_point() {
-        let conn =
-            duckdb::Connection::open_in_memory_with_flags(crate::compute::db::config().unwrap())
-                .unwrap();
+        let conn = duckdb::Connection::open_in_memory_with_flags(
+            crate::storage::duckdb_file::config().unwrap(),
+        )
+        .unwrap();
         // 90 days, each with rows reading 0, 1, 2 … in turn: a day's mean
         // is the same everywhere, and slicing a day would make it zigzag.
         let statement = "SELECT DATE '2026-01-01' + (i % 90)::INT AS day, \
@@ -1788,9 +1790,10 @@ mod tests {
     /// `statement` run, then grouped for `encoding` the way the chart tab
     /// asks DuckDB to, then drawn as `kind`.
     fn encoded(statement: &str, encoding: &Encoding, kind: ChartKind) -> Result<ChartData, String> {
-        let conn =
-            duckdb::Connection::open_in_memory_with_flags(crate::compute::db::config().unwrap())
-                .unwrap();
+        let conn = duckdb::Connection::open_in_memory_with_flags(
+            crate::storage::duckdb_file::config().unwrap(),
+        )
+        .unwrap();
         let loaded = run(&conn, statement);
         assert!(encoding.applies_to(&loaded.columns));
         let sql = encoding.sql(
@@ -1883,9 +1886,10 @@ mod tests {
             agg: Aggregate::Sum,
             series: None,
         };
-        let conn =
-            duckdb::Connection::open_in_memory_with_flags(crate::compute::db::config().unwrap())
-                .unwrap();
+        let conn = duckdb::Connection::open_in_memory_with_flags(
+            crate::storage::duckdb_file::config().unwrap(),
+        )
+        .unwrap();
         let sql = crate::workspace::spec::histogram::sql(
             &encoding.x,
             &format!(

@@ -196,7 +196,7 @@ impl Sidebar {
                 let views = this
                     .models
                     .iter()
-                    .find(|found| crate::workspace::recents::same_file(&found.path, &model))
+                    .find(|found| crate::storage::files::same_file(&found.path, &model))
                     .and_then(|found| found.views.clone());
                 this.select_metrics_model(ModelSource { model, views }, cx);
             })
