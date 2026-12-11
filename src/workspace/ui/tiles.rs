@@ -61,7 +61,7 @@ struct Config {
 
 impl Config {
     fn load() -> Self {
-        let setting = |key| crate::workspace::history::get_setting(key).ok().flatten();
+        let setting = |key| crate::storage::history::get_setting(key).ok().flatten();
         let enabled = setting("map_tiles").is_some_and(|value| value == "on");
         let template = setting("map_tile_url")
             .filter(|url| url.contains("{z}") && url.contains("{x}") && url.contains("{y}"))
@@ -107,7 +107,7 @@ pub(crate) fn toggle(cx: &mut App) {
     let config = tiles.config.get_or_insert_with(Config::load);
     config.enabled = !config.enabled;
     let value = if config.enabled { "on" } else { "off" };
-    if let Err(error) = crate::workspace::history::set_setting("map_tiles", value) {
+    if let Err(error) = crate::storage::history::set_setting("map_tiles", value) {
         tracing::warn!("map_tiles not saved: {error:#}");
     }
     cx.refresh_windows();
@@ -375,11 +375,11 @@ mod tests {
     #[test]
     fn the_base_map_is_off_until_turned_on() {
         let _guard = crate::compute::db::connection_guard();
-        crate::workspace::history::with_test_history(|| {
+        crate::storage::history::with_test_history(|| {
             assert!(!super::Config::load().enabled);
-            crate::workspace::history::set_setting("map_tiles", "off").unwrap();
+            crate::storage::history::set_setting("map_tiles", "off").unwrap();
             assert!(!super::Config::load().enabled);
-            crate::workspace::history::set_setting("map_tiles", "on").unwrap();
+            crate::storage::history::set_setting("map_tiles", "on").unwrap();
             assert!(super::Config::load().enabled);
         });
     }

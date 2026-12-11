@@ -32,27 +32,6 @@ pub fn interrupt() {
     }
 }
 
-/// Where every connection DuckLocal opens starts — the window's, the CLI's,
-/// the history store's — before each adds its own settings. DuckDB installs
-/// a known extension the first time a query needs one, which is a download
-/// from extensions.duckdb.org nobody asked for; DuckLocal makes no request
-/// nobody asked for, so that is off. An extension already installed (from
-/// the Extensions tab, or an explicit `INSTALL`) still loads on its own.
-///
-/// Since DuckDB 2.0 an untyped NULL (`SELECT NULL`, `{'a': NULL}`) keeps its
-/// own type and comes back as Arrow's Null, which duckdb-rs's `Row::get_ref`
-/// and `Value::from` panic on; the legacy setting types it as before.
-///
-/// DuckDB 2.0 also writes a new database file in its own format, which no
-/// 1.x release opens. A file DuckLocal creates is often opened elsewhere
-/// (the duckdb CLI, Python, DBeaver), so it is written as 1.x wrote it.
-pub(crate) fn config() -> duckdb::Result<duckdb::Config> {
-    duckdb::Config::default()
-        .with("autoinstall_known_extensions", "false")?
-        .with("legacy_disable_null_type", "true")?
-        .with("storage_compatibility_version", "v1.0.0")
-}
-
 /// How the current database was opened.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DatabaseTarget {
@@ -102,7 +81,10 @@ pub fn open_file(path: &str) -> Result<()> {
 fn open_without_a_second_instance(path: &str) -> Result<Connection> {
     let guard = lock()?;
     let Some(conn) = guard.as_ref() else {
-        return Ok(Connection::open_with_flags(path, config()?)?);
+        return Ok(Connection::open_with_flags(
+            path,
+            crate::storage::duckdb_file::config()?,
+        )?);
     };
     let canonical = crate::storage::sources::canonical_file_path(path).ok();
     let databases = {
@@ -129,7 +111,7 @@ fn open_without_a_second_instance(path: &str) -> Result<Connection> {
             let attachment = &databases[ix];
             let current: String = conn.query_row("SELECT current_database()", [], |r| r.get(0))?;
             detach_database_of(conn, &attachment.alias)?;
-            match Connection::open_with_flags(path, config()?) {
+            match Connection::open_with_flags(path, crate::storage::duckdb_file::config()?) {
                 Ok(opened) => Ok(opened),
                 Err(error) => {
                     // A failed switch must not leave the old workspace with
@@ -140,13 +122,18 @@ fn open_without_a_second_instance(path: &str) -> Result<Connection> {
                 }
             }
         }
-        None => Ok(Connection::open_with_flags(path, config()?)?),
+        None => Ok(Connection::open_with_flags(
+            path,
+            crate::storage::duckdb_file::config()?,
+        )?),
     }
 }
 
 /// Open an in-memory database, replacing any current connection.
 pub fn open_memory() -> Result<()> {
-    replace(Some(Connection::open_in_memory_with_flags(config()?)?))
+    replace(Some(Connection::open_in_memory_with_flags(
+        crate::storage::duckdb_file::config()?,
+    )?))
 }
 
 pub fn close() -> Result<()> {

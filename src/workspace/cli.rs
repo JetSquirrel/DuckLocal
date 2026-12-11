@@ -250,7 +250,8 @@ pub(crate) fn with_keyword_hint(error: CliError, sql: &str) -> CliError {
 
 static DUCKDB_KEYWORDS: LazyLock<HashMap<String, String>> = LazyLock::new(|| {
     let mut map = HashMap::new();
-    let Ok(config) = crate::compute::db::config().and_then(|c| c.with("threads", "1")) else {
+    let Ok(config) = crate::storage::duckdb_file::config().and_then(|c| c.with("threads", "1"))
+    else {
         return map;
     };
     let Ok(conn) = Connection::open_in_memory_with_flags(config) else {
@@ -605,11 +606,12 @@ pub(crate) fn write_result(
 }
 
 /// The connection every subcommand runs on: its own, never the GUI's, from
-/// the shared [`crate::compute::db::config`] (no extension auto-installation), with a
+/// the shared [`crate::storage::duckdb_file::config`] (no extension auto-installation), with a
 /// file database read-only unless the caller asked for writes.
 #[hotpath::measure]
 pub(crate) fn open(database: Option<PathBuf>, read_write: bool) -> Result<Connection, CliError> {
-    let config = crate::compute::db::config().map_err(|e| CliError::failure("database", e))?;
+    let config =
+        crate::storage::duckdb_file::config().map_err(|e| CliError::failure("database", e))?;
     if let Some(path) = database {
         if !read_write {
             let metadata = std::fs::metadata(&path).map_err(|e| {

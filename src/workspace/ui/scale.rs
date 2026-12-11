@@ -89,7 +89,7 @@ pub fn current() -> UiSize {
 }
 
 pub fn load() {
-    if let Ok(Some(code)) = crate::workspace::history::get_setting(SETTING) {
+    if let Ok(Some(code)) = crate::storage::history::get_setting(SETTING) {
         *CURRENT.write().unwrap_or_else(|e| e.into_inner()) = UiSize::from_code(&code);
     }
 }
@@ -108,7 +108,7 @@ pub fn set(size: UiSize, cx: &mut App) {
         return;
     }
     *CURRENT.write().unwrap_or_else(|e| e.into_inner()) = size;
-    if let Err(e) = crate::workspace::history::set_setting(SETTING, size.code()) {
+    if let Err(e) = crate::storage::history::set_setting(SETTING, size.code()) {
         tracing::warn!("Failed to persist the interface size: {e}");
     }
     apply(cx);

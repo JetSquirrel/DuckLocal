@@ -65,8 +65,8 @@ fn main() {
     // here (app.rs re-opens it harmlessly later) and read the persisted
     // `language` setting; without one, fall back to the system locale.
     // Nothing is persisted until the user explicitly switches language.
-    crate::workspace::history::init().ok();
-    i18n::set_current(i18n::initial_language());
+    crate::storage::history::init().ok();
+    i18n::set_current(storage::history::initial_language());
     ui::scale::load();
 
     // Paths named on the command line: data files, folders, patterns, or a

@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{anyhow, bail, Context as _, Result};
 
-use crate::workspace::recents::same_file;
+use crate::storage::files::same_file;
 
 /// The skill agents load to learn the CLI: `skills/ducklocal` in this
 /// repository, compiled in so the app can install the copy that matches it.
@@ -279,7 +279,7 @@ fn powershell(script: &str, dir: Option<&str>) -> Result<String> {
 /// only while the command is not installed. Marks the offer as made.
 pub fn offer_once() -> bool {
     const SETTING: &str = "setup_offered";
-    if crate::workspace::history::get_setting(SETTING)
+    if crate::storage::history::get_setting(SETTING)
         .ok()
         .flatten()
         .is_some()
@@ -289,7 +289,7 @@ pub fn offer_once() -> bool {
     if matches!(command_status(), CommandStatus::Installed(_)) {
         return false;
     }
-    crate::workspace::history::set_setting(SETTING, "1").is_ok()
+    crate::storage::history::set_setting(SETTING, "1").is_ok()
 }
 
 // --- AI agents -------------------------------------------------------------

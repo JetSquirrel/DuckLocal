@@ -18,7 +18,7 @@ use gpui_kit::*;
 use crate::compute::query::QueryOutcome;
 use crate::compute::script::{Piece, PieceKind, ScriptOutcome, Step};
 use crate::context::catalog::schema::DatabaseInfo;
-use crate::workspace::history::HistoryEntry;
+use crate::storage::history::HistoryEntry;
 use crate::workspace::state::{AppState, QueryStats};
 
 /// What running a script produced, ready to hand back to the window.
@@ -69,17 +69,17 @@ pub(crate) fn execute_searching(search_path: Option<&str>, sql: &str) -> Execute
         }
         Err(e) => (0, None, false, Some(e.to_string())),
     };
-    crate::workspace::history::record(&HistoryEntry {
+    crate::storage::history::record(&HistoryEntry {
         id: 0,
         sql: sql.to_string(),
-        started_at: crate::workspace::history::now_timestamp(),
+        started_at: crate::storage::history::now_timestamp(),
         duration_ms,
         row_count,
         ok,
         error,
     })
     .ok();
-    let history = crate::workspace::history::recent(200).unwrap_or_default();
+    let history = crate::storage::history::recent(200).unwrap_or_default();
     // A plain read leaves the sidebar valid, so skip the reload instead of
     // paying for it on the way back from every query.
     let catalog =

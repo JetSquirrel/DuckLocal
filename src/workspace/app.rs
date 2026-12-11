@@ -130,7 +130,7 @@ impl DuckLocalApp {
         let open_state = state.clone();
         cx.spawn_in(window, async move |this, cx| {
             let (tabs, crashed, show_tour, result) = smol::unblock(move || {
-                crate::workspace::history::init().ok();
+                crate::storage::history::init().ok();
                 // Read whatever the open below does: a launch whose data fails
                 // to open still gets its tabs back, and still hears about a
                 // crash. Read here rather than in the workspace: this is the
@@ -821,7 +821,7 @@ mod tests {
         fn the_state_says_what_it_reaches_and_no_key(cx: &mut TestAppContext) {
             cx.executor().allow_parking();
             let _guard = crate::compute::db::connection_guard();
-            crate::workspace::history::with_test_history(|| {
+            crate::storage::history::with_test_history(|| {
                 crate::compute::db::open_memory().unwrap();
                 let opened = open_app(cx);
                 let app = &opened.1;
@@ -882,7 +882,7 @@ mod tests {
             // The run is real: its query and timers wake from other threads.
             cx.executor().allow_parking();
             let _guard = crate::compute::db::connection_guard();
-            crate::workspace::history::with_test_history(|| {
+            crate::storage::history::with_test_history(|| {
                 crate::compute::db::open_memory().unwrap();
                 let opened = open_app(cx);
                 let app = &opened.1;

@@ -217,9 +217,10 @@ mod tests {
 
     #[test]
     fn duckdb_bins_the_way_the_dashboard_does() {
-        let conn =
-            duckdb::Connection::open_in_memory_with_flags(crate::compute::db::config().unwrap())
-                .unwrap();
+        let conn = duckdb::Connection::open_in_memory_with_flags(
+            crate::storage::duckdb_file::config().unwrap(),
+        )
+        .unwrap();
         for statement in [
             "SELECT (i * 7 % 1000) / 3.0 AS x FROM range(5000) t(i)",
             "SELECT 0.001 * i AS x FROM range(17) t(i)",

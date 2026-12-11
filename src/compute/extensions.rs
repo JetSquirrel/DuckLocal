@@ -288,7 +288,7 @@ pub fn needs_loading(ext: &ExtensionInfo) -> bool {
 
 /// The extensions on the launch list: loaded on every new connection.
 pub fn at_launch() -> BTreeSet<String> {
-    crate::workspace::history::get_setting(AT_LAUNCH_SETTING)
+    crate::storage::history::get_setting(AT_LAUNCH_SETTING)
         .ok()
         .flatten()
         .and_then(|json| serde_json::from_str::<Vec<String>>(&json).ok())
@@ -300,7 +300,7 @@ pub fn at_launch() -> BTreeSet<String> {
 }
 
 fn save_at_launch(names: &BTreeSet<String>) -> Result<()> {
-    crate::workspace::history::set_setting(AT_LAUNCH_SETTING, &serde_json::to_string(names)?)
+    crate::storage::history::set_setting(AT_LAUNCH_SETTING, &serde_json::to_string(names)?)
 }
 
 /// Put `name` on the launch list, or take it off.
@@ -337,7 +337,7 @@ fn loaded_by_hand_of(conn: &Connection) -> Result<BTreeSet<String>> {
 /// Load everything on the launch list into `conn`, a connection just opened.
 /// Returns a line for each extension that would not load (removed, or built
 /// for another DuckDB), which stays on the list so that it loads again once
-/// reinstalled. Nothing is downloaded: [`crate::compute::db::config`] turns
+/// reinstalled. Nothing is downloaded: [`crate::storage::duckdb_file::config`] turns
 /// autoinstall off, and `LOAD` never installs.
 pub fn load_at_launch_of(conn: &Connection) -> Vec<String> {
     let mut problems = Vec::new();
@@ -514,9 +514,9 @@ mod tests {
     #[test]
     fn the_launch_list_keeps_only_extension_names() {
         let _guard = crate::compute::db::connection_guard();
-        crate::workspace::history::with_test_history(|| {
+        crate::storage::history::with_test_history(|| {
             assert!(at_launch().is_empty());
-            crate::workspace::history::set_setting(
+            crate::storage::history::set_setting(
                 AT_LAUNCH_SETTING,
                 r#"["mssql", "x; DROP TABLE t", "MSSQL", "gsheets"]"#,
             )
@@ -535,7 +535,7 @@ mod tests {
             assert!(set_at_launch("a b", true).is_err());
 
             // A value this build cannot read is no list, not a failure.
-            crate::workspace::history::set_setting(AT_LAUNCH_SETTING, "not json").unwrap();
+            crate::storage::history::set_setting(AT_LAUNCH_SETTING, "not json").unwrap();
             assert!(at_launch().is_empty());
         });
     }
@@ -543,11 +543,13 @@ mod tests {
     #[test]
     fn an_extension_that_will_not_load_is_named_and_kept_on_the_list() {
         let _guard = crate::compute::db::connection_guard();
-        crate::workspace::history::with_test_history(|| {
+        crate::storage::history::with_test_history(|| {
             set_at_launch("ducklocal_no_such_extension", true).unwrap();
             // As the window opens one: autoinstall off, so nothing downloads.
-            let conn = Connection::open_in_memory_with_flags(crate::compute::db::config().unwrap())
-                .unwrap();
+            let conn = Connection::open_in_memory_with_flags(
+                crate::storage::duckdb_file::config().unwrap(),
+            )
+            .unwrap();
             let problems = load_at_launch_of(&conn);
             assert_eq!(problems.len(), 1, "{problems:?}");
             assert!(
@@ -561,7 +563,7 @@ mod tests {
     #[test]
     fn builtin_and_core_extensions_never_join_the_launch_list() {
         let _guard = crate::compute::db::connection_guard();
-        crate::workspace::history::with_test_history(|| {
+        crate::storage::history::with_test_history(|| {
             let conn = mem();
             load_at_launch_of(&conn);
             apply_of(&conn, "parquet", ExtensionAction::Load).unwrap();

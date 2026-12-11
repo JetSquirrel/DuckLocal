@@ -63,16 +63,6 @@ const UNRANKED: [&str; 4] = [
 /// Crossings that exist today: (file under `src/`, module it reaches, why).
 const KNOWN: &[(&str, &str, &str)] = &[
     (
-        "compute/extensions.rs",
-        "workspace::history",
-        "settings live in the history store; they belong in a store below it",
-    ),
-    (
-        "i18n.rs",
-        "workspace::history",
-        "the language setting lives in the history store",
-    ),
-    (
         "context/semantic/mod.rs",
         "workspace::spec",
         "puts a dashboard's views in front of a compiled request",
@@ -173,7 +163,7 @@ const RAW: &[(&str, &str)] = &[
 ];
 
 /// The history store is a DuckDB file of its own, never the query connection.
-const OWN_STORE: [&str; 1] = ["workspace/history.rs"];
+const OWN_STORE: [&str; 1] = ["storage/history.rs"];
 
 fn rank(layer: &str) -> usize {
     LAYERS.iter().position(|l| *l == layer).unwrap()

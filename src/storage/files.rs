@@ -102,6 +102,21 @@ pub fn data_file_kind(path: &str) -> Option<&'static str> {
     }
 }
 
+/// Whether two paths name the same file. Compared as the file system
+/// resolves them, not as text: on Windows `E:\Proj.dash` and
+/// `E:\proj.dash` are one file, and so are a relative and an absolute
+/// spelling anywhere. A path that does not resolve (the file is gone) falls
+/// back to its text.
+pub fn same_file(a: &std::path::Path, b: &std::path::Path) -> bool {
+    if a == b {
+        return true;
+    }
+    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

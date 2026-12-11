@@ -391,8 +391,10 @@ mod paint {
 #[test]
 #[ignore = "run separately to avoid competing with other probes"]
 fn wide_profile_in_memory() {
-    let conn = duckdb::Connection::open_in_memory_with_flags(crate::compute::db::config().unwrap())
-        .unwrap();
+    let conn = duckdb::Connection::open_in_memory_with_flags(
+        crate::storage::duckdb_file::config().unwrap(),
+    )
+    .unwrap();
     conn.execute_batch(include_str!("../scripts/bench-wide-profile.sql"))
         .unwrap();
     let columns = crate::compute::profile::describe(&conn, "wide").unwrap();

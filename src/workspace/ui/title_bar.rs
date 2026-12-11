@@ -81,7 +81,7 @@ impl TitleBarView {
             Language::Zh => Language::En,
             Language::En => Language::Zh,
         };
-        crate::i18n::set_language(next);
+        crate::storage::history::save_language(next);
         crate::workspace::ui::set_menus(cx);
         cx.refresh_windows();
     }

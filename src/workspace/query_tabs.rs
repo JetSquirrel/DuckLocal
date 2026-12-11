@@ -46,9 +46,9 @@ pub fn from_json(json: &str) -> QueryTabs {
 /// Write the open query tabs, replacing what was there.
 pub fn remember(tabs: &QueryTabs, revision: &std::sync::atomic::AtomicU64, ticket: u64) {
     let json = to_json(tabs);
-    if let Err(error) = crate::workspace::history::with_connection(|conn| {
+    if let Err(error) = crate::storage::history::with_connection(|conn| {
         if revision.load(std::sync::atomic::Ordering::SeqCst) == ticket {
-            crate::workspace::history::set_setting_of(conn, SETTING, &json)?;
+            crate::storage::history::set_setting_of(conn, SETTING, &json)?;
         }
         Ok(())
     }) {
@@ -58,7 +58,7 @@ pub fn remember(tabs: &QueryTabs, revision: &std::sync::atomic::AtomicU64, ticke
 
 /// The query tabs to reopen at launch.
 pub fn restore() -> QueryTabs {
-    match crate::workspace::history::get_setting(SETTING) {
+    match crate::storage::history::get_setting(SETTING) {
         Ok(Some(json)) => from_json(&json),
         Ok(None) => QueryTabs::default(),
         Err(error) => {
@@ -75,7 +75,7 @@ mod tests {
     #[test]
     fn an_older_write_cannot_replace_the_final_snapshot() {
         let _guard = crate::compute::db::connection_guard();
-        crate::workspace::history::with_test_history(|| {
+        crate::storage::history::with_test_history(|| {
             let revision = std::sync::atomic::AtomicU64::new(2);
             let last = QueryTabs {
                 tabs: vec![QueryTabState {

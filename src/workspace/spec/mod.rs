@@ -540,7 +540,7 @@ pub(crate) fn validate_query_sql(sql: &str) -> Result<(), String> {
     if matches!(leading.as_str(), "pivot" | "unpivot") {
         return Ok(());
     }
-    let parser = crate::compute::db::config()
+    let parser = crate::storage::duckdb_file::config()
         .and_then(duckdb::Connection::open_in_memory_with_flags)
         .map_err(|e| e.to_string())?;
     let refused: bool = parser

@@ -31,25 +31,10 @@ pub struct RecentDocument {
     pub title: String,
 }
 
-/// Whether two paths name the same file. Compared as the file system
-/// resolves them, not as text: on Windows `E:\Proj.dash` and
-/// `E:\proj.dash` are one file, and so are a relative and an absolute
-/// spelling anywhere. A path that does not resolve (the file is gone) falls
-/// back to its text.
-pub fn same_file(a: &Path, b: &Path) -> bool {
-    if a == b {
-        return true;
-    }
-    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
-        (Ok(a), Ok(b)) => a == b,
-        _ => false,
-    }
-}
-
 /// Move `document` to the front, dropping any older entry for the same file.
 fn upsert(documents: &mut Vec<RecentDocument>, document: RecentDocument) {
     let path = Path::new(&document.path);
-    documents.retain(|d| !same_file(Path::new(&d.path), path));
+    documents.retain(|d| !crate::storage::files::same_file(Path::new(&d.path), path));
     documents.insert(0, document);
     documents.truncate(MAX);
 }
@@ -72,7 +57,7 @@ pub fn add(path: &Path, kind: RecentKind, title: &str) {
 /// The list, most recent first. A value this build cannot read is an empty
 /// list rather than a sidebar that fails: recents are a convenience.
 pub fn list() -> Vec<RecentDocument> {
-    let documents = match crate::workspace::history::get_setting(SETTING) {
+    let documents = match crate::storage::history::get_setting(SETTING) {
         Ok(Some(json)) => parse(&json),
         _ => Vec::new(),
     };
@@ -85,7 +70,10 @@ fn normalize(documents: Vec<RecentDocument>) -> Vec<RecentDocument> {
     let mut kept: Vec<RecentDocument> = Vec::with_capacity(documents.len().min(MAX));
     for document in documents {
         let path = Path::new(&document.path);
-        if !kept.iter().any(|k| same_file(Path::new(&k.path), path)) {
+        if !kept
+            .iter()
+            .any(|k| crate::storage::files::same_file(Path::new(&k.path), path))
+        {
             kept.push(document);
             if kept.len() == MAX {
                 break;
@@ -109,19 +97,17 @@ fn parse(json: &str) -> Vec<RecentDocument> {
 /// Drop one path — the document is gone, so offering it would be a broken
 /// promise.
 pub fn remove(path: &str) {
-    update(|documents| documents.retain(|d| !same_file(Path::new(&d.path), Path::new(path))));
+    update(|documents| {
+        documents.retain(|d| !crate::storage::files::same_file(Path::new(&d.path), Path::new(path)))
+    });
 }
 
 fn update(change: impl FnOnce(&mut Vec<RecentDocument>)) {
-    if let Err(error) = crate::workspace::history::with_connection(|conn| {
-        let mut documents = crate::workspace::history::get_setting_of(conn, SETTING)?
+    if let Err(error) = crate::storage::history::with_connection(|conn| {
+        let mut documents = crate::storage::history::get_setting_of(conn, SETTING)?
             .map_or_else(Vec::new, |json| normalize(parse(&json)));
         change(&mut documents);
-        crate::workspace::history::set_setting_of(
-            conn,
-            SETTING,
-            &serde_json::to_string(&documents)?,
-        )
+        crate::storage::history::set_setting_of(conn, SETTING, &serde_json::to_string(&documents)?)
     }) {
         tracing::warn!("Could not update recent documents: {error}");
     }
@@ -142,15 +128,12 @@ mod tests {
     #[test]
     fn concurrent_opens_and_an_oversized_legacy_list() {
         let _guard = crate::compute::db::connection_guard();
-        crate::workspace::history::with_test_history(|| {
+        crate::storage::history::with_test_history(|| {
             let legacy: Vec<_> = (0..MAX + 5)
                 .map(|i| document(&format!("/old-{i}")))
                 .collect();
-            crate::workspace::history::set_setting(
-                SETTING,
-                &serde_json::to_string(&legacy).unwrap(),
-            )
-            .unwrap();
+            crate::storage::history::set_setting(SETTING, &serde_json::to_string(&legacy).unwrap())
+                .unwrap();
             assert_eq!(list().len(), MAX);
             std::thread::scope(|scope| {
                 for name in ["one.dash", "two.sql"] {
@@ -183,7 +166,10 @@ mod tests {
         upsert(&mut documents, document(&detour.to_string_lossy()));
         assert_eq!(documents.len(), 1);
         assert_eq!(documents[0].path, detour.to_string_lossy());
-        assert!(!same_file(&file, &dir.join("other.dash")));
+        assert!(!crate::storage::files::same_file(
+            &file,
+            &dir.join("other.dash")
+        ));
         std::fs::remove_dir_all(&dir).ok();
     }
 
