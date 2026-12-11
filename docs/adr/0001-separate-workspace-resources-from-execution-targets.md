@@ -78,16 +78,18 @@ The source is arranged in the four layers this ADR describes. Each layer uses on
 
 | Layer | Folder | Holds |
 |---|---|---|
-| Workspace | `src/workspace` | the window (`ui`), notebooks, dashboards (`spec`), the CLI, projects, the agent channel (`remote`, `handoff`), history and settings |
-| Context | `src/context` | `semantic` (the Ossie model) and `catalog`: schemas, what the connection reaches, what a statement reads (`lineage`). Intent has no code yet; it lives in notebooks' Markdown and in the project manifest |
-| Compute | `src/compute` | the DuckDB connection (`db`), statements (`query`, `script`, `parse`), `--restricted` limits, extensions, profiles and overviews |
-| Storage | `src/storage` | data files and their formats (`files`, `sources`), S3 objects, database file headers (`duckdb_file`) |
+| Workspace | `src/workspace` | the window (`ui`), notebooks, dashboards (`spec`), the CLI, projects, the agent channel (`remote`, `handoff`), the models the window finds beside its dashboards (`semantic`) |
+| Context | `src/context` | `semantic` (the Ossie model and its compiler) and `catalog`: how far what the connection reaches is, what a statement reads (`lineage`). Intent has no code yet; it lives in notebooks' Markdown and in the project manifest |
+| Compute | `src/compute` | every DuckDB connection: the window's (`db`), a command's (`engine`), the parser's (`parse`); statements (`query`, `script`), the connection's own catalog (`catalog`), attached databases (`databases`), `--restricted` limits, extensions, profiles and overviews, and where a query ran (`execution`) |
+| Storage | `src/storage` | data files and their formats (`files`, `sources`), S3 objects, database file headers and the config a connection opens with (`duckdb_file`), the app's own store of history and settings (`history`) |
 
-`tests/layers.rs` enforces the rule. The crossings that exist today are listed there, each with its reason, and the list can only shrink:
+`tests/layers.rs` enforces three rules, each with a list that can only shrink:
 
-- settings live in the history store, which sits in the workspace layer, yet `i18n` and `extensions` use them;
-- `ducklocal metrics query` runs and writes its result with the CLI's `execute` and `write_result`;
-- the semantic module checks dashboards against the model with the dashboard parser, and finds the model through the project manifest.
+- **No layer uses one above it.** No crossing is left.
+- **Only compute holds a DuckDB connection.** The window asks compute by name, and a command runs on a `compute::engine::Engine`, which never hands its connection out. One file outside compute names `duckdb::`: `storage/duckdb_file.rs`, for the config a connection opens with and the library's version; it opens no connection.
+- **Only compute says where a query ran.** A result's `execution` comes from the target that ran it, never from the code showing it.
+
+A target is reached in two places: `Engine::open_on` for a command, and `compute::db::target` for the window. Both match on `Target`, so a new variant does not compile until each says how to reach it, and what it reports comes from `Target::execution`.
 
 Execution providers (phase B) belong in `src/compute`, and dataset bindings (phase D) belong in `src/context/catalog`.
 
@@ -97,11 +99,12 @@ Each phase ships on its own and is useful without the ones after it.
 
 - **A: Name the execution location.** Done.
   - `compute::execution` is the one place that says where a query ran: `{"target": "local", "engine": "duckdb", "version": …}`.
-  - Whatever runs the query sets it (`ScriptOutcome`, `CliResult`, the CLI notebook run beside its connection), and the results panel, the run record and `open --state` take it from there. A notebook cell's cached result has none, because the cache keeps rows only.
+  - Whatever runs the query sets it (`ScriptOutcome`, `CliResult`, the CLI notebook run from its engine), and the results panel, the run record and `open --state` take it from there. A notebook cell's cached result has none, because the cache keeps rows only.
   - The record appears in run-record entries, in results in `open --state`, and in `ducklocal query`'s JSON.
   - Where `reach` is `remote`, the results panel says "Data: S3 · Compute: this machine". Its tooltip notes that an attached remote database may run part of the query itself.
   - No new dependencies. This only makes the existing model explicit.
 - **B: Provider interface and an experimental Athena provider.**
+  - A provider is a new `Target` variant. `Engine::open_on` and `compute::db::target` are where it is reached.
   - Add a small `ExecutionProvider` trait: capabilities, run, cancel, stats.
   - Athena is its first implementation, behind a cargo feature and an "experimental" label for as long as Athena DuckDB is in preview.
   - A mock provider in tests covers the interface without an AWS account.

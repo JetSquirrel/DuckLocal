@@ -284,8 +284,8 @@ pub fn run_of(conn: &Connection, script: &str) -> ScriptOutcome {
     ScriptOutcome {
         steps,
         search_path: search_path_of(conn),
-        // `conn` is the embedded DuckDB.
-        execution: crate::compute::execution::Execution::local(),
+        // `conn` is the window's.
+        execution: crate::compute::db::target().execution(),
     }
 }
 

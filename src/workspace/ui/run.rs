@@ -95,8 +95,8 @@ pub(crate) fn execute_searching(search_path: Option<&str>, sql: &str) -> Execute
             outcome: Some(Err(e)),
         }]),
         search_path: None,
-        // It was to run on the embedded DuckDB, and failed there.
-        execution: crate::compute::execution::Execution::local(),
+        // It was to run on the window's connection, and failed there.
+        execution: crate::compute::db::target().execution(),
     });
     Executed {
         script,

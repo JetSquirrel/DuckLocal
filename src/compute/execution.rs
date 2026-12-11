@@ -2,6 +2,13 @@
 //! DuckDB on this machine; remote targets join as variants of [`Target`]
 //! (`docs/adr/0001-separate-workspace-resources-from-execution-targets.md`).
 //!
+//! A target is chosen in two places and nowhere else: a command's
+//! [`crate::compute::engine::Engine::open_on`], and the window's connection
+//! ([`crate::compute::db::target`]). Each matches on [`Target`], so a new
+//! variant does not compile until both say how to reach it. What a result
+//! reports ([`Execution`]) comes from the target that ran it, through
+//! [`Target::execution`]; nothing outside compute says it (`tests/layers.rs`).
+//!
 //! Where the data is stored is the catalog's to say
 //! (`context::catalog::connections::reach`). The two are reported side by
 //! side, because remote data computed here and local data computed remotely
@@ -30,14 +37,24 @@ pub(crate) struct Execution {
     pub version: &'static str,
 }
 
-impl Execution {
-    /// The embedded DuckDB, at the version linked into this build.
-    pub(crate) fn local() -> Self {
-        Self {
-            target: Target::Local,
-            engine: "duckdb",
-            version: crate::storage::duckdb_file::library_version(),
+impl Target {
+    /// How a query run on this target is reported.
+    pub(crate) fn execution(self) -> Execution {
+        match self {
+            // The embedded DuckDB, at the version linked into this build.
+            Target::Local => Execution {
+                target: Target::Local,
+                engine: "duckdb",
+                version: crate::storage::duckdb_file::library_version(),
+            },
         }
+    }
+}
+
+impl Execution {
+    /// The embedded DuckDB's: [`Target::Local`]'s.
+    pub(crate) fn local() -> Self {
+        Target::Local.execution()
     }
 
     pub(crate) fn describe(&self) -> Value {
