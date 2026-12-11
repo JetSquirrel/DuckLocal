@@ -4,8 +4,8 @@
 //! functions, tested as such.
 
 use super::model::{ColumnRef, TableRef};
+use crate::compute::catalog::{NodeKind, TableInfo};
 use crate::compute::script::SearchPath;
-use crate::context::catalog::schema::{NodeKind, TableInfo};
 use crate::workspace::ui::completion::{identifier_insert, relative_table_name};
 
 /// Quoted table path for generated SQL, as short as `path` allows: after
@@ -109,8 +109,8 @@ mod tests {
         alter_column_type_sql, drop_relation_sql, select_column_sql, select_columns_sql,
         select_s3_file_sql, select_star_sql, table_info_text,
     };
+    use crate::compute::catalog::{ColumnInfo, NodeKind, TableInfo};
     use crate::compute::script::SearchPath;
-    use crate::context::catalog::schema::{ColumnInfo, NodeKind, TableInfo};
     use crate::workspace::ui::sidebar::model::{ColumnRef, TableRef};
 
     fn table_ref(name: &str, is_view: bool) -> TableRef {

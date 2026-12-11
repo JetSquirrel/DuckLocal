@@ -1120,12 +1120,7 @@ impl ResultsPanel {
         let request = self.chart_request;
         self.grouped = Grouped::Loading;
         cx.spawn(async move |this, cx| {
-            let result = smol::unblock(move || {
-                crate::compute::db::with_connection(|conn| {
-                    crate::compute::query::run_of(conn, &sql)
-                })
-            })
-            .await;
+            let result = smol::unblock(move || crate::compute::query::run(&sql)).await;
             this.update(cx, |this, cx| {
                 if this.chart_request != request {
                     return;
@@ -1156,12 +1151,7 @@ impl ResultsPanel {
         };
         let request = self.chart_request;
         cx.spawn(async move |this, cx| {
-            let result = smol::unblock(move || {
-                crate::compute::db::with_connection(|conn| {
-                    crate::compute::query::run_of(conn, &full_sql)
-                })
-            })
-            .await;
+            let result = smol::unblock(move || crate::compute::query::run(&full_sql)).await;
             this.update(cx, |this, cx| {
                 if this.chart_request != request {
                     return;

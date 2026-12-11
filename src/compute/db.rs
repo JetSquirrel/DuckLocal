@@ -400,6 +400,65 @@ pub(crate) fn registered_relation(
     ).optional()?)
 }
 
+/// [`unsaved_objects_of`] on the window's connection.
+pub fn unsaved_objects() -> Result<usize> {
+    with_connection(unsaved_objects_of)
+}
+
+/// Rows in the view the file registered as `view_name` is read through,
+/// unless `known` already says (the view must still be there either way).
+pub(crate) fn registered_row_count(view_name: &str, known: Option<i64>) -> Result<i64> {
+    with_connection(|conn| {
+        let (_, database) = registered_relation(conn, view_name)?
+            .ok_or_else(|| anyhow::anyhow!("Registered relation is unavailable"))?;
+        if let Some(count) = known {
+            return Ok(count);
+        }
+        let view = format!(
+            "{}.main.{}",
+            crate::sql::ident(&database),
+            crate::sql::ident(view_name)
+        );
+        Ok(conn.query_row(&format!("SELECT count(*) FROM {view}"), [], |r| r.get(0))?)
+    })
+}
+
+/// Run `sql`, which returns nothing, on the window's connection: the
+/// sidebar's DROP and ALTER.
+pub fn execute(sql: &str) -> Result<()> {
+    with_connection(|conn| Ok(conn.execute_batch(sql)?))
+}
+
+/// Take the file registered as `view_name` (history id `file_id`) out of
+/// the window's connection and out of the list reopened at launch, under one
+/// hold of the connection.
+pub fn forget_file(view_name: &str, file_id: i64) -> Result<()> {
+    with_connection(|conn| {
+        drop_registered_relation(conn, view_name)?;
+        crate::storage::history::remove_attached_file(file_id)
+    })
+}
+
+/// Give the window's connection the S3 credentials in `config`, as the
+/// secret every `s3://` read uses.
+pub fn set_s3_secret(config: &crate::storage::s3::S3Config) -> Result<()> {
+    use crate::sql::literal;
+    with_connection(|conn| {
+        conn.execute_batch(&format!(
+            "INSTALL httpfs; LOAD httpfs;
+             CREATE OR REPLACE SECRET ducklocal_s3 (
+                 TYPE s3, PROVIDER config,
+                 KEY_ID {}, SECRET {}, REGION {}, ENDPOINT {}
+             )",
+            literal(&config.key_id),
+            literal(&config.secret),
+            literal(&config.region),
+            literal(&config.endpoint),
+        ))
+        .map_err(Into::into)
+    })
+}
+
 pub(crate) fn drop_registered_relation(conn: &Connection, name: &str) -> Result<()> {
     let tx = conn.unchecked_transaction()?;
     if let Some((kind, database)) = registered_relation(&tx, name)? {

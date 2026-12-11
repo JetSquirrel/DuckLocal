@@ -609,6 +609,16 @@ pub fn run(sql: &str) -> Result<QueryOutcome> {
     crate::compute::db::with_connection(|conn| run_of(conn, sql))
 }
 
+/// [`explain_of`] on the window's connection.
+pub fn explain(sql: &str) -> Result<(Vec<String>, u128)> {
+    crate::compute::db::with_connection(|conn| explain_of(conn, sql))
+}
+
+/// [`profile_of`] on the window's connection.
+pub fn profile(sql: &str) -> Result<QueryProfile> {
+    crate::compute::db::with_connection(|conn| profile_of(conn, sql))
+}
+
 /// `run`, with relative file paths looked up in `search_path` as well — a
 /// dashboard's folder. The connection is the one every tab shares, so the
 /// setting it had is put back before the lock is let go, whatever the query

@@ -1,4 +1,7 @@
-//! Catalog introspection for the schema sidebar (blocking; call via `smol::unblock`).
+//! What the connection holds, as DuckDB's own catalog says: the databases,
+//! their tables and views, and their columns. Blocking; call via
+//! `smol::unblock`. What it means (how far a database reaches, what a
+//! statement reads) is `context::catalog`'s.
 
 use std::collections::HashMap;
 
@@ -36,6 +39,39 @@ pub struct DatabaseInfo {
     pub kind: String,
     pub read_only: bool,
     pub tables: Vec<TableInfo>,
+}
+
+/// A database the window's connection has attached.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Database {
+    pub name: String,
+    /// `duckdb`, or the extension type an attach named.
+    pub kind: String,
+    pub path: Option<String>,
+    pub read_only: bool,
+}
+
+/// The attached databases, without touching any of them.
+pub(crate) fn databases_of(conn: &Connection) -> Result<Vec<Database>> {
+    let mut statement = conn.prepare(
+        "SELECT database_name, type, path, readonly FROM duckdb_databases()
+         WHERE NOT internal ORDER BY database_oid",
+    )?;
+    let rows = statement.query_map([], |row| {
+        Ok(Database {
+            name: row.get(0)?,
+            kind: row.get::<_, Option<String>>(1)?.unwrap_or_default(),
+            path: row.get(2)?,
+            read_only: row.get::<_, Option<bool>>(3)?.unwrap_or(false),
+        })
+    })?;
+    Ok(rows.collect::<Result<_, _>>()?)
+}
+
+/// [`databases_of`] on the window's connection, unless a query holds it:
+/// `None` then, for a caller on the window's thread that must not wait.
+pub(crate) fn databases_now() -> Option<Vec<Database>> {
+    crate::compute::db::try_with_connection(databases_of).and_then(Result::ok)
 }
 
 pub fn load_catalog() -> Result<Vec<DatabaseInfo>> {

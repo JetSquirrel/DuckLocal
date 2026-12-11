@@ -211,24 +211,8 @@ impl TitleBarView {
             secret: secret.clone(),
         };
         cx.spawn_in(window, async move |this, cx| {
-            let result = smol::unblock(move || {
-                use crate::sql::literal;
-                crate::compute::db::with_connection(|conn| {
-                    conn.execute_batch(&format!(
-                        "INSTALL httpfs; LOAD httpfs;
-                         CREATE OR REPLACE SECRET ducklocal_s3 (
-                             TYPE s3, PROVIDER config,
-                             KEY_ID {}, SECRET {}, REGION {}, ENDPOINT {}
-                         )",
-                        literal(&key_id),
-                        literal(&secret),
-                        literal(&region),
-                        literal(&endpoint),
-                    ))
-                    .map_err(Into::into)
-                })
-            })
-            .await;
+            let secret = config.clone();
+            let result = smol::unblock(move || crate::compute::db::set_s3_secret(&secret)).await;
 
             this.update_in(cx, move |_, window, cx| match result {
                 Ok(()) => {

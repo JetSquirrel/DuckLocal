@@ -594,7 +594,7 @@ fn database_relations(connection: &duckdb::Connection) -> Result<Vec<Relation>, 
     let current: String = connection
         .query_row("SELECT current_database()", [], |row| row.get(0))
         .map_err(|e| CliError::failure("database", e))?;
-    let catalog = crate::context::catalog::schema::load_catalog_of(connection)
+    let catalog = crate::compute::catalog::load_catalog_of(connection)
         .map_err(|e| CliError::failure("database", format!("{e:#}")))?;
     Ok(catalog
         .into_iter()
@@ -611,8 +611,8 @@ fn database_relations(connection: &duckdb::Connection) -> Result<Vec<Relation>, 
             Relation {
                 name: parts.join("."),
                 kind: match table.kind {
-                    crate::context::catalog::schema::NodeKind::Table => "table",
-                    crate::context::catalog::schema::NodeKind::View => "view",
+                    crate::compute::catalog::NodeKind::Table => "table",
+                    crate::compute::catalog::NodeKind::View => "view",
                 },
                 from: parts
                     .iter()

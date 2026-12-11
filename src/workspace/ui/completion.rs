@@ -14,7 +14,7 @@ use lsp_types::{
     TextEdit,
 };
 
-use crate::context::catalog::schema::DatabaseInfo;
+use crate::compute::catalog::DatabaseInfo;
 use crate::workspace::state::AppState;
 
 /// Catalog names share the menu with the static lists; per-group floors keep
@@ -502,7 +502,7 @@ mod tests {
     use super::{
         collect_candidates, identifier_insert, CandidateSource, MAX_CATALOG_ITEMS, MAX_ITEMS,
     };
-    use crate::context::catalog::schema::{ColumnInfo, DatabaseInfo, NodeKind, TableInfo};
+    use crate::compute::catalog::{ColumnInfo, DatabaseInfo, NodeKind, TableInfo};
 
     fn catalog(table_count: usize) -> Vec<DatabaseInfo> {
         Vec::from([DatabaseInfo {

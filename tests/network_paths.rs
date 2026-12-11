@@ -30,7 +30,7 @@ const KNOWN: &[(&str, &str)] = &[
     ("src/workspace/ui/tiles.rs", "ureq::"),
     // S3 browsing, and the httpfs download that enabling S3 starts.
     ("src/storage/s3.rs", "ureq::"),
-    ("src/workspace/ui/title_bar.rs", "INSTALL "),
+    ("src/compute/db.rs", "INSTALL "),
     // The Extensions tab.
     ("src/compute/extensions.rs", "INSTALL "),
     ("src/compute/extensions.rs", "UPDATE EXTENSIONS"),
