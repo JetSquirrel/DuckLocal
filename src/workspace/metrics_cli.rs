@@ -13,7 +13,8 @@ use sha2::{Digest, Sha256};
 
 use crate::args::{parse_args, Arg, CliError, FlagSpec, Format};
 use crate::context::semantic::compile::{self, Order, Request};
-use crate::context::semantic::{ast, expand_views, model, model_report, vocabulary, Refusal};
+use crate::context::semantic::{ast, model, model_report, vocabulary, Refusal};
+use crate::workspace::spec::source::expand_views;
 
 pub(crate) const HELP: &str = "\
 Usage: ducklocal metrics [MODEL]

@@ -321,24 +321,19 @@ impl ColumnOverviewPanel {
         cx.notify();
         let read = relation.clone();
         cx.spawn(async move |this, cx| {
-            let loaded = smol::unblock(move || {
-                crate::compute::db::with_connection(|conn| {
-                    let stamp = crate::compute::overview_cache::stamp_of(conn, &read);
-                    if let Some(cached) = crate::compute::overview_cache::lookup(&read, &stamp) {
-                        return Ok((stamp, cached.shell, cached.columns, Some(cached.since)));
-                    }
-                    let shell = Arc::new(crate::compute::overview::shell_of(conn, &read, &cancel)?);
-                    crate::compute::overview_cache::store_shell(&read, &stamp, shell.clone());
-                    Ok((stamp, shell, Default::default(), None))
-                })
-            })
-            .await;
+            let loaded =
+                smol::unblock(move || crate::compute::overview_cache::open(&read, &cancel)).await;
             this.update(cx, |this, cx| {
                 if this.request != request {
                     return;
                 }
                 this.state = match loaded {
-                    Ok((stamp, shell, columns, since)) => {
+                    Ok(crate::compute::overview_cache::Opened {
+                        stamp,
+                        shell,
+                        columns,
+                        since,
+                    }) => {
                         let mut plan = Plan::new(shell.columns.len());
                         for (ix, (name, _)) in shell.columns.iter().enumerate() {
                             if let Some(column) = columns.get(name) {
@@ -466,17 +461,9 @@ impl ColumnOverviewPanel {
         let request = self.request;
         cx.spawn(async move |this, cx| {
             let outcome = smol::unblock(move || {
-                let read = crate::compute::db::with_connection(|conn| {
-                    // Under the same lock as the profile, so nothing can
-                    // write between the check and the scan.
-                    if crate::compute::overview_cache::stamp_of(conn, &relation) != stamp {
-                        return Ok(None);
-                    }
-                    crate::compute::overview::profile_columns(
-                        conn, &relation, &wanted, row_count, &cancel,
-                    )
-                    .map(Some)
-                });
+                let read = crate::compute::overview_cache::profile_if_current(
+                    &relation, &stamp, &wanted, row_count, &cancel,
+                );
                 match read {
                     Ok(Some(columns)) => Outcome::Profiled(columns),
                     Ok(None) => Outcome::Stale,
@@ -532,10 +519,7 @@ impl ColumnOverviewPanel {
         self.request += 1;
         self.state = State::Ready(Box::new(Lazy {
             relation: relation.to_string(),
-            stamp: crate::compute::overview_cache::stamp_of(
-                &duckdb::Connection::open_in_memory().expect("in-memory database"),
-                relation,
-            ),
+            stamp: crate::compute::overview_cache::stamp_alone(relation),
             shell: Arc::new(shell),
             plan,
             cached_since: Some(SystemTime::now()),

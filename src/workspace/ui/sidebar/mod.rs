@@ -41,10 +41,10 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 
-use crate::context::semantic::browse::ModelEntry;
 use crate::i18n::{tr, trf, Language};
 use crate::storage::history::HistoryEntry;
 use crate::workspace::recents::{RecentDocument, RecentKind};
+use crate::workspace::semantic::ModelEntry;
 use crate::workspace::state::{
     format_rows, AppState, AttachedFilesChanged, CatalogChanged, ConnectionChanged, HistoryChanged,
     RecentsChanged, S3ConfigChanged,
@@ -282,9 +282,7 @@ impl Sidebar {
             return;
         }
         let discovery =
-            cx.background_spawn(
-                async move { crate::context::semantic::browse::discover(&dashboards) },
-            );
+            cx.background_spawn(async move { crate::workspace::semantic::discover(&dashboards) });
         cx.spawn(async move |this, cx| {
             let models = discovery.await;
             this.update(cx, |this, cx| {
@@ -322,7 +320,7 @@ impl Sidebar {
             })
             .flatten();
         let compiling = cx.background_spawn(async move {
-            crate::context::semantic::browse::metric_sql(
+            crate::workspace::semantic::metric_sql(
                 &metric.model,
                 metric.views.as_deref(),
                 &metric.name,

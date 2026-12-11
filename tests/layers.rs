@@ -31,7 +31,10 @@
 //! A second rule keeps the DuckDB connection inside compute. A file outside
 //! it that names `duckdb::` or borrows the connection (`db::with_connection`)
 //! runs its SQL on this machine whatever execution target a run chose
-//! (`docs/adr/0001-*`). Those files are listed in `RAW` the same way.
+//! (`docs/adr/0001-*`). Those files are listed in `RAW` the same way. The
+//! rest ask compute by name: the window through functions on its shared
+//! connection, a command through its `compute::engine::Engine`, which never
+//! hands the connection out.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -61,106 +64,14 @@ const UNRANKED: [&str; 4] = [
 ];
 
 /// Crossings that exist today: (file under `src/`, module it reaches, why).
-const KNOWN: &[(&str, &str, &str)] = &[
-    (
-        "context/semantic/mod.rs",
-        "workspace::spec",
-        "puts a dashboard's views in front of a compiled request",
-    ),
-    (
-        "context/semantic/browse.rs",
-        "workspace::spec",
-        "reads the dashboards that use the model",
-    ),
-    (
-        "context/semantic/browse.rs",
-        "workspace::project",
-        "finds the model through the project manifest",
-    ),
-];
+const KNOWN: &[(&str, &str, &str)] = &[];
 
 /// Files outside compute that hold the DuckDB connection today, and what
 /// for. Code under `#[cfg(test)]` is not counted: a test may open a database.
-const RAW: &[(&str, &str)] = &[
-    (
-        "context/catalog/connections.rs",
-        "lists the attached databases from the connection",
-    ),
-    (
-        "context/catalog/schema.rs",
-        "reads the catalog from the connection",
-    ),
-    (
-        "context/catalog/lineage.rs",
-        "expands globs and parses statements on a scratch connection",
-    ),
-    (
-        "context/semantic/ast.rs",
-        "parses SQL on a connection of its own",
-    ),
-    (
-        "storage/duckdb_file.rs",
-        "asks the linked library for its version",
-    ),
-    (
-        "workspace/app.rs",
-        "lists the attached databases for the window",
-    ),
-    ("workspace/cli.rs", "the CLI opens its own connection"),
-    (
-        "workspace/schema_cli.rs",
-        "`ducklocal schema` describes relations on the CLI's connection",
-    ),
-    (
-        "workspace/notebook/cli.rs",
-        "runs a notebook's cells on the CLI's connection",
-    ),
-    (
-        "workspace/notebook/cache.rs",
-        "writes and reads cached results as Parquet on a scratch connection",
-    ),
-    (
-        "workspace/spec/mod.rs",
-        "checks a dashboard's SQL on a scratch connection",
-    ),
-    (
-        "workspace/state.rs",
-        "attaches, detaches and saves databases",
-    ),
-    (
-        "workspace/ui/column_overview.rs",
-        "profiles a relation under the connection's lock",
-    ),
-    (
-        "workspace/ui/mod.rs",
-        "reads the search path after the catalog changes",
-    ),
-    (
-        "workspace/ui/results.rs",
-        "runs the grouped and chart queries",
-    ),
-    ("workspace/ui/run.rs", "notes the extensions a run loaded"),
-    (
-        "workspace/ui/scroll_bench.rs",
-        "the scroll benchmark fills a scratch database",
-    ),
-    (
-        "workspace/ui/sidebar/actions.rs",
-        "runs the sidebar's statements (USE, DROP, …)",
-    ),
-    (
-        "workspace/ui/sidebar/extensions.rs",
-        "lists and loads extensions",
-    ),
-    (
-        "workspace/ui/title_bar.rs",
-        "creates the session's S3 secret",
-    ),
-    (
-        "workspace/ui/workspace.rs",
-        "explains and profiles a statement",
-    ),
-];
+const RAW: &[(&str, &str)] = &[(
+    "storage/duckdb_file.rs",
+    "the file format every connection opens with, and the linked library's version; it opens none",
+)];
 
 /// The history store is a DuckDB file of its own, never the query connection.
 const OWN_STORE: [&str; 1] = ["storage/history.rs"];

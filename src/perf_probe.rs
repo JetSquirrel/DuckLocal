@@ -193,7 +193,7 @@ fn perf_c_catalog() {
         }
     });
     let catalog = probe("C1 load_catalog_of", || {
-        crate::context::catalog::schema::load_catalog_of(&conn).unwrap()
+        crate::compute::catalog::load_catalog_of(&conn).unwrap()
     });
     let tables: usize = catalog.iter().map(|d| d.tables.len()).sum();
     let cols: usize = catalog
@@ -234,7 +234,7 @@ fn perf_e_completion_candidates() {
         ))
         .unwrap();
     }
-    let catalog = crate::context::catalog::schema::load_catalog_of(&conn).unwrap();
+    let catalog = crate::compute::catalog::load_catalog_of(&conn).unwrap();
     let n = probe("E1 completion candidates per keystroke", || {
         crate::workspace::ui::completion::collect_candidates(&catalog, "t1").len()
     });

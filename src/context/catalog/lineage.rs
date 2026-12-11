@@ -134,17 +134,7 @@ fn is_glob(reference: &str) -> bool {
 
 /// A glob's identity: how many files, how much, and the latest change.
 fn glob_fingerprint(pattern: &str) -> Value {
-    let files: Vec<String> = duckdb::Connection::open_in_memory()
-        .and_then(|conn| {
-            let mut statement = conn.prepare("SELECT file FROM glob(?) ORDER BY file LIMIT ?")?;
-            let rows = statement
-                .query_map(duckdb::params![pattern, MAX_GLOB_FILES as i64], |row| {
-                    row.get(0)
-                })?
-                .collect();
-            rows
-        })
-        .unwrap_or_default();
+    let files = crate::compute::parse::glob(pattern, MAX_GLOB_FILES);
     let mut size = 0u64;
     let mut latest = None;
     for file in &files {
@@ -224,12 +214,7 @@ pub(crate) struct Reads {
 /// Every file and table a SELECT reads, by DuckDB's parser. `None` for a
 /// statement the parser will not serialize: only a SELECT serializes.
 pub(crate) fn reads_of(sql: &str) -> Option<Reads> {
-    let conn = duckdb::Connection::open_in_memory().ok()?;
-    let text: String = conn
-        .query_row("SELECT json_serialize_sql(?::VARCHAR)", [sql], |row| {
-            row.get(0)
-        })
-        .ok()?;
+    let text = crate::compute::parse::tree_of(sql).ok()?;
     let tree: Value = serde_json::from_str(&text).ok()?;
     if tree["error"] == json!(true) {
         return None;

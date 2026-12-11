@@ -3,20 +3,10 @@
 //! a key. Reading it makes no network request: `duckdb_databases()` is local,
 //! where listing an attached server's tables is not (`schema::load_catalog`).
 
-use duckdb::Connection;
 use serde_json::{json, Value};
 
+use crate::compute::catalog::Database;
 use crate::context::catalog::lineage::{self, Reads};
-
-/// A database the window's connection has attached.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct Database {
-    pub name: String,
-    /// `duckdb`, or the extension type an attach named.
-    pub kind: String,
-    pub path: Option<String>,
-    pub read_only: bool,
-}
 
 impl Database {
     /// Whether reading it leaves this machine. A kind this does not know is
@@ -46,23 +36,6 @@ impl Database {
             "read_only": self.read_only,
         })
     }
-}
-
-/// The attached databases, without touching any of them.
-pub(crate) fn databases_of(conn: &Connection) -> anyhow::Result<Vec<Database>> {
-    let mut statement = conn.prepare(
-        "SELECT database_name, type, path, readonly FROM duckdb_databases()
-         WHERE NOT internal ORDER BY database_oid",
-    )?;
-    let rows = statement.query_map([], |row| {
-        Ok(Database {
-            name: row.get(0)?,
-            kind: row.get::<_, Option<String>>(1)?.unwrap_or_default(),
-            path: row.get(2)?,
-            read_only: row.get::<_, Option<bool>>(3)?.unwrap_or(false),
-        })
-    })?;
-    Ok(rows.collect::<Result<_, _>>()?)
 }
 
 /// `connections` in the window's state. `databases` is `None` while a query
@@ -265,11 +238,11 @@ mod tests {
 
     #[test]
     fn the_listing_reads_the_connections_own_databases() {
-        let conn = Connection::open_in_memory().unwrap();
+        let conn = duckdb::Connection::open_in_memory().unwrap();
         conn.execute_batch("ATTACH ':memory:' AS side (READ_ONLY)")
             .ok();
         conn.execute_batch("ATTACH ':memory:' AS other").unwrap();
-        let databases = databases_of(&conn).unwrap();
+        let databases = crate::compute::catalog::databases_of(&conn).unwrap();
         let other = databases.iter().find(|d| d.name == "other").unwrap();
         assert_eq!(other.kind, "duckdb");
         assert!(!other.is_remote());

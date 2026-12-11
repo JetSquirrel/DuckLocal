@@ -16,6 +16,7 @@ pub(crate) mod query_tabs;
 pub(crate) mod recents;
 pub(crate) mod remote;
 pub(crate) mod schema_cli;
+pub(crate) mod semantic;
 pub(crate) mod setup;
 pub(crate) mod spec;
 pub(crate) mod state;
