@@ -1,5 +1,3 @@
-use std::path::Path;
-
 use duckdb::Connection;
 
 use super::ast::Sql;
@@ -472,40 +470,6 @@ fn the_vocabulary_says_what_can_be_asked() {
         .unwrap();
     assert_eq!(snow["usable"], false);
     assert_eq!(vocabulary["relationships"][0]["cardinality"], "many_to_one");
-}
-
-/// The example folder's model, run over its own data through its
-/// dashboard's views, against the dashboard's hand-written query.
-#[test]
-fn the_cloudtrail_example_answers_as_its_dashboard_does() {
-    let folder = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/cloudtrail_investigation");
-    let sql = Sql::open().unwrap();
-    let model = model::load(&folder.join("model.ossie.yaml"), &sql).unwrap();
-    let mut req = request(&["event_count", "error_count"], &["events.ip"]);
-    req.filters = vec!["events.user_name = 'ci-deploy'".to_string()];
-    let compiled = ok(&sql, &model, &req);
-    let views = folder.join("reports/investigation.dash");
-    let semantic = super::expand_views(&compiled.sql, &views).unwrap();
-    let written = super::expand_views(
-        "SELECT ip, count(*) AS events, count(error_code) AS denied \
-         FROM events WHERE user_name = 'ci-deploy' GROUP BY ip",
-        &views,
-    )
-    .unwrap();
-    let conn = Connection::open_in_memory().unwrap();
-    crate::compute::db::preload_extensions(&conn);
-    let mut got = rows_on(&conn, &semantic);
-    let mut want = rows_on(&conn, &written);
-    got.sort();
-    want.sort();
-    assert!(!got.is_empty());
-    assert_eq!(got, want);
-
-    // Every metric in the example can be asked for.
-    let vocabulary = super::vocabulary(&model, &sql);
-    for metric in vocabulary["metrics"].as_array().unwrap() {
-        assert_eq!(metric["queryable"], true, "{metric}");
-    }
 }
 
 #[test]

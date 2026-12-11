@@ -61,23 +61,7 @@ const UNRANKED: [&str; 4] = [
 ];
 
 /// Crossings that exist today: (file under `src/`, module it reaches, why).
-const KNOWN: &[(&str, &str, &str)] = &[
-    (
-        "context/semantic/mod.rs",
-        "workspace::spec",
-        "puts a dashboard's views in front of a compiled request",
-    ),
-    (
-        "context/semantic/browse.rs",
-        "workspace::spec",
-        "reads the dashboards that use the model",
-    ),
-    (
-        "context/semantic/browse.rs",
-        "workspace::project",
-        "finds the model through the project manifest",
-    ),
-];
+const KNOWN: &[(&str, &str, &str)] = &[];
 
 /// Files outside compute that hold the DuckDB connection today, and what
 /// for. Code under `#[cfg(test)]` is not counted: a test may open a database.

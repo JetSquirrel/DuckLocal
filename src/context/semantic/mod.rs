@@ -13,12 +13,9 @@
 //! in `crate::workspace::metrics_cli`.
 
 pub(crate) mod ast;
-pub(crate) mod browse;
 pub(crate) mod compile;
 pub(crate) mod model;
 pub(crate) mod session;
-
-use std::path::Path;
 
 use serde_json::{json, Value};
 
@@ -164,35 +161,6 @@ pub(crate) fn vocabulary(model: &model::Model, sql: &ast::Sql) -> Value {
         "time_grains": compile::GRAINS,
         "dialects": model::DIALECTS,
     })
-}
-
-/// `sql` with the source and view blocks of the dashboard at `file` in front
-/// of it, as the dashboard's own queries get them. The problem is said as
-/// text: the window shows it.
-pub(crate) fn expand_views(sql: &str, file: &Path) -> Result<String, String> {
-    let text = std::fs::read_to_string(file).map_err(|e| format!("{}: {e}", file.display()))?;
-    let parsed = crate::workspace::spec::model::parse(&text)
-        .map_err(|e| format!("{}:{}: {}", file.display(), e.line, e.message))?;
-    let spec = crate::workspace::spec::model::validate(&parsed).map_err(|diagnostics| {
-        diagnostics
-            .first()
-            .map(|d| format!("{}:{}: {}", file.display(), d.line, d.message))
-            .unwrap_or_else(|| format!("{} is not a valid dashboard", file.display()))
-    })?;
-    if let Some((view, message)) = crate::workspace::spec::source::unsound_view(&spec.views) {
-        return Err(format!(
-            "{}: view {:?}: {message}",
-            file.display(),
-            view.name
-        ));
-    }
-    let base = crate::workspace::spec::source::base_of(file);
-    Ok(crate::workspace::spec::source::expand(
-        sql,
-        &spec.sources,
-        &spec.views,
-        &base,
-    ))
 }
 
 #[cfg(test)]

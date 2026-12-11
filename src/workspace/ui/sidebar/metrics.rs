@@ -264,7 +264,13 @@ impl Sidebar {
         cx.notify();
         let compiling = cx.background_spawn(async move {
             let session = session.lock().unwrap_or_else(|e| e.into_inner());
-            session.compile(&request, views.as_deref())
+            match views.as_deref() {
+                Some(file) => session.compile(
+                    &request,
+                    Some(&|sql: &str| crate::workspace::spec::source::expand_views(sql, file)),
+                ),
+                None => session.compile(&request, None),
+            }
         });
         cx.spawn(async move |this, cx| {
             let result = compiling.await;
