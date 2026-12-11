@@ -8,6 +8,7 @@
 pub(crate) mod catalog;
 pub(crate) mod databases;
 pub(crate) mod db;
+pub(crate) mod engine;
 pub(crate) mod excel;
 pub(crate) mod execution;
 pub(crate) mod extensions;

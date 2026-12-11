@@ -7,17 +7,19 @@
 //! or a request is pasted into SQL text: what reaches the query is what DuckDB
 //! itself writes from a tree, quoting and precedence included.
 //!
-//! The parser runs on its own in-memory connection that holds no data and can
-//! reach no file, URL or extension. It never executes what it reads.
+//! The parser runs on compute's [`Trees`]: an in-memory connection of its own
+//! that holds no data and can reach no file, URL or extension. It never
+//! executes what it reads.
 
 use std::collections::HashSet;
 
-use duckdb::Connection;
 use serde_json::Value;
+
+use crate::compute::parse::Trees;
 
 /// The parser connection and what it knows about functions.
 pub(crate) struct Sql {
-    conn: Connection,
+    conn: Trees,
     /// Lower-case names of every aggregate function DuckDB has loaded.
     aggregates: HashSet<String>,
     /// `SELECT 1` as a tree: the statement every expression is written in.
@@ -29,31 +31,8 @@ const CLAUSES: &[&str] = &["where_clause", "having", "qualify", "sample"];
 
 impl Sql {
     pub(crate) fn open() -> Result<Self, String> {
-        let config = crate::storage::duckdb_file::config().map_err(|e| e.to_string())?;
-        let conn = Connection::open_in_memory_with_flags(config).map_err(|e| e.to_string())?;
-        // The same functions the query will run with: ICU's time zone-aware
-        // functions are loaded on every connection DuckLocal opens.
-        crate::compute::db::preload_extensions(&conn);
-        conn.execute_batch(
-            "SET enable_external_access = false;
-             SET autoload_known_extensions = false;
-             SET lock_configuration = true;",
-        )
-        .map_err(|e| e.to_string())?;
-        let aggregates = {
-            let mut statement = conn
-                .prepare(
-                    "SELECT DISTINCT lower(function_name) FROM duckdb_functions() \
-                     WHERE function_type = 'aggregate'",
-                )
-                .map_err(|e| e.to_string())?;
-            let names = statement
-                .query_map([], |row| row.get::<_, String>(0))
-                .map_err(|e| e.to_string())?;
-            names
-                .collect::<Result<HashSet<_>, _>>()
-                .map_err(|e| e.to_string())?
-        };
+        let conn = Trees::open()?;
+        let aggregates = conn.aggregates()?;
         let mut sql = Self {
             conn,
             aggregates,
@@ -66,12 +45,7 @@ impl Sql {
     /// The parse tree of `sql`, or DuckDB's reason it is not one statement it
     /// can serialize.
     fn serialize(&self, sql: &str) -> Result<Value, String> {
-        let text: String = self
-            .conn
-            .query_row("SELECT json_serialize_sql(?::VARCHAR)", [sql], |row| {
-                row.get(0)
-            })
-            .map_err(|e| e.to_string())?;
+        let text = self.conn.serialize(sql)?;
         let tree: Value = serde_json::from_str(&text).map_err(|e| e.to_string())?;
         if tree["error"] == Value::Bool(true) {
             let message = tree["error_message"]
@@ -128,14 +102,7 @@ impl Sql {
     pub(crate) fn render(&self, expression: &Value) -> Result<String, String> {
         let mut tree = self.template.clone();
         tree["statements"][0]["node"]["select_list"] = Value::Array(vec![expression.clone()]);
-        let text: String = self
-            .conn
-            .query_row(
-                "SELECT json_deserialize_sql(?::JSON)",
-                [tree.to_string()],
-                |row| row.get(0),
-            )
-            .map_err(|e| e.to_string())?;
+        let text = self.conn.deserialize(&tree.to_string())?;
         text.strip_prefix("SELECT ")
             .map(str::to_string)
             .ok_or_else(|| format!("DuckDB wrote an unexpected statement: {text}"))
@@ -200,9 +167,7 @@ impl Sql {
 
     /// DuckDB's version, for what a compiled query records it was made with.
     pub(crate) fn version(&self) -> String {
-        self.conn
-            .query_row("SELECT version()", [], |row| row.get(0))
-            .unwrap_or_default()
+        self.conn.version()
     }
 }
 

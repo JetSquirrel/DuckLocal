@@ -153,8 +153,7 @@ pub fn run() {
 fn show_scenario(state: &Rc<RefCell<Run>>, window: &mut Window, cx: &mut App) {
     let s = state.borrow();
     let scenario = &s.scenarios[s.ix];
-    let conn = duckdb::Connection::open_in_memory().expect("in-memory database");
-    let outcome = crate::compute::query::run_of(&conn, &scenario.sql);
+    let outcome = crate::compute::query::run_alone(&scenario.sql);
     if let Ok(QueryOutcome::Rows(result)) = &outcome {
         eprintln!(
             "-- {}: {} rows x {} columns",

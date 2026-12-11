@@ -605,6 +605,78 @@ fn query_streaming<'stmt>(stmt: &'stmt mut duckdb::Statement<'_>) -> Result<duck
     Ok(stmt.raw_query())
 }
 
+/// Save `result`'s rows as a Parquet file at `path`, one VARCHAR column each
+/// (`c0`, `c1`, …), a SQL NULL as null: a notebook's cached result.
+pub(crate) fn save_text_parquet(
+    path: &std::path::Path,
+    result: &QueryResult,
+) -> duckdb::Result<()> {
+    let conn = duckdb::Connection::open_in_memory()?;
+    let width = result.columns.len().max(1);
+    let columns: Vec<String> = (0..width).map(|ix| format!("c{ix} VARCHAR")).collect();
+    conn.execute_batch(&format!("CREATE TABLE r ({})", columns.join(", ")))?;
+    {
+        let mut appender = conn.appender("r")?;
+        for (row_ix, row) in result.rows.iter().enumerate() {
+            let cells = (0..width).map(|ix| {
+                row.get(ix)
+                    .filter(|_| !result.is_sql_null(row_ix, ix))
+                    .map(String::as_str)
+            });
+            appender.append_row(duckdb::appender_params_from_iter(cells))?;
+        }
+        appender.flush()?;
+    }
+    conn.execute_batch(&format!(
+        "COPY r TO {} (FORMAT parquet, COMPRESSION zstd)",
+        crate::sql::literal(&path.to_string_lossy())
+    ))
+}
+
+/// Rows of text, and the `(row, column)` of each cell holding the text
+/// `NULL` rather than a null.
+pub(crate) type TextRows = (Vec<Vec<String>>, std::collections::HashSet<(usize, usize)>);
+
+/// The rows of a Parquet file [`save_text_parquet`] wrote, `width` columns
+/// each: a null as `NULL`, with the cells that held the text `NULL` named
+/// apart. `None` when it cannot be read.
+pub(crate) fn load_text_parquet(path: &std::path::Path, width: usize) -> Option<TextRows> {
+    let conn = duckdb::Connection::open_in_memory().ok()?;
+    let mut statement = conn
+        .prepare(&format!(
+            "SELECT * FROM read_parquet({})",
+            crate::sql::literal(&path.to_string_lossy())
+        ))
+        .ok()?;
+    let mut rows = Vec::new();
+    let mut text_nulls = std::collections::HashSet::new();
+    let mut read = statement.query([]).ok()?;
+    while let Some(row) = read.next().ok()? {
+        let mut cells = Vec::with_capacity(width);
+        for ix in 0..width {
+            let cell: Option<String> = row.get(ix).ok()?;
+            match cell {
+                Some(text) => {
+                    if text == "NULL" {
+                        text_nulls.insert((rows.len(), ix));
+                    }
+                    cells.push(text);
+                }
+                None => cells.push("NULL".to_string()),
+            }
+        }
+        rows.push(cells);
+    }
+    Some((rows, text_nulls))
+}
+
+/// `sql` on a fresh in-memory connection of its own, holding nothing but
+/// what the SQL makes: the scroll benchmark's scenarios.
+#[cfg(feature = "scroll-bench")]
+pub fn run_alone(sql: &str) -> Result<QueryOutcome> {
+    run_of(&Connection::open_in_memory()?, sql)
+}
+
 pub fn run(sql: &str) -> Result<QueryOutcome> {
     crate::compute::db::with_connection(|conn| run_of(conn, sql))
 }

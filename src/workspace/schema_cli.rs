@@ -194,7 +194,7 @@ pub(crate) fn run(args: &[OsString]) -> Result<String, CliError> {
         );
     }
 
-    let connection = crate::workspace::cli::open(database.clone(), false)?;
+    let engine = crate::compute::engine::Engine::open(database.clone(), false)?;
     // Canonical, as the files are: on Windows a shell's `E:\proj` and the
     // disk's `E:\Proj` are one folder, and only matching spellings strip.
     let cwd = std::env::current_dir().unwrap_or_default();
@@ -211,7 +211,7 @@ pub(crate) fn run(args: &[OsString]) -> Result<String, CliError> {
             continue;
         }
         let files = crate::storage::sources::resolve(std::slice::from_ref(path)).files;
-        if let Some(relation) = glob_relation(&connection, &expanded, &files, &cwd) {
+        if let Some(relation) = glob_relation(&engine, &expanded, &files, &cwd) {
             relations.push(relation);
             in_a_glob.extend(files);
         }
@@ -221,10 +221,10 @@ pub(crate) fn run(args: &[OsString]) -> Result<String, CliError> {
             .files
             .iter()
             .filter(|file| !in_a_glob.contains(*file))
-            .map(|file| file_relation(&connection, file, &cwd)),
+            .map(|file| file_relation(&engine, file, &cwd)),
     );
     if database.is_some() {
-        relations.extend(database_relations(&connection)?);
+        relations.extend(database_relations(&engine)?);
     }
 
     if let Some(wanted) = table {
@@ -242,7 +242,7 @@ pub(crate) fn run(args: &[OsString]) -> Result<String, CliError> {
         };
         let found = relations.swap_remove(index);
         if stats {
-            drop(connection);
+            drop(engine);
             return profile(&found, database, only.as_deref());
         }
         let mut output = json!({
@@ -277,7 +277,7 @@ pub(crate) fn run(args: &[OsString]) -> Result<String, CliError> {
                 format!("Add --table NAME to pick one: {}", names.join(", "))
             }));
         };
-        drop(connection);
+        drop(engine);
         return profile(only_relation, database, only.as_deref());
     }
 
@@ -455,7 +455,7 @@ fn names_match(relation: &Relation, wanted: &str) -> bool {
 /// A data file as a relation: its columns per DuckDB's reader, and its row
 /// count when the format keeps one.
 #[hotpath::measure]
-fn file_relation(connection: &duckdb::Connection, file: &str, cwd: &Path) -> Relation {
+fn file_relation(engine: &crate::compute::engine::Engine, file: &str, cwd: &Path) -> Relation {
     let shown = Path::new(file)
         .strip_prefix(cwd)
         .map(|p| p.to_string_lossy().into_owned())
@@ -487,22 +487,13 @@ fn file_relation(connection: &duckdb::Connection, file: &str, cwd: &Path) -> Rel
     let (columns, error) = if empty {
         (Vec::new(), Some("The file is empty (0 bytes)".to_string()))
     } else {
-        match describe(connection, &format!("SELECT * FROM {reader}({absolute})")) {
+        match engine.describe(&format!("SELECT * FROM {reader}({absolute})")) {
             Ok(columns) => (columns, None),
             Err(message) => (Vec::new(), Some(message)),
         }
     };
     let rows = (reader == "read_parquet")
-        .then(|| {
-            connection
-                .query_row(
-                    &format!("SELECT sum(num_rows)::BIGINT FROM parquet_file_metadata({absolute})"),
-                    [],
-                    |row| row.get::<_, Option<i64>>(0),
-                )
-                .ok()
-                .flatten()
-        })
+        .then(|| engine.parquet_rows(&absolute))
         .flatten();
     Relation {
         name: shown.clone(),
@@ -528,7 +519,7 @@ fn file_relation(connection: &duckdb::Connection, file: &str, cwd: &Path) -> Rel
 /// `source` reads it — `None` when they are not all of one format (or the
 /// pattern matched nothing), and are listed one by one instead.
 fn glob_relation(
-    connection: &duckdb::Connection,
+    engine: &crate::compute::engine::Engine,
     pattern: &str,
     files: &[String],
     cwd: &Path,
@@ -552,21 +543,12 @@ fn glob_relation(
         .map(|p| p.to_string_lossy().into_owned())
         .unwrap_or_else(|_| pattern.to_string());
     let read = crate::sql::literal(&absolute.to_string_lossy());
-    let (columns, error) = match describe(connection, &format!("SELECT * FROM {reader}({read})")) {
+    let (columns, error) = match engine.describe(&format!("SELECT * FROM {reader}({read})")) {
         Ok(columns) => (columns, None),
         Err(message) => (Vec::new(), Some(message)),
     };
     let rows = (reader == "read_parquet")
-        .then(|| {
-            connection
-                .query_row(
-                    &format!("SELECT sum(num_rows)::BIGINT FROM parquet_file_metadata({read})"),
-                    [],
-                    |row| row.get::<_, Option<i64>>(0),
-                )
-                .ok()
-                .flatten()
-        })
+        .then(|| engine.parquet_rows(&read))
         .flatten();
     let csv = pattern.to_ascii_lowercase().ends_with(".csv");
     Some(Relation {
@@ -590,11 +572,12 @@ fn glob_relation(
 /// Every table and view the database holds, named as SQL on this connection
 /// reaches it: bare in the default schema, `schema.table` elsewhere, and
 /// `database.schema.table` outside the attached file.
-fn database_relations(connection: &duckdb::Connection) -> Result<Vec<Relation>, CliError> {
-    let current: String = connection
-        .query_row("SELECT current_database()", [], |row| row.get(0))
+fn database_relations(engine: &crate::compute::engine::Engine) -> Result<Vec<Relation>, CliError> {
+    let current = engine
+        .current_database()
         .map_err(|e| CliError::failure("database", e))?;
-    let catalog = crate::compute::catalog::load_catalog_of(connection)
+    let catalog = engine
+        .catalog()
         .map_err(|e| CliError::failure("database", format!("{e:#}")))?;
     Ok(catalog
         .into_iter()
@@ -653,22 +636,6 @@ fn quote(name: &str) -> String {
     } else {
         crate::sql::ident(name)
     }
-}
-
-#[hotpath::measure]
-fn describe(connection: &duckdb::Connection, sql: &str) -> Result<Vec<(String, String)>, String> {
-    let mut statement = connection
-        .prepare(&format!("DESCRIBE {sql}"))
-        .map_err(|e| e.to_string())?;
-    let mut rows = statement.query([]).map_err(|e| e.to_string())?;
-    let mut columns = Vec::new();
-    while let Some(row) = rows.next().map_err(|e| e.to_string())? {
-        columns.push((
-            row.get::<_, String>(0).map_err(|e| e.to_string())?,
-            row.get::<_, String>(1).map_err(|e| e.to_string())?,
-        ));
-    }
-    Ok(columns)
 }
 
 #[cfg(test)]
