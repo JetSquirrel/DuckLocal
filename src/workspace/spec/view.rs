@@ -4251,6 +4251,33 @@ impl CompletionProvider for SpecCompletionProvider {
         _window: &mut Window,
         _cx: &mut App,
     ) -> Task<anyhow::Result<CompletionResponse>> {
+        Task::ready(Ok(completion_response(text, offset, complete::complete)))
+    }
+
+    fn is_completion_trigger(&self, offset: usize, new_text: &str, cx: &mut App) -> bool {
+        is_spec_completion_trigger(offset, new_text, cx)
+    }
+}
+
+/// Whether typing `new_text` opens `.dash` completion: after a word
+/// character, or the `.` of `query.`.
+pub(crate) fn is_spec_completion_trigger(_offset: usize, new_text: &str, _cx: &mut App) -> bool {
+    new_text
+        .chars()
+        .last()
+        .map(|c| c.is_alphanumeric() || c == '_' || c == '.')
+        .unwrap_or(false)
+}
+
+/// The editor's completion menu for `.dash`-shaped text: what `complete`
+/// offers at the cursor (1-based line and column), kept to the word being
+/// typed, each replacing that word.
+pub(crate) fn completion_response(
+    text: &Rope,
+    offset: usize,
+    complete: impl FnOnce(&str, usize, usize) -> Vec<complete::Completion>,
+) -> CompletionResponse {
+    {
         // Identifier prefix immediately before the cursor, as in the SQL
         // provider; after `query.` it is empty and every name matches.
         let mut prefix_len = 0usize;
@@ -4270,7 +4297,7 @@ impl CompletionProvider for SpecCompletionProvider {
         // Columns count characters here and in `complete` alike: the rope's
         // own position conversion keeps the two sides agreeing.
         let position = text.offset_to_position(offset);
-        let candidates = complete::complete(
+        let candidates = complete(
             &text.to_string(),
             position.line as usize + 1,
             position.character as usize + 1,
@@ -4305,15 +4332,7 @@ impl CompletionProvider for SpecCompletionProvider {
             })
             .collect();
 
-        Task::ready(Ok(CompletionResponse::Array(items)))
-    }
-
-    fn is_completion_trigger(&self, _offset: usize, new_text: &str, _cx: &mut App) -> bool {
-        new_text
-            .chars()
-            .last()
-            .map(|c| c.is_alphanumeric() || c == '_' || c == '.')
-            .unwrap_or(false)
+        CompletionResponse::Array(items)
     }
 }
 
