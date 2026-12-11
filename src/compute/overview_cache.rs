@@ -61,6 +61,16 @@ pub struct Stamp {
     matched: usize,
 }
 
+/// The stamp `relation` has on an empty connection of its own, for a test
+/// that draws an overview without a database behind it.
+#[cfg(test)]
+pub fn stamp_alone(relation: &str) -> Stamp {
+    stamp_of(
+        &Connection::open_in_memory().expect("in-memory database"),
+        relation,
+    )
+}
+
 /// The stamp `relation` has now. Reads the catalog for the views it names,
 /// and the file system; nothing reads the data.
 pub fn stamp_of(conn: &Connection, relation: &str) -> Stamp {
@@ -162,6 +172,58 @@ fn view_definitions(conn: &Connection, relation: &str) -> Vec<String> {
         .filter(|(name, _)| lower.contains(&name.to_lowercase()))
         .filter_map(|(_, sql)| sql)
         .collect()
+}
+
+/// What the column overview opens with: the relation's stamp and shell,
+/// and the columns already profiled under that stamp, with when they were.
+pub struct Opened {
+    pub stamp: Stamp,
+    pub shell: Arc<Shell>,
+    pub columns: HashMap<String, Arc<ColumnOverview>>,
+    pub since: Option<SystemTime>,
+}
+
+/// Open `relation`'s overview on the window's connection: from the cache
+/// when nothing changed it since, else by reading its shell (and caching it).
+pub fn open(relation: &str, cancel: &crate::compute::overview::Cancel) -> anyhow::Result<Opened> {
+    crate::compute::db::with_connection(|conn| {
+        let stamp = stamp_of(conn, relation);
+        if let Some(cached) = lookup(relation, &stamp) {
+            return Ok(Opened {
+                stamp,
+                shell: cached.shell,
+                columns: cached.columns,
+                since: Some(cached.since),
+            });
+        }
+        let shell = Arc::new(crate::compute::overview::shell_of(conn, relation, cancel)?);
+        store_shell(relation, &stamp, shell.clone());
+        Ok(Opened {
+            stamp,
+            shell,
+            columns: HashMap::new(),
+            since: None,
+        })
+    })
+}
+
+/// Profile `columns` of `relation` on the window's connection, unless it
+/// changed since `stamp`: `None` then. The check and the scan share one hold
+/// of the connection, so nothing can write between them.
+pub fn profile_if_current(
+    relation: &str,
+    stamp: &Stamp,
+    columns: &[(String, String)],
+    row_count: i64,
+    cancel: &crate::compute::overview::Cancel,
+) -> anyhow::Result<Option<Vec<ColumnOverview>>> {
+    crate::compute::db::with_connection(|conn| {
+        if stamp_of(conn, relation) != *stamp {
+            return Ok(None);
+        }
+        crate::compute::overview::profile_columns(conn, relation, columns, row_count, cancel)
+            .map(Some)
+    })
 }
 
 /// What the cache holds for a relation.

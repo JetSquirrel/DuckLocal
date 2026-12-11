@@ -217,19 +217,19 @@ pub fn check_source(
     let mut query_rows: Vec<Option<(usize, bool)>> = vec![None; spec.queries.len()];
     let mut unresolved = Vec::new();
     let base = source::base_of(&file);
-    let connection = crate::workspace::cli::open(database.clone(), false)?;
+    let engine = crate::compute::engine::Engine::open(database.clone(), false)?;
     // Paths written into the SQL start from the spec's folder too, as the
     // view runs them: a dashboard beside its data checks from anywhere.
     if let Some(search_path) = source::search_path(&base) {
-        connection
-            .execute_batch(&crate::compute::query::set_file_search_path(&search_path))
+        engine
+            .execute(&crate::compute::query::set_file_search_path(&search_path))
             .map_err(|e| CliError::failure("database", e))?;
     }
     // After the search path: the policy locks every setting.
     let watch = match policy {
         Some(policy) => {
-            policy.enforce(&connection)?;
-            Some(policy.watch(&connection))
+            engine.enforce(policy)?;
+            Some(engine.watch(policy))
         }
         None => None,
     };
@@ -269,7 +269,7 @@ pub fn check_source(
             &base,
         );
         if let Some(policy) = policy {
-            if let Err(mut error) = policy.admit(&connection, &sql) {
+            if let Err(mut error) = engine.admit(policy, &sql) {
                 error.message = located(error.message);
                 if error.kind != "policy_denied" {
                     return Err(error);
@@ -278,8 +278,9 @@ pub fn check_source(
                 continue;
             }
         }
-        let outcome = describe(&connection, &sql).and_then(|columns| {
-            match crate::compute::query::run_of(&connection, &sql) {
+        let outcome = engine
+            .describe(&sql)
+            .and_then(|columns| match engine.run(&sql) {
                 Ok(crate::compute::query::QueryOutcome::Rows(result)) => {
                     Ok((columns, result.row_count(), result.truncated))
                 }
@@ -287,8 +288,7 @@ pub fn check_source(
                     Err("returns no rows to plot".to_string())
                 }
                 Err(error) => Err(format!("{error:#}")),
-            }
-        });
+            });
         match outcome {
             Ok((columns, rows, truncated)) => {
                 query_columns[index] = Some(columns);
@@ -334,11 +334,9 @@ pub fn check_source(
             continue;
         }
         let bind = |sql: &str| {
-            describe(
-                &connection,
-                &source::expand(sql, &spec.sources, &spec.views, &base),
-            )
-            .map(drop)
+            engine
+                .describe(&source::expand(sql, &spec.sources, &spec.views, &base))
+                .map(drop)
         };
         for message in unpickable(&spec, query, returns, bind) {
             failures.push(format!(
@@ -540,17 +538,7 @@ pub(crate) fn validate_query_sql(sql: &str) -> Result<(), String> {
     if matches!(leading.as_str(), "pivot" | "unpivot") {
         return Ok(());
     }
-    let parser = crate::storage::duckdb_file::config()
-        .and_then(duckdb::Connection::open_in_memory_with_flags)
-        .map_err(|e| e.to_string())?;
-    let refused: bool = parser
-        .query_row(
-            "SELECT coalesce(json_serialize_sql(?1::VARCHAR)::JSON->>'error' = 'true', true)",
-            [sql],
-            |row| row.get(0),
-        )
-        .map_err(|e| e.to_string())?;
-    if refused {
+    if !crate::compute::parse::serializes(sql)? {
         return Err("a dashboard query must be a single read-only statement \
                     (SELECT, WITH, FROM, VALUES, SHOW, DESCRIBE, SUMMARIZE, \
                     or a PIVOT that names its values with IN)"
@@ -617,22 +605,6 @@ fn unpickable(
         }
     }
     problems
-}
-
-/// The columns a query returns, per DuckDB's own description of it.
-fn describe(connection: &duckdb::Connection, sql: &str) -> Result<Vec<(String, String)>, String> {
-    let mut statement = connection
-        .prepare(&format!("DESCRIBE {sql}"))
-        .map_err(|e| e.to_string())?;
-    let mut rows = statement.query([]).map_err(|e| e.to_string())?;
-    let mut columns = Vec::new();
-    while let Some(row) = rows.next().map_err(|e| e.to_string())? {
-        columns.push((
-            row.get::<_, String>(0).map_err(|e| e.to_string())?,
-            row.get::<_, String>(1).map_err(|e| e.to_string())?,
-        ));
-    }
-    Ok(columns)
 }
 
 fn spec_error(file: &str, line: usize, message: &str) -> CliError {

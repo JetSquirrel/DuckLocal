@@ -1,5 +1,6 @@
 //! Parsing SQL without running it: DuckDB's own parser, on a connection of
-//! its own that never executes anything.
+//! its own that never executes anything. And expanding a glob as DuckDB's
+//! readers do, which reads no data either.
 
 use std::ffi::{CStr, CString};
 use std::ptr;
@@ -159,4 +160,136 @@ pub(crate) fn one_statement(sql: &str) -> Result<(), ParseError> {
         }
     }
     Ok(())
+}
+
+/// DuckDB's parser and SQL writer as JSON trees (`json_serialize_sql`,
+/// `json_deserialize_sql`), on an in-memory connection of its own that holds
+/// no data and can reach no file, URL or extension: the semantic compiler's.
+pub(crate) struct Trees {
+    conn: duckdb::Connection,
+}
+
+impl Trees {
+    pub(crate) fn open() -> Result<Self, String> {
+        let config = crate::storage::duckdb_file::config().map_err(|e| e.to_string())?;
+        let conn =
+            duckdb::Connection::open_in_memory_with_flags(config).map_err(|e| e.to_string())?;
+        // The same functions the query will run with: ICU's time zone-aware
+        // functions are loaded on every connection DuckLocal opens.
+        crate::compute::db::preload_extensions(&conn);
+        conn.execute_batch(
+            "SET enable_external_access = false;
+             SET autoload_known_extensions = false;
+             SET lock_configuration = true;",
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(Self { conn })
+    }
+
+    /// Lower-case names of every aggregate function DuckDB has loaded.
+    pub(crate) fn aggregates(&self) -> Result<std::collections::HashSet<String>, String> {
+        let mut statement = self
+            .conn
+            .prepare(
+                "SELECT DISTINCT lower(function_name) FROM duckdb_functions() \
+                 WHERE function_type = 'aggregate'",
+            )
+            .map_err(|e| e.to_string())?;
+        let names = statement
+            .query_map([], |row| row.get::<_, String>(0))
+            .map_err(|e| e.to_string())?;
+        names.collect::<Result<_, _>>().map_err(|e| e.to_string())
+    }
+
+    /// `sql`'s parse tree, as the JSON text DuckDB writes it.
+    pub(crate) fn serialize(&self, sql: &str) -> Result<String, String> {
+        self.conn
+            .query_row("SELECT json_serialize_sql(?::VARCHAR)", [sql], |row| {
+                row.get(0)
+            })
+            .map_err(|e| e.to_string())
+    }
+
+    /// The SQL DuckDB writes for the parse tree `tree` (JSON text).
+    pub(crate) fn deserialize(&self, tree: &str) -> Result<String, String> {
+        self.conn
+            .query_row("SELECT json_deserialize_sql(?::JSON)", [tree], |row| {
+                row.get(0)
+            })
+            .map_err(|e| e.to_string())
+    }
+
+    /// DuckDB's version.
+    pub(crate) fn version(&self) -> String {
+        self.conn
+            .query_row("SELECT version()", [], |row| row.get(0))
+            .unwrap_or_default()
+    }
+}
+
+/// `sql`'s parse tree as the JSON text DuckDB writes it, on a bare in-memory
+/// connection; it errors only when no connection opens. A statement DuckDB
+/// will not serialize comes back as a tree whose `error` is true.
+pub(crate) fn tree_of(sql: &str) -> Result<String, String> {
+    let conn = duckdb::Connection::open_in_memory().map_err(|e| e.to_string())?;
+    conn.query_row("SELECT json_serialize_sql(?::VARCHAR)", [sql], |row| {
+        row.get(0)
+    })
+    .map_err(|e| e.to_string())
+}
+
+/// The files `pattern` matches as DuckDB's readers would expand it, the
+/// first `limit` by name; none when it cannot be read.
+pub(crate) fn glob(pattern: &str, limit: usize) -> Vec<String> {
+    duckdb::Connection::open_in_memory()
+        .and_then(|conn| {
+            let mut statement = conn.prepare("SELECT file FROM glob(?) ORDER BY file LIMIT ?")?;
+            let rows = statement
+                .query_map(duckdb::params![pattern, limit as i64], |row| row.get(0))?
+                .collect();
+            rows
+        })
+        .unwrap_or_default()
+}
+
+/// Every keyword DuckDB knows, by name, with its category (`reserved`,
+/// `unreserved`, ...); none when they cannot be read.
+pub(crate) fn keywords() -> std::collections::HashMap<String, String> {
+    let mut map = std::collections::HashMap::new();
+    let Ok(config) = crate::storage::duckdb_file::config().and_then(|c| c.with("threads", "1"))
+    else {
+        return map;
+    };
+    let Ok(conn) = duckdb::Connection::open_in_memory_with_flags(config) else {
+        return map;
+    };
+    if let Ok(mut stmt) =
+        conn.prepare("SELECT keyword_name, keyword_category FROM duckdb_keywords()")
+    {
+        if let Ok(rows) = stmt.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        }) {
+            for (name, category) in rows.flatten() {
+                map.insert(name, category);
+            }
+        }
+    }
+    map
+}
+
+/// Whether DuckDB's parser serializes `sql`: only a read-only statement
+/// (SELECT, WITH, FROM, VALUES, SHOW, DESCRIBE, SUMMARIZE, a PIVOT that names
+/// its values) does. It is parsed, never run.
+pub(crate) fn serializes(sql: &str) -> Result<bool, String> {
+    let parser = crate::storage::duckdb_file::config()
+        .and_then(duckdb::Connection::open_in_memory_with_flags)
+        .map_err(|e| e.to_string())?;
+    let refused: bool = parser
+        .query_row(
+            "SELECT coalesce(json_serialize_sql(?1::VARCHAR)::JSON->>'error' = 'true', true)",
+            [sql],
+            |row| row.get(0),
+        )
+        .map_err(|e| e.to_string())?;
+    Ok(!refused)
 }

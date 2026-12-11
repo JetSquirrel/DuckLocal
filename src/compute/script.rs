@@ -289,6 +289,21 @@ pub fn run_of(conn: &Connection, script: &str) -> ScriptOutcome {
     }
 }
 
+/// Where unqualified names resolve on the window's connection; `None` when
+/// it cannot be read.
+pub fn search_path() -> Option<SearchPath> {
+    crate::compute::db::with_connection(|conn| Ok(search_path_of(conn))).unwrap_or(None)
+}
+
+/// `USE database` on the window's connection, answering where names resolve
+/// after it.
+pub fn use_database(database: &str) -> anyhow::Result<Option<SearchPath>> {
+    crate::compute::db::with_connection(|conn| {
+        conn.execute_batch(&format!("USE {}", crate::sql::ident(database)))?;
+        Ok(search_path_of(conn))
+    })
+}
+
 pub fn search_path_of(conn: &Connection) -> Option<SearchPath> {
     conn.query_row("SELECT current_database(), current_schema()", [], |row| {
         Ok(SearchPath {

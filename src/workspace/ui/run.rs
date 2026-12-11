@@ -15,9 +15,9 @@ use gpui_kit::component::input::{
 use gpui_kit::component::ActiveTheme;
 use gpui_kit::*;
 
+use crate::compute::catalog::DatabaseInfo;
 use crate::compute::query::QueryOutcome;
 use crate::compute::script::{Piece, PieceKind, ScriptOutcome, Step};
-use crate::context::catalog::schema::DatabaseInfo;
 use crate::storage::history::HistoryEntry;
 use crate::workspace::state::{AppState, QueryStats};
 
@@ -45,7 +45,7 @@ pub(crate) fn execute_searching(search_path: Option<&str>, sql: &str) -> Execute
     // A `LOAD` typed here is kept for the next connection, as the sidebar's
     // Load button is.
     if crate::compute::extensions::may_load(sql) {
-        let _ = crate::compute::db::with_connection(crate::compute::extensions::remember_loaded_of);
+        let _ = crate::compute::extensions::remember_loaded();
     }
     // A script is one history entry: its total time, the row count of the
     // result it shows, and its first error.
@@ -83,7 +83,7 @@ pub(crate) fn execute_searching(search_path: Option<&str>, sql: &str) -> Execute
     // A plain read leaves the sidebar valid, so skip the reload instead of
     // paying for it on the way back from every query.
     let catalog =
-        reload_catalog.then(|| crate::context::catalog::schema::load_catalog().unwrap_or_default());
+        reload_catalog.then(|| crate::compute::catalog::load_catalog().unwrap_or_default());
     let script = script.unwrap_or_else(|e| ScriptOutcome {
         // The connection itself was unavailable: one failure for the whole
         // script, as a single statement's would be.
@@ -115,9 +115,7 @@ pub fn placement(
 ) -> Option<crate::workspace::ui::results::Placement> {
     // Asked right after the run, so the connection is free; when it is not,
     // a qualified name reads as unknown rather than wait.
-    let databases =
-        crate::compute::db::try_with_connection(crate::context::catalog::connections::databases_of)
-            .and_then(Result::ok);
+    let databases = crate::compute::catalog::databases_now();
     placement_of(&state.read(cx).reach(sql, databases.as_deref()))
 }
 

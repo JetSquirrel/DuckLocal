@@ -272,6 +272,46 @@ fn cell_text(cell: &Data) -> Option<String> {
     }
 }
 
+/// Attach the sheets of the workbook at `path` that have no registration
+/// yet, each under a free view name, and register them; the names are added
+/// to `created` as they attach. A sheet whose registration fails is taken
+/// back out.
+pub(crate) fn attach_new_sheets(path: &str, created: &mut Vec<String>) -> anyhow::Result<()> {
+    crate::compute::db::with_connection(|conn| {
+        let stem = crate::compute::db::view_name_for(path)?;
+        let entries = crate::storage::history::attached_files()?;
+        for (index, sheet) in sheets(path)?.into_iter().enumerate() {
+            if entries.iter().any(|file| {
+                crate::storage::files::same_file(
+                    std::path::Path::new(&crate::storage::files::expand_tilde(&file.path)),
+                    std::path::Path::new(path),
+                ) && file
+                    .sheet
+                    .as_deref()
+                    .map_or(index == 0, |name| name == sheet)
+            }) {
+                continue;
+            }
+            let base = if index == 0 {
+                stem.clone()
+            } else {
+                format!("{stem}_{sheet}")
+            };
+            let name = crate::compute::db::available_view_name_of(conn, &base);
+            if attach_sheet(conn, path, &sheet, &name)? {
+                if let Err(error) =
+                    crate::storage::history::append_attached_sheet(path, &sheet, &name)
+                {
+                    crate::compute::db::drop_registered_relation(conn, &name)?;
+                    return Err(error);
+                }
+                created.push(name);
+            }
+        }
+        Ok(())
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -354,7 +354,7 @@ pub fn attach_database(
 ) {
     change_databases(
         state,
-        move || state::attach_database(&path, read_only),
+        move || crate::compute::databases::attach_database(&path, read_only),
         "notify.database.attached",
         "notify.database.attach_failed",
         window,
@@ -366,7 +366,7 @@ pub fn attach_database(
 pub fn detach_database(state: Entity<AppState>, alias: String, window: &mut Window, cx: &mut App) {
     change_databases(
         state,
-        move || state::detach_database(&alias).map(|()| alias),
+        move || crate::compute::databases::detach_database(&alias).map(|()| alias),
         "notify.database.detached",
         "notify.database.detach_failed",
         window,
@@ -389,12 +389,9 @@ fn change_databases(
         .spawn(cx, async move |cx| {
             let (result, catalog, search_path) = smol::unblock(move || {
                 let result = change();
-                let catalog = crate::context::catalog::schema::load_catalog().unwrap_or_default();
+                let catalog = crate::compute::catalog::load_catalog().unwrap_or_default();
                 // A detach can move the session off the database it used.
-                let search_path = crate::compute::db::with_connection(|conn| {
-                    Ok(crate::compute::script::search_path_of(conn))
-                })
-                .unwrap_or(None);
+                let search_path = crate::compute::script::search_path();
                 (result, catalog, search_path)
             })
             .await;
