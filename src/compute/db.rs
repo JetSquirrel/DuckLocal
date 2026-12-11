@@ -247,6 +247,19 @@ pub fn is_connected() -> bool {
     lock().map(|g| g.is_some()).unwrap_or(false)
 }
 
+/// Where the window's connection computes. It is always the embedded
+/// DuckDB: the window opens no other target, and a run that picks one opens
+/// an [`crate::compute::engine::Engine`] on it. A new [`Target`] must say
+/// here what the window does with it.
+///
+/// [`Target`]: crate::compute::execution::Target
+pub(crate) fn target() -> crate::compute::execution::Target {
+    use crate::compute::execution::Target;
+    match Target::default() {
+        Target::Local => Target::Local,
+    }
+}
+
 /// Run `f` with the current connection. All blocking DB work goes through here.
 pub fn with_connection<T>(f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
     let guard = lock()?;

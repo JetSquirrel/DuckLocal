@@ -35,6 +35,13 @@
 //! rest ask compute by name: the window through functions on its shared
 //! connection, a command through its `compute::engine::Engine`, which never
 //! hands the connection out.
+//!
+//! A third keeps compute the one that says where a query ran: outside it,
+//! shipped code makes no `Execution` of its own (`Execution::local()`,
+//! `Execution { … }`, `Target::Local.execution()`); it may read one, and
+//! match on its target to label it. A result's execution comes from the
+//! target that ran it, so a run moved to another target cannot go on
+//! reporting this machine.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -323,4 +330,55 @@ fn paths_finds_root_aliases_and_groups() {
     assert!(paths("use crate::{compute::db, workspace::history};").grouped);
     assert!(paths("use crate::{\n    workspace::history,\n};").grouped);
     assert!(!paths("use crate::compute::db::{self, open};").grouped);
+}
+
+/// Whether shipped code makes an `Execution` of its own.
+fn claims_execution(text: &str) -> bool {
+    shipped(text).lines().any(|line| {
+        !line.trim_start().starts_with("//")
+            && (line.contains("Execution::local(")
+                || line.contains("Target::Local.")
+                || line.contains("Execution {"))
+    })
+}
+
+#[test]
+fn only_compute_says_where_a_query_ran() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut files = Vec::new();
+    sources(&root, &mut files);
+    let mut claims = Vec::new();
+    for file in &files {
+        let rel = file
+            .strip_prefix(&root)
+            .unwrap()
+            .to_string_lossy()
+            .replace('\\', "/");
+        let test_only = rel.ends_with("/tests.rs") || rel.ends_with("_tests.rs");
+        if UNRANKED.contains(&rel.as_str()) || rel.starts_with("compute/") || test_only {
+            continue;
+        }
+        if claims_execution(&std::fs::read_to_string(file).unwrap()) {
+            claims.push(rel);
+        }
+    }
+    assert!(
+        claims.is_empty(),
+        "these say where a query ran: {claims:?}. Take it from what ran it \
+         (an Engine's execution(), or compute::db::target())"
+    );
+}
+
+#[test]
+fn claims_execution_reads_shipped_code_only() {
+    assert!(claims_execution("let e = Execution::local();"));
+    assert!(claims_execution("let e = Target::Local.execution();"));
+    assert!(!claims_execution(
+        "match t { Some(Target::Local) => 1, None => 0 }"
+    ));
+    assert!(!claims_execution("// Execution::local() is compute's"));
+    assert!(!claims_execution(
+        "fn f() {}\n#[cfg(test)]\nmod tests {\n    let e = Execution::local();\n}"
+    ));
+    assert!(!claims_execution("let execution = engine.execution();"));
 }

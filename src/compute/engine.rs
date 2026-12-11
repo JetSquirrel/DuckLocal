@@ -10,70 +10,37 @@ use duckdb::{AccessMode, Connection};
 use serde_json::Value;
 
 use crate::args::CliError;
+use crate::compute::execution::{Execution, Target};
 use crate::compute::query::{CliResult, QueryOutcome};
 use crate::compute::restricted::{Policy, Watch};
 
 pub(crate) struct Engine {
     conn: Connection,
+    target: Target,
 }
 
 impl Engine {
-    /// Open the connection a command runs on: its own, never the GUI's, from
-    /// the shared [`crate::storage::duckdb_file::config`] (no extension auto-installation), with a
-    /// file database read-only unless the caller asked for writes.
-    #[hotpath::measure]
+    /// [`Self::open_on`] the default target, the embedded DuckDB.
     pub(crate) fn open(database: Option<PathBuf>, read_write: bool) -> Result<Self, CliError> {
-        let config =
-            crate::storage::duckdb_file::config().map_err(|e| CliError::failure("database", e))?;
-        if let Some(path) = database {
-            if !read_write {
-                let metadata = std::fs::metadata(&path).map_err(|e| {
-                    // The OS's own wording names neither the file nor the way
-                    // out, and on Windows it is in the system's language.
-                    if e.kind() == std::io::ErrorKind::NotFound {
-                        CliError::failure(
-                            "database",
-                            format!("No database file at {}", path.display()),
-                        )
-                        .with_hint(
-                            "--database opens an existing file; add --read-write to create it",
-                        )
-                    } else {
-                        CliError::failure("database", format!("{}: {e}", path.display()))
-                    }
-                })?;
-                if !metadata.is_file() {
-                    return Err(CliError::failure(
-                        "database",
-                        "--database must name an existing file",
-                    ));
-                }
-            }
-            let mode = if read_write {
-                AccessMode::ReadWrite
-            } else {
-                AccessMode::ReadOnly
-            };
-            let config = config
-                .access_mode(mode)
-                .map_err(|e| CliError::failure("database", e))?;
-            let conn = Connection::open_with_flags(&path, config).map_err(|e| {
-                CliError::failure(
-                    "database",
-                    crate::storage::duckdb_file::explain_error(
-                        &path.to_string_lossy(),
-                        e,
-                        crate::i18n::Language::En,
-                    ),
-                )
-            })?;
-            crate::compute::db::preload_extensions(&conn);
-            return Ok(Self { conn });
-        }
-        let conn = Connection::open_in_memory_with_flags(config)
-            .map_err(|e| CliError::failure("database", e))?;
-        crate::compute::db::preload_extensions(&conn);
-        Ok(Self { conn })
+        Self::open_on(Target::default(), database, read_write)
+    }
+
+    /// Open the engine a command runs on, on `target`. The one place a
+    /// command's target is reached: a new [`Target`] says here how.
+    pub(crate) fn open_on(
+        target: Target,
+        database: Option<PathBuf>,
+        read_write: bool,
+    ) -> Result<Self, CliError> {
+        let conn = match target {
+            Target::Local => open_local(database, read_write)?,
+        };
+        Ok(Self { conn, target })
+    }
+
+    /// How a query run on this engine is reported.
+    pub(crate) fn execution(&self) -> Execution {
+        self.target.execution()
     }
 
     /// Hold the connection to `policy`'s limits.
@@ -93,7 +60,9 @@ impl Engine {
 
     /// `sql`, its rows capped at `limit`, as the CLI prints them.
     pub(crate) fn run_cli(&self, sql: &str, limit: usize) -> Result<CliResult> {
-        crate::compute::query::run_cli_of(&self.conn, sql, limit)
+        let mut result = crate::compute::query::run_cli_of(&self.conn, sql, limit)?;
+        result.execution = self.execution();
+        Ok(result)
     }
 
     /// `sql`, as the window's results show it.
@@ -196,4 +165,60 @@ impl Engine {
             .unwrap_or_default();
         (version, extensions)
     }
+}
+
+/// The embedded DuckDB's connection for a command: its own, never the GUI's, from
+/// the shared [`crate::storage::duckdb_file::config`] (no extension auto-installation), with a
+/// file database read-only unless the caller asked for writes.
+#[hotpath::measure]
+fn open_local(database: Option<PathBuf>, read_write: bool) -> Result<Connection, CliError> {
+    let config =
+        crate::storage::duckdb_file::config().map_err(|e| CliError::failure("database", e))?;
+    if let Some(path) = database {
+        if !read_write {
+            let metadata = std::fs::metadata(&path).map_err(|e| {
+                // The OS's own wording names neither the file nor the way
+                // out, and on Windows it is in the system's language.
+                if e.kind() == std::io::ErrorKind::NotFound {
+                    CliError::failure(
+                        "database",
+                        format!("No database file at {}", path.display()),
+                    )
+                    .with_hint("--database opens an existing file; add --read-write to create it")
+                } else {
+                    CliError::failure("database", format!("{}: {e}", path.display()))
+                }
+            })?;
+            if !metadata.is_file() {
+                return Err(CliError::failure(
+                    "database",
+                    "--database must name an existing file",
+                ));
+            }
+        }
+        let mode = if read_write {
+            AccessMode::ReadWrite
+        } else {
+            AccessMode::ReadOnly
+        };
+        let config = config
+            .access_mode(mode)
+            .map_err(|e| CliError::failure("database", e))?;
+        let conn = Connection::open_with_flags(&path, config).map_err(|e| {
+            CliError::failure(
+                "database",
+                crate::storage::duckdb_file::explain_error(
+                    &path.to_string_lossy(),
+                    e,
+                    crate::i18n::Language::En,
+                ),
+            )
+        })?;
+        crate::compute::db::preload_extensions(&conn);
+        return Ok(conn);
+    }
+    let conn = Connection::open_in_memory_with_flags(config)
+        .map_err(|e| CliError::failure("database", e))?;
+    crate::compute::db::preload_extensions(&conn);
+    Ok(conn)
 }

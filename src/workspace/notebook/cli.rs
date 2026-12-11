@@ -468,8 +468,8 @@ fn run_cells(args: &[OsString]) -> Result<(String, i32), CliError> {
     let policy = options.limits.policy()?;
     let engine =
         crate::compute::engine::Engine::open(options.database.clone(), options.read_write)?;
-    // Every cell runs on `engine`, the embedded DuckDB: said once, here.
-    let execution = crate::compute::execution::Execution::local();
+    // Every cell runs on `engine`: said once, here.
+    let execution = engine.execution();
     // Paths in the SQL start from the notebook's folder, as in the window.
     let base = file.parent().unwrap_or(Path::new(""));
     if let Some(search_path) = crate::workspace::spec::source::search_path(base) {
