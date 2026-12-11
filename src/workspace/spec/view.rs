@@ -2314,8 +2314,9 @@ impl Dashboard {
         let blocks = make(&free_block_name(&current, base));
         let text = format!("{}\n\n{}\n", current.trim_end(), blocks.trim_end());
         let end = text.len();
+        // One edit in the editor's history: ⌘Z takes the blocks back out.
         editor.update(cx, |state, cx| {
-            state.set_value(text, window, cx);
+            state.replace_all(text, window, cx);
             state.set_selected_range(end..end, cx);
         });
         self.showing_source = true;

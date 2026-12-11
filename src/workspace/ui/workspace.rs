@@ -968,7 +968,12 @@ impl Workspace {
         }
     }
 
-    /// Replace the active editor's content with a history entry.
+    /// Replace the active editor's content with SQL the sidebar made: a
+    /// history entry, a table's SELECT, a column, a metric.
+    ///
+    /// The replacement is one edit in the editor's history, so ⌘Z brings
+    /// back what was there: one click must not cost someone the query they
+    /// were writing.
     ///
     /// A dashboard's editor holds `.dash` spec rather than SQL, so the SQL goes to the query tab the reader would
     /// expect it in: the last one open, or a new one. Sending it nowhere
@@ -987,7 +992,7 @@ impl Workspace {
         };
         if let Some(tab) = self.tabs.get(self.active).and_then(WorkspaceTab::as_query) {
             tab.editor.update(cx, |editor, cx| {
-                editor.set_value(sql, window, cx);
+                editor.replace_all(sql, window, cx);
             });
         }
         self.editor_shown = true;
@@ -3236,5 +3241,58 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
         panic!("timed out waiting for the notebook's run");
+    }
+    /// SQL the sidebar puts in the editor replaces what was typed there, and
+    /// one undo brings the typed text back.
+    #[gpui_kit::test]
+    fn a_sidebar_fill_is_undone_by_one_undo(cx: &mut gpui_kit::TestAppContext) {
+        use gpui_kit::component::{Theme, ThemeMode};
+        use gpui_kit::{AppContext, WindowOptions};
+
+        let _guard = crate::compute::db::connection_guard();
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::workspace::ui::init(cx);
+            Theme::change(ThemeMode::Light, None, cx);
+        });
+        let (window, workspace) = cx
+            .update(|cx| {
+                gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+                    let state = cx.new(crate::workspace::state::AppState::new);
+                    cx.new(|cx| super::Workspace::new(state, window, cx))
+                })
+            })
+            .opened(cx)
+            .expect("open test window");
+        let text = |cx: &mut gpui_kit::TestAppContext| {
+            cx.update(|cx| workspace.read(cx).active_editor_text(cx))
+                .unwrap()
+        };
+        cx.update_window(window, |_, window, cx| {
+            workspace.update(cx, |workspace, cx| {
+                workspace.fill_active_editor(String::new(), window, cx)
+            });
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.simulate_input(window, "SELECT 'mine'");
+        cx.run_until_parked();
+        assert_eq!(text(cx), "SELECT 'mine'");
+
+        cx.update_window(window, |_, window, cx| {
+            workspace.update(cx, |workspace, cx| {
+                workspace.fill_active_editor("SELECT * FROM orders".into(), window, cx)
+            });
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert_eq!(text(cx), "SELECT * FROM orders");
+
+        #[cfg(target_os = "macos")]
+        cx.simulate_keystrokes(window, "cmd-z");
+        #[cfg(not(target_os = "macos"))]
+        cx.simulate_keystrokes(window, "ctrl-z");
+        cx.run_until_parked();
+        assert_eq!(text(cx), "SELECT 'mine'", "undo brings the typed SQL back");
     }
 }
