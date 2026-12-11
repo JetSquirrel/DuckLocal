@@ -466,20 +466,22 @@ fn run_cells(args: &[OsString]) -> Result<(String, i32), CliError> {
     let selected = |index: usize| options.only.is_empty() || options.only.contains(&index);
 
     let policy = options.limits.policy()?;
-    let conn = crate::workspace::cli::open(options.database.clone(), options.read_write)?;
-    // Every cell runs on `conn`, the embedded DuckDB: said once, here.
-    let execution = crate::compute::execution::Execution::local();
+    let engine =
+        crate::compute::engine::Engine::open(options.database.clone(), options.read_write)?;
+    // Every cell runs on `engine`: said once, here.
+    let execution = engine.execution();
     // Paths in the SQL start from the notebook's folder, as in the window.
     let base = file.parent().unwrap_or(Path::new(""));
     if let Some(search_path) = crate::workspace::spec::source::search_path(base) {
-        conn.execute_batch(&crate::compute::query::set_file_search_path(&search_path))
+        engine
+            .execute(&crate::compute::query::set_file_search_path(&search_path))
             .map_err(|e| CliError::failure("database", e))?;
     }
     // After the search path: the policy locks every setting.
     let watch = match &policy {
         Some(policy) => {
-            policy.enforce(&conn)?;
-            Some(policy.watch(&conn))
+            engine.enforce(policy)?;
+            Some(engine.watch(policy))
         }
         None => None,
     };
@@ -500,7 +502,7 @@ fn run_cells(args: &[OsString]) -> Result<(String, i32), CliError> {
         }
         let started = std::time::Instant::now();
         let (outcome, reading) = run_cell(
-            &conn,
+            &engine,
             &cell.source,
             options.limit,
             base,
@@ -613,7 +615,7 @@ fn run_cells(args: &[OsString]) -> Result<(String, i32), CliError> {
 /// The cell's result is its last statement's; with it, what the statements
 /// that ran read and made, relative paths from `base`, for the run record.
 fn run_cell(
-    conn: &duckdb::Connection,
+    engine: &crate::compute::engine::Engine,
     source: &str,
     limit: usize,
     base: &Path,
@@ -644,9 +646,9 @@ fn run_cell(
         reading.statement(&sql, base);
         let outcome = (|| {
             if let Some((policy, _)) = policy {
-                policy.admit(conn, &sql)?;
+                engine.admit(policy, &sql)?;
             }
-            crate::compute::query::run_cli_of(conn, &sql, limit).map_err(|e| {
+            engine.run_cli(&sql, limit).map_err(|e| {
                 let message = e.to_string();
                 policy
                     .and_then(|(policy, watch)| policy.classify(&message, watch))

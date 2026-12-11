@@ -10,7 +10,7 @@
 
 use std::path::{Path, PathBuf};
 
-use super::{ast, compile, model};
+use crate::context::semantic::{ast, compile, model, Refusal};
 
 /// The model's file name, in a folder.
 const MODEL_FILE: &str = "model.ossie.yaml";
@@ -189,7 +189,7 @@ fn defined_names(dashboard: &Path) -> Option<Vec<String>> {
     )
 }
 
-fn said(refusal: &super::Refusal) -> String {
+fn said(refusal: &Refusal) -> String {
     match &refusal.hint {
         Some(hint) => format!("{} ({hint})", refusal.message),
         None => refusal.message.clone(),
@@ -214,7 +214,7 @@ pub(crate) fn metric_sql(
     };
     let compiled = compile::compile(&model, &sql, &request).map_err(|refusal| said(&refusal))?;
     let body = match views {
-        Some(file) => super::expand_views(&compiled.sql, file)?,
+        Some(file) => crate::workspace::spec::source::expand_views(&compiled.sql, file)?,
         None => compiled.sql,
     };
     let file = model_path
@@ -232,6 +232,7 @@ pub(crate) fn metric_sql(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::workspace::spec::source::expand_views;
 
     fn example() -> PathBuf {
         Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/cloudtrail_investigation")
@@ -313,5 +314,123 @@ mod tests {
     fn an_unknown_metric_says_what_it_might_be() {
         let error = metric_sql(&example().join(MODEL_FILE), None, "error_cnt", None).unwrap_err();
         assert!(error.contains("error_count"), "{error}");
+    }
+
+    /// The example folder's model, run over its own data through its
+    /// dashboard's views, against the dashboard's hand-written query.
+    #[test]
+    fn the_cloudtrail_example_answers_as_its_dashboard_does() {
+        let folder = example();
+        let sql = ast::Sql::open().unwrap();
+        let model = model::load(&folder.join("model.ossie.yaml"), &sql).unwrap();
+        let request = compile::Request {
+            metrics: vec!["event_count".into(), "error_count".into()],
+            by: vec!["events.ip".into()],
+            filters: vec!["events.user_name = 'ci-deploy'".into()],
+            ..Default::default()
+        };
+        let compiled = compile::compile(&model, &sql, &request).unwrap();
+        let views = folder.join("reports/investigation.dash");
+        let semantic = expand_views(&compiled.sql, &views).unwrap();
+        let written = expand_views(
+            "SELECT ip, count(*) AS events, count(error_code) AS denied \
+             FROM events WHERE user_name = 'ci-deploy' GROUP BY ip",
+            &views,
+        )
+        .unwrap();
+        let conn = duckdb::Connection::open_in_memory().unwrap();
+        crate::compute::db::preload_extensions(&conn);
+        let mut got = rows_on(&conn, &semantic);
+        let mut want = rows_on(&conn, &written);
+        got.sort();
+        want.sort();
+        assert!(!got.is_empty());
+        assert_eq!(got, want);
+
+        // Every metric in the example can be asked for.
+        let vocabulary = crate::context::semantic::vocabulary(&model, &sql);
+        for metric in vocabulary["metrics"].as_array().unwrap() {
+            assert_eq!(metric["queryable"], true, "{metric}");
+        }
+    }
+
+    /// Every row of `sql` on `conn`, each value as text.
+    fn rows_on(conn: &duckdb::Connection, sql: &str) -> Vec<Vec<String>> {
+        let mut statement = conn
+            .prepare(&format!("SELECT CAST(COLUMNS(*) AS VARCHAR) FROM ({sql})"))
+            .unwrap_or_else(|e| panic!("{e}\n{sql}"));
+        let mut out = Vec::new();
+        let mut result = statement.query([]).unwrap();
+        while let Some(row) = result.next().unwrap() {
+            let count = row.as_ref().column_count();
+            out.push(
+                (0..count)
+                    .map(|i| row.get::<_, Option<String>>(i).unwrap().unwrap_or_default())
+                    .collect(),
+            );
+        }
+        out
+    }
+
+    #[test]
+    fn a_session_lists_the_model_and_compiles_runnable_sql() {
+        let (session, vocabulary) =
+            crate::context::semantic::session::Session::open(&example().join("model.ossie.yaml"))
+                .unwrap();
+        assert_eq!(vocabulary.name, "cloudtrail");
+        assert!(vocabulary.metrics.iter().all(|m| m.problem.is_none()));
+        let events = &vocabulary.datasets[0];
+        let time = events
+            .fields
+            .iter()
+            .find(|f| f.name == "event_time")
+            .unwrap();
+        assert!(time.is_time);
+        assert_eq!(time.reference, "events.event_time");
+
+        let request = compile::Request {
+            metrics: vec!["event_count".into(), "error_count".into()],
+            by: vec!["events.event_time:day".into()],
+            filters: vec!["events.user_name = 'ci-deploy'".into()],
+            ..Default::default()
+        };
+        let views = example().join("reports/investigation.dash");
+        let ready = session
+            .compile(&request, Some(&|sql: &str| expand_views(sql, &views)))
+            .unwrap();
+        assert_eq!(ready.base, "events");
+        assert_eq!(ready.columns.len(), 3);
+        assert!(
+            ready.runnable.starts_with(
+                "-- Metrics event_count, error_count by events.event_time:day \
+                 where events.user_name = 'ci-deploy', from model cloudtrail"
+            ),
+            "{}",
+            ready.runnable
+        );
+        // The runnable SQL brings its own sources: it runs on a bare
+        // connection, as a query tab's would.
+        let conn = duckdb::Connection::open_in_memory().unwrap();
+        crate::compute::db::preload_extensions(&conn);
+        let body = ready
+            .runnable
+            .lines()
+            .skip(1)
+            .collect::<Vec<_>>()
+            .join("\n");
+        let rows: i64 = conn
+            .query_row(&format!("SELECT count(*) FROM ({body})"), [], |r| r.get(0))
+            .unwrap();
+        assert!(rows > 0);
+
+        // A refusal comes back by kind, as the CLI's does.
+        let unknown = compile::Request {
+            metrics: vec!["no_such_metric".into()],
+            ..Default::default()
+        };
+        assert_eq!(
+            session.compile(&unknown, None).unwrap_err().kind,
+            "metric_unknown_name"
+        );
     }
 }

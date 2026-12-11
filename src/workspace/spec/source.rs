@@ -185,6 +185,31 @@ fn statement_body(sql: &str) -> &str {
     }
 }
 
+/// `sql` with the source and view blocks of the dashboard at `file` in front
+/// of it, as the dashboard's own queries get them. The problem is said as
+/// text: the window shows it. A semantic model's datasets often read what a
+/// dashboard's blocks define, so its compiled SQL is put through this too.
+pub(crate) fn expand_views(sql: &str, file: &Path) -> Result<String, String> {
+    let text = std::fs::read_to_string(file).map_err(|e| format!("{}: {e}", file.display()))?;
+    let parsed = super::model::parse(&text)
+        .map_err(|e| format!("{}:{}: {}", file.display(), e.line, e.message))?;
+    let spec = super::model::validate(&parsed).map_err(|diagnostics| {
+        diagnostics
+            .first()
+            .map(|d| format!("{}:{}: {}", file.display(), d.line, d.message))
+            .unwrap_or_else(|| format!("{} is not a valid dashboard", file.display()))
+    })?;
+    if let Some((view, message)) = unsound_view(&spec.views) {
+        return Err(format!(
+            "{}: view {:?}: {message}",
+            file.display(),
+            view.name
+        ));
+    }
+    let base = base_of(file);
+    Ok(expand(sql, &spec.sources, &spec.views, &base))
+}
+
 /// The first view whose SQL is not a single read-only statement, and why.
 /// A view's SQL runs inside every query that names it, so it is held to what
 /// a query is, and judged on its own: SQL that only parses once it is inside

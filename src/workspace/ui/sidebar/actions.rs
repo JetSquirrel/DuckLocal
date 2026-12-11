@@ -60,11 +60,10 @@ impl Sidebar {
         let state = self.state.clone();
         cx.spawn_in(window, async move |_, cx| {
             let (result, catalog) = smol::unblock(move || {
-                let result =
-                    crate::compute::db::with_connection(|conn| Ok(conn.execute_batch(&sql)?));
+                let result = crate::compute::db::execute(&sql);
                 let catalog = result
                     .is_ok()
-                    .then(|| crate::context::catalog::schema::load_catalog().unwrap_or_default());
+                    .then(|| crate::compute::catalog::load_catalog().unwrap_or_default());
                 (result, catalog)
             })
             .await;
@@ -104,7 +103,7 @@ impl Sidebar {
         cx.spawn(async move |this, cx| {
             let (catalog, attached) = smol::unblock(|| {
                 (
-                    crate::context::catalog::schema::load_catalog().unwrap_or_default(),
+                    crate::compute::catalog::load_catalog().unwrap_or_default(),
                     crate::workspace::state::load_attached_files(),
                 )
             })
@@ -131,13 +130,7 @@ impl Sidebar {
     ) {
         let state = self.state.clone();
         cx.spawn_in(window, async move |_, cx| {
-            let result = smol::unblock(move || {
-                crate::compute::db::with_connection(|conn| {
-                    conn.execute_batch(&format!("USE {}", crate::sql::ident(&name)))?;
-                    Ok(crate::compute::script::search_path_of(conn))
-                })
-            })
-            .await;
+            let result = smol::unblock(move || crate::compute::script::use_database(&name)).await;
             cx.update(|window, cx| match result {
                 Ok(search_path) => {
                     state.update(cx, |state, cx| state.set_search_path(search_path, cx));
@@ -192,10 +185,7 @@ impl Sidebar {
             let (removed, failed) = smol::unblock(move || {
                 let mut failed = Vec::new();
                 for file in &files {
-                    let result = crate::compute::db::with_connection(|conn| {
-                        crate::compute::db::drop_registered_relation(conn, &file.view_name)?;
-                        crate::storage::history::remove_attached_file(file.id)
-                    });
+                    let result = crate::compute::db::forget_file(&file.view_name, file.id);
                     if let Err(error) = result {
                         failed.push((file.view_name.clone(), error.to_string()));
                     }
@@ -222,7 +212,7 @@ impl Sidebar {
             if removed > 0 || !failed.is_empty() {
                 let (catalog, attached) = smol::unblock(|| {
                     (
-                        crate::context::catalog::schema::load_catalog().unwrap_or_default(),
+                        crate::compute::catalog::load_catalog().unwrap_or_default(),
                         crate::workspace::state::load_attached_files(),
                     )
                 })
@@ -311,17 +301,13 @@ impl Sidebar {
         let state = self.state.clone();
         cx.spawn_in(window, async move |this, cx| {
             let sql = alter_column_type_sql(&column, &new_type);
-            let result = smol::unblock(move || -> anyhow::Result<()> {
-                crate::compute::db::with_connection(|conn| {
-                    conn.execute_batch(&sql)?;
-                    Ok(())
-                })
-            })
-            .await;
+            let result =
+                smol::unblock(move || -> anyhow::Result<()> { crate::compute::db::execute(&sql) })
+                    .await;
             let outcome = match result {
                 Ok(()) => {
                     let catalog = smol::unblock(|| {
-                        crate::context::catalog::schema::load_catalog().unwrap_or_default()
+                        crate::compute::catalog::load_catalog().unwrap_or_default()
                     })
                     .await;
                     Ok(catalog)

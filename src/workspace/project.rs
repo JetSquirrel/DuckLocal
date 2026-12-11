@@ -162,16 +162,9 @@ fn exists(path: &Path) -> bool {
     if !is_glob(&text) {
         return path.exists();
     }
-    crate::workspace::cli::open(None, false)
+    crate::compute::engine::Engine::open(None, false)
         .ok()
-        .and_then(|conn| {
-            conn.query_row(
-                "SELECT count(*) FROM glob(?)",
-                [text.replace('\\', "/")],
-                |row| row.get::<_, i64>(0),
-            )
-            .ok()
-        })
+        .and_then(|engine| engine.glob_count(&text.replace('\\', "/")).ok())
         .is_some_and(|count| count > 0)
 }
 
@@ -342,23 +335,10 @@ fn check_dashboard(
 
 /// DuckDB's version, and how each extension stands on this machine.
 fn engine() -> (Option<String>, Vec<(String, bool, bool)>) {
-    let Ok(conn) = crate::workspace::cli::open(None, false) else {
-        return (None, Vec::new());
-    };
-    let version = conn
-        .query_row("SELECT library_version FROM pragma_version()", [], |row| {
-            row.get(0)
-        })
-        .ok();
-    let extensions = conn
-        .prepare("SELECT extension_name, installed, loaded FROM duckdb_extensions()")
-        .and_then(|mut statement| {
-            statement
-                .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
-                .collect()
-        })
-        .unwrap_or_default();
-    (version, extensions)
+    match crate::compute::engine::Engine::open(None, false) {
+        Ok(engine) => engine.engine_report(),
+        Err(_) => (None, Vec::new()),
+    }
 }
 
 fn check_project(manifest_path: &Path) -> Result<Value, CliError> {

@@ -115,6 +115,38 @@ pub enum ExtensionAction {
     Update,
 }
 
+/// [`load_at_launch_of`] on the window's connection: what failed to load.
+pub fn load_at_launch() -> Vec<String> {
+    crate::compute::db::with_connection(|conn| Ok(load_at_launch_of(conn))).unwrap_or_default()
+}
+
+/// [`list_of`] on the window's connection.
+pub fn list() -> Result<Vec<ExtensionInfo>> {
+    crate::compute::db::with_connection(list_of)
+}
+
+/// [`remember_loaded_of`] on the window's connection.
+pub fn remember_loaded() -> Result<()> {
+    crate::compute::db::with_connection(remember_loaded_of)
+}
+
+/// The sidebar's button on the window's connection: `action` on a listed
+/// extension (a load is remembered for the next launch), or, `typed`, an
+/// install from the community repository.
+pub fn act(name: &str, action: ExtensionAction, typed: bool) -> Result<()> {
+    crate::compute::db::with_connection(|conn| {
+        if typed {
+            return install_community_of(conn, name);
+        }
+        apply_of(conn, name, action)?;
+        if action == ExtensionAction::Load {
+            // Loaded, whatever remembering it does.
+            let _ = remember_loaded_of(conn);
+        }
+        Ok(())
+    })
+}
+
 /// Every extension the engine knows of: loaded first, then installed, then
 /// the rest, each group by name.
 pub fn list_of(conn: &Connection) -> Result<Vec<ExtensionInfo>> {

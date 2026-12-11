@@ -11,10 +11,10 @@ use super::model::{
     ColumnRef, DatabaseRef, FileRef, MetricRef, SchemaNodeKind, SchemaNodeMeta, TableRef,
 };
 use super::s3::{s3_children_items, S3Browse};
-use crate::context::catalog::schema::{DatabaseInfo, NodeKind, TableInfo};
-use crate::context::semantic::browse::ModelEntry;
+use crate::compute::catalog::{DatabaseInfo, NodeKind, TableInfo};
 use crate::i18n::tr;
 use crate::workspace::recents::{RecentDocument, RecentKind};
+use crate::workspace::semantic::ModelEntry;
 use crate::workspace::state::{format_rows, AttachedFileView};
 
 pub(super) fn build_tree_items(

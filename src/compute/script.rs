@@ -284,9 +284,24 @@ pub fn run_of(conn: &Connection, script: &str) -> ScriptOutcome {
     ScriptOutcome {
         steps,
         search_path: search_path_of(conn),
-        // `conn` is the embedded DuckDB.
-        execution: crate::compute::execution::Execution::local(),
+        // `conn` is the window's.
+        execution: crate::compute::db::target().execution(),
     }
+}
+
+/// Where unqualified names resolve on the window's connection; `None` when
+/// it cannot be read.
+pub fn search_path() -> Option<SearchPath> {
+    crate::compute::db::with_connection(|conn| Ok(search_path_of(conn))).unwrap_or(None)
+}
+
+/// `USE database` on the window's connection, answering where names resolve
+/// after it.
+pub fn use_database(database: &str) -> anyhow::Result<Option<SearchPath>> {
+    crate::compute::db::with_connection(|conn| {
+        conn.execute_batch(&format!("USE {}", crate::sql::ident(database)))?;
+        Ok(search_path_of(conn))
+    })
 }
 
 pub fn search_path_of(conn: &Connection) -> Option<SearchPath> {

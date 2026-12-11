@@ -98,7 +98,7 @@ fn store_in(root: &Path, notebook: &Path, sql: &str, result: &QueryResult) -> Re
     std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     let parquet = stem.with_extension("parquet");
     let partial = stem.with_extension("parquet.partial");
-    write_parquet(&partial, result).map_err(|e| e.to_string())?;
+    crate::compute::query::save_text_parquet(&partial, result).map_err(|e| e.to_string())?;
     std::fs::rename(&partial, &parquet).map_err(|e| format!("{}: {e}", parquet.display()))?;
     let meta = json!({
         "version": VERSION,
@@ -115,30 +115,6 @@ fn store_in(root: &Path, notebook: &Path, sql: &str, result: &QueryResult) -> Re
     let json_path = stem.with_extension("json");
     std::fs::write(&json_path, meta.to_string())
         .map_err(|e| format!("{}: {e}", json_path.display()))
-}
-
-/// The rows, one VARCHAR column each (`c0`, `c1`, …): a SQL NULL as null.
-fn write_parquet(path: &Path, result: &QueryResult) -> duckdb::Result<()> {
-    let conn = duckdb::Connection::open_in_memory()?;
-    let width = result.columns.len().max(1);
-    let columns: Vec<String> = (0..width).map(|ix| format!("c{ix} VARCHAR")).collect();
-    conn.execute_batch(&format!("CREATE TABLE r ({})", columns.join(", ")))?;
-    {
-        let mut appender = conn.appender("r")?;
-        for (row_ix, row) in result.rows.iter().enumerate() {
-            let cells = (0..width).map(|ix| {
-                row.get(ix)
-                    .filter(|_| !result.is_sql_null(row_ix, ix))
-                    .map(String::as_str)
-            });
-            appender.append_row(duckdb::appender_params_from_iter(cells))?;
-        }
-        appender.flush()?;
-    }
-    conn.execute_batch(&format!(
-        "COPY r TO {} (FORMAT parquet, COMPRESSION zstd)",
-        crate::sql::literal(&path.to_string_lossy())
-    ))
 }
 
 fn load_in(root: &Path, notebook: &Path, sql: &str) -> Option<QueryResult> {
@@ -158,33 +134,8 @@ fn load_in(root: &Path, notebook: &Path, sql: &str) -> Option<QueryResult> {
         })
         .collect();
     let parquet = stem.with_extension("parquet");
-    let conn = duckdb::Connection::open_in_memory().ok()?;
-    let mut statement = conn
-        .prepare(&format!(
-            "SELECT * FROM read_parquet({})",
-            crate::sql::literal(&parquet.to_string_lossy())
-        ))
-        .ok()?;
     let width = columns.len();
-    let mut rows = Vec::new();
-    let mut text_nulls = std::collections::HashSet::new();
-    let mut read = statement.query([]).ok()?;
-    while let Some(row) = read.next().ok()? {
-        let mut cells = Vec::with_capacity(width);
-        for ix in 0..width {
-            let cell: Option<String> = row.get(ix).ok()?;
-            match cell {
-                Some(text) => {
-                    if text == "NULL" {
-                        text_nulls.insert((rows.len(), ix));
-                    }
-                    cells.push(text);
-                }
-                None => cells.push("NULL".to_string()),
-            }
-        }
-        rows.push(cells);
-    }
+    let (rows, text_nulls) = crate::compute::query::load_text_parquet(&parquet, width)?;
     if Some(rows.len() as u64) != meta["rows"].as_u64() {
         return None;
     }

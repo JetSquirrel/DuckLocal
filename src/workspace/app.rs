@@ -548,8 +548,7 @@ impl DuckLocalApp {
     fn add_connections(&self, snapshot: &mut serde_json::Value, cx: &App) {
         use crate::context::catalog::connections;
         let state = self.state.read(cx);
-        let databases =
-            crate::compute::db::try_with_connection(connections::databases_of).and_then(Result::ok);
+        let databases = crate::compute::catalog::databases_now();
         snapshot["connections"] =
             connections::describe(state.s3_config.as_ref(), databases.as_deref());
         // Where each result's data is. Where it was computed is the result's

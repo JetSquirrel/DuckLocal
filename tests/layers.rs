@@ -31,7 +31,17 @@
 //! A second rule keeps the DuckDB connection inside compute. A file outside
 //! it that names `duckdb::` or borrows the connection (`db::with_connection`)
 //! runs its SQL on this machine whatever execution target a run chose
-//! (`docs/adr/0001-*`). Those files are listed in `RAW` the same way.
+//! (`docs/adr/0001-*`). Those files are listed in `RAW` the same way. The
+//! rest ask compute by name: the window through functions on its shared
+//! connection, a command through its `compute::engine::Engine`, which never
+//! hands the connection out.
+//!
+//! A third keeps compute the one that says where a query ran: outside it,
+//! shipped code makes no `Execution` of its own (`Execution::local()`,
+//! `Execution { … }`, `Target::Local.execution()`); it may read one, and
+//! match on its target to label it. A result's execution comes from the
+//! target that ran it, so a run moved to another target cannot go on
+//! reporting this machine.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -61,106 +71,14 @@ const UNRANKED: [&str; 4] = [
 ];
 
 /// Crossings that exist today: (file under `src/`, module it reaches, why).
-const KNOWN: &[(&str, &str, &str)] = &[
-    (
-        "context/semantic/mod.rs",
-        "workspace::spec",
-        "puts a dashboard's views in front of a compiled request",
-    ),
-    (
-        "context/semantic/browse.rs",
-        "workspace::spec",
-        "reads the dashboards that use the model",
-    ),
-    (
-        "context/semantic/browse.rs",
-        "workspace::project",
-        "finds the model through the project manifest",
-    ),
-];
+const KNOWN: &[(&str, &str, &str)] = &[];
 
 /// Files outside compute that hold the DuckDB connection today, and what
 /// for. Code under `#[cfg(test)]` is not counted: a test may open a database.
-const RAW: &[(&str, &str)] = &[
-    (
-        "context/catalog/connections.rs",
-        "lists the attached databases from the connection",
-    ),
-    (
-        "context/catalog/schema.rs",
-        "reads the catalog from the connection",
-    ),
-    (
-        "context/catalog/lineage.rs",
-        "expands globs and parses statements on a scratch connection",
-    ),
-    (
-        "context/semantic/ast.rs",
-        "parses SQL on a connection of its own",
-    ),
-    (
-        "storage/duckdb_file.rs",
-        "asks the linked library for its version",
-    ),
-    (
-        "workspace/app.rs",
-        "lists the attached databases for the window",
-    ),
-    ("workspace/cli.rs", "the CLI opens its own connection"),
-    (
-        "workspace/schema_cli.rs",
-        "`ducklocal schema` describes relations on the CLI's connection",
-    ),
-    (
-        "workspace/notebook/cli.rs",
-        "runs a notebook's cells on the CLI's connection",
-    ),
-    (
-        "workspace/notebook/cache.rs",
-        "writes and reads cached results as Parquet on a scratch connection",
-    ),
-    (
-        "workspace/spec/mod.rs",
-        "checks a dashboard's SQL on a scratch connection",
-    ),
-    (
-        "workspace/state.rs",
-        "attaches, detaches and saves databases",
-    ),
-    (
-        "workspace/ui/column_overview.rs",
-        "profiles a relation under the connection's lock",
-    ),
-    (
-        "workspace/ui/mod.rs",
-        "reads the search path after the catalog changes",
-    ),
-    (
-        "workspace/ui/results.rs",
-        "runs the grouped and chart queries",
-    ),
-    ("workspace/ui/run.rs", "notes the extensions a run loaded"),
-    (
-        "workspace/ui/scroll_bench.rs",
-        "the scroll benchmark fills a scratch database",
-    ),
-    (
-        "workspace/ui/sidebar/actions.rs",
-        "runs the sidebar's statements (USE, DROP, …)",
-    ),
-    (
-        "workspace/ui/sidebar/extensions.rs",
-        "lists and loads extensions",
-    ),
-    (
-        "workspace/ui/title_bar.rs",
-        "creates the session's S3 secret",
-    ),
-    (
-        "workspace/ui/workspace.rs",
-        "explains and profiles a statement",
-    ),
-];
+const RAW: &[(&str, &str)] = &[(
+    "storage/duckdb_file.rs",
+    "the file format every connection opens with, and the linked library's version; it opens none",
+)];
 
 /// The history store is a DuckDB file of its own, never the query connection.
 const OWN_STORE: [&str; 1] = ["storage/history.rs"];
@@ -412,4 +330,55 @@ fn paths_finds_root_aliases_and_groups() {
     assert!(paths("use crate::{compute::db, workspace::history};").grouped);
     assert!(paths("use crate::{\n    workspace::history,\n};").grouped);
     assert!(!paths("use crate::compute::db::{self, open};").grouped);
+}
+
+/// Whether shipped code makes an `Execution` of its own.
+fn claims_execution(text: &str) -> bool {
+    shipped(text).lines().any(|line| {
+        !line.trim_start().starts_with("//")
+            && (line.contains("Execution::local(")
+                || line.contains("Target::Local.")
+                || line.contains("Execution {"))
+    })
+}
+
+#[test]
+fn only_compute_says_where_a_query_ran() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut files = Vec::new();
+    sources(&root, &mut files);
+    let mut claims = Vec::new();
+    for file in &files {
+        let rel = file
+            .strip_prefix(&root)
+            .unwrap()
+            .to_string_lossy()
+            .replace('\\', "/");
+        let test_only = rel.ends_with("/tests.rs") || rel.ends_with("_tests.rs");
+        if UNRANKED.contains(&rel.as_str()) || rel.starts_with("compute/") || test_only {
+            continue;
+        }
+        if claims_execution(&std::fs::read_to_string(file).unwrap()) {
+            claims.push(rel);
+        }
+    }
+    assert!(
+        claims.is_empty(),
+        "these say where a query ran: {claims:?}. Take it from what ran it \
+         (an Engine's execution(), or compute::db::target())"
+    );
+}
+
+#[test]
+fn claims_execution_reads_shipped_code_only() {
+    assert!(claims_execution("let e = Execution::local();"));
+    assert!(claims_execution("let e = Target::Local.execution();"));
+    assert!(!claims_execution(
+        "match t { Some(Target::Local) => 1, None => 0 }"
+    ));
+    assert!(!claims_execution("// Execution::local() is compute's"));
+    assert!(!claims_execution(
+        "fn f() {}\n#[cfg(test)]\nmod tests {\n    let e = Execution::local();\n}"
+    ));
+    assert!(!claims_execution("let execution = engine.execution();"));
 }

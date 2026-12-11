@@ -4,7 +4,6 @@ use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::sync::LazyLock;
 
-use duckdb::{AccessMode, Connection};
 use serde_json::json;
 
 pub(crate) use crate::args::{
@@ -248,28 +247,8 @@ pub(crate) fn with_keyword_hint(error: CliError, sql: &str) -> CliError {
     }
 }
 
-static DUCKDB_KEYWORDS: LazyLock<HashMap<String, String>> = LazyLock::new(|| {
-    let mut map = HashMap::new();
-    let Ok(config) = crate::storage::duckdb_file::config().and_then(|c| c.with("threads", "1"))
-    else {
-        return map;
-    };
-    let Ok(conn) = Connection::open_in_memory_with_flags(config) else {
-        return map;
-    };
-    if let Ok(mut stmt) =
-        conn.prepare("SELECT keyword_name, keyword_category FROM duckdb_keywords()")
-    {
-        if let Ok(rows) = stmt.query_map([], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-        }) {
-            for (name, category) in rows.flatten() {
-                map.insert(name, category);
-            }
-        }
-    }
-    map
-});
+static DUCKDB_KEYWORDS: LazyLock<HashMap<String, String>> =
+    LazyLock::new(crate::compute::parse::keywords);
 
 pub(crate) fn is_reserved_keyword(name: &str) -> bool {
     DUCKDB_KEYWORDS.is_empty()
@@ -544,16 +523,16 @@ pub(crate) fn execute(
     let run = || -> Result<_, CliError> {
         validate_sql(sql).map_err(|e| with_keyword_hint(e, sql))?;
         let policy = limits.policy()?;
-        let conn = open(database.clone(), read_write)?;
+        let engine = crate::compute::engine::Engine::open(database.clone(), read_write)?;
         let watch = match &policy {
             Some(policy) => {
-                policy.enforce(&conn)?;
-                policy.admit(&conn, sql)?;
-                Some(policy.watch(&conn))
+                engine.enforce(policy)?;
+                engine.admit(policy, sql)?;
+                Some(engine.watch(policy))
             }
             None => None,
         };
-        let result = crate::compute::query::run_cli_of(&conn, sql, limit).map_err(|e| {
+        let result = engine.run_cli(sql, limit).map_err(|e| {
             let message = e.to_string();
             match (&policy, &watch) {
                 (Some(policy), Some(watch)) => policy.classify(&message, watch),
@@ -605,62 +584,6 @@ pub(crate) fn write_result(
     output
 }
 
-/// The connection every subcommand runs on: its own, never the GUI's, from
-/// the shared [`crate::storage::duckdb_file::config`] (no extension auto-installation), with a
-/// file database read-only unless the caller asked for writes.
-#[hotpath::measure]
-pub(crate) fn open(database: Option<PathBuf>, read_write: bool) -> Result<Connection, CliError> {
-    let config =
-        crate::storage::duckdb_file::config().map_err(|e| CliError::failure("database", e))?;
-    if let Some(path) = database {
-        if !read_write {
-            let metadata = std::fs::metadata(&path).map_err(|e| {
-                // The OS's own wording names neither the file nor the way
-                // out, and on Windows it is in the system's language.
-                if e.kind() == std::io::ErrorKind::NotFound {
-                    CliError::failure(
-                        "database",
-                        format!("No database file at {}", path.display()),
-                    )
-                    .with_hint("--database opens an existing file; add --read-write to create it")
-                } else {
-                    CliError::failure("database", format!("{}: {e}", path.display()))
-                }
-            })?;
-            if !metadata.is_file() {
-                return Err(CliError::failure(
-                    "database",
-                    "--database must name an existing file",
-                ));
-            }
-        }
-        let mode = if read_write {
-            AccessMode::ReadWrite
-        } else {
-            AccessMode::ReadOnly
-        };
-        let config = config
-            .access_mode(mode)
-            .map_err(|e| CliError::failure("database", e))?;
-        let conn = Connection::open_with_flags(&path, config).map_err(|e| {
-            CliError::failure(
-                "database",
-                crate::storage::duckdb_file::explain_error(
-                    &path.to_string_lossy(),
-                    e,
-                    crate::i18n::Language::En,
-                ),
-            )
-        })?;
-        crate::compute::db::preload_extensions(&conn);
-        return Ok(conn);
-    }
-    let conn = Connection::open_in_memory_with_flags(config)
-        .map_err(|e| CliError::failure("database", e))?;
-    crate::compute::db::preload_extensions(&conn);
-    Ok(conn)
-}
-
 /// `ducklocal profile TARGET [--database PATH]`: the deprecated spelling of
 /// `schema TARGET --stats`, kept so released scripts keep working.
 ///
@@ -708,7 +631,7 @@ pub(crate) fn profile_target(
     only: Option<&[String]>,
     catalog_relation: Option<&str>,
 ) -> Result<String, CliError> {
-    let conn = open(database, false)?;
+    let engine = crate::compute::engine::Engine::open(database, false)?;
     // A target that names nothing is a mistake in the arguments, and reporting
     // it as a SQL failure would send a caller looking at their data instead of
     // at their command line — it is still an argument error even though
@@ -716,10 +639,12 @@ pub(crate) fn profile_target(
     // so its first sheet is imported into the connection to be profiled.
     let relation = match catalog_relation {
         Some(from) => from.to_owned(),
-        None => crate::compute::profile::relation_of(&conn, target)
+        None => engine
+            .relation_of(target)
             .map_err(|e| CliError::argument(e.to_string()))?,
     };
-    let all = crate::compute::profile::describe(&conn, &relation)
+    let all = engine
+        .describe_relation(&relation)
         .map_err(|error| CliError::failure("sql", error))?;
     let (columns, of) = match only {
         None => (all, None),
@@ -755,8 +680,9 @@ pub(crate) fn profile_target(
             (picked, Some(of))
         }
     };
-    let profile =
-        crate::compute::profile::run(&conn, target, &relation, &columns, of).map_err(|error| {
+    let profile = engine
+        .profile(target, &relation, &columns, of)
+        .map_err(|error| {
             let failure = CliError::failure("sql", &error);
             // Exact distinct counts and medians hold state in proportion to the
             // values they see. Batching bounds that for typical columns; a relation
@@ -990,7 +916,7 @@ mod tests {
         let message = match validate_sql(sql) {
             Err(error) => error.message,
             Ok(()) => {
-                let conn = Connection::open_in_memory().unwrap();
+                let conn = duckdb::Connection::open_in_memory().unwrap();
                 match conn.prepare(sql) {
                     Err(error) => error.to_string(),
                     Ok(_) => return None,
@@ -1022,7 +948,10 @@ mod tests {
         ] {
             assert!(validate_sql(sql).is_ok(), "{sql}");
             assert!(
-                Connection::open_in_memory().unwrap().prepare(sql).is_ok(),
+                duckdb::Connection::open_in_memory()
+                    .unwrap()
+                    .prepare(sql)
+                    .is_ok(),
                 "{sql}"
             );
         }

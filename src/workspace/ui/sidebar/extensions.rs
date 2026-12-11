@@ -46,7 +46,7 @@ impl Sidebar {
         cx.spawn(async move |this, cx| {
             let (result, at_launch) = smol::unblock(|| {
                 (
-                    crate::compute::db::with_connection(crate::compute::extensions::list_of),
+                    crate::compute::extensions::list(),
                     crate::compute::extensions::at_launch(),
                 )
             })
@@ -100,21 +100,9 @@ impl Sidebar {
         cx.notify();
         cx.spawn_in(window, async move |this, cx| {
             let target = name.clone();
-            let result = smol::unblock(move || {
-                crate::compute::db::with_connection(|conn| {
-                    if typed {
-                        crate::compute::extensions::install_community_of(conn, &target)
-                    } else {
-                        crate::compute::extensions::apply_of(conn, &target, action)?;
-                        if action == ExtensionAction::Load {
-                            // Loaded, whatever remembering it does.
-                            let _ = crate::compute::extensions::remember_loaded_of(conn);
-                        }
-                        Ok(())
-                    }
-                })
-            })
-            .await;
+            let result =
+                smol::unblock(move || crate::compute::extensions::act(&target, action, typed))
+                    .await;
             this.update_in(cx, |this, window, cx| {
                 this.extension_busy = None;
                 let key = match action {
