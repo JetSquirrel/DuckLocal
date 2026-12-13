@@ -63,7 +63,8 @@ Each of these is exit 2, kind `argument`, and nothing runs:
 - a `NAME` the spec has no filter for (the message names the closest one, as other `check` names do);
 - `--pick` on a typed filter, or `--set` on a click filter (the message names the right flag);
 - a click filter picked twice that is not `multiple`, or a typed filter set twice;
-- `--set` text that does not parse. The message is the parse error the window shows under the box, and names the filter.
+- `--set` text that does not parse. The message is the parse error the window shows under the box, and names the filter;
+- `--preview` with `--summary`, because one is rows and the other is one line of counts (added while building `--preview`).
 
 A spec mistake still comes first: a file that does not validate reports its diagnostics (exit 2, kind `spec`) before any flag is read against it.
 

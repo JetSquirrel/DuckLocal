@@ -118,13 +118,19 @@ pub(crate) fn publish(mut body: Value, actions: &ActionLog) -> Value {
     let revision = revision(&body);
     body["schema_version"] = json!(SCHEMA_VERSION);
     body["revision"] = json!(revision);
-    body["limits"] = json!({
+    body["limits"] = preview_limits();
+    body["actions"] = json!(actions.entries());
+    body
+}
+
+/// The bounds on every preview [`bounded_preview`] makes, as the state and
+/// `check --preview` both report them.
+pub(crate) fn preview_limits() -> Value {
+    json!({
         "preview_rows": crate::workspace::remote::STATE_PREVIEW_ROWS,
         "preview_cell_chars": PREVIEW_CELL_CHARS,
         "preview_bytes": PREVIEW_BYTES,
-    });
-    body["actions"] = json!(actions.entries());
-    body
+    })
 }
 
 /// Keep SQL that may hold a key out of what an agent reads, by the check a

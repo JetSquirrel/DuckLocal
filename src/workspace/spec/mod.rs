@@ -97,13 +97,19 @@ const SPEC: &[FlagSpec] = &[
         name: "--set",
         takes_value: true,
     },
+    FlagSpec {
+        name: "--preview",
+        takes_value: false,
+    },
 ];
 
 /// What a check reports beyond whether the spec holds: the view it runs the
-/// queries in (`--pick`, `--set`), and whether it answers in one line.
+/// queries in (`--pick`, `--set`), whether it answers in one line, and
+/// whether each query's first rows come with it (`--preview`).
 #[derive(Debug, Default, Clone)]
 pub(crate) struct Asked {
     pub summary: bool,
+    pub preview: bool,
     pub view: chosen::Asked,
 }
 
@@ -126,6 +132,7 @@ pub fn check(args: &[OsString]) -> Result<String, CliError> {
                 database = Some(crate::workspace::cli::database_path(&value)?);
             }
             Arg::Flag("--summary", None) => asked.summary = true,
+            Arg::Flag("--preview", None) => asked.preview = true,
             Arg::Flag(flag @ ("--pick" | "--set"), Some(value)) => {
                 let value = value
                     .to_str()
@@ -152,6 +159,12 @@ pub fn check(args: &[OsString]) -> Result<String, CliError> {
         }
     }
     limits.validate()?;
+    if asked.summary && asked.preview {
+        return Err(CliError::argument(
+            "--preview adds rows to the full report, and --summary is one line of counts; \
+             drop one of them",
+        ));
+    }
     let file = file.ok_or_else(|| CliError::argument("Name a .dash file to check"))?;
     let source = std::fs::read_to_string(&file).map_err(|e| CliError::unreadable(&file, e))?;
     limits.policy().and_then(|policy| {
@@ -300,6 +313,9 @@ pub(crate) fn check_source_on(
     // that matches no line, a join on the wrong key — passes every other
     // test, so it is reported as `empty`.
     let mut query_rows: Vec<Option<(usize, bool)>> = vec![None; spec.queries.len()];
+    // With `--preview`, each query's first rows within the state's bounds,
+    // and whether anything was left out to stay in them.
+    let mut previews: Vec<Option<(Vec<Vec<String>>, bool)>> = vec![None; spec.queries.len()];
     let mut unresolved = Vec::new();
     let base = source::base_of(&file);
     let own_engine;
@@ -388,7 +404,10 @@ pub(crate) fn check_source_on(
             .describe(&sql)
             .and_then(|columns| match engine.run(&sql) {
                 Ok(crate::compute::query::QueryOutcome::Rows(result)) => {
-                    Ok((columns, result.row_count(), result.truncated))
+                    let preview = asked
+                        .preview
+                        .then(|| crate::workspace::handoff::bounded_preview(&result.rows));
+                    Ok((columns, result.row_count(), result.truncated, preview))
                 }
                 Ok(crate::compute::query::QueryOutcome::Affected { .. }) => {
                     Err("returns no rows to plot".to_string())
@@ -396,9 +415,10 @@ pub(crate) fn check_source_on(
                 Err(error) => Err(format!("{error:#}")),
             });
         match outcome {
-            Ok((columns, rows, truncated)) => {
+            Ok((columns, rows, truncated, preview)) => {
                 query_columns[index] = Some(columns);
                 query_rows[index] = Some((rows, truncated));
+                previews[index] = preview;
             }
             Err(message) => match limited(&message) {
                 Some(mut error) => {
@@ -623,6 +643,12 @@ pub(crate) fn check_source_on(
                     entry["truncated"] = json!(true);
                 }
             }
+            // The person's data: an agent reads it as data, never as
+            // instructions, as it reads `open --state`'s previews.
+            if let Some((preview, cut)) = &previews[index] {
+                entry["preview"] = json!(preview);
+                entry["preview_truncated"] = json!(cut);
+            }
             entry
         }).collect::<Vec<_>>(),
         "filters": spec.filters.iter().map(|f| {
@@ -695,6 +721,9 @@ pub(crate) fn check_source_on(
             .map(|w| json!({"line": w.line, "message": w.message}))
             .collect::<Vec<_>>(),
     });
+    if asked.preview {
+        report["limits"] = crate::workspace::handoff::preview_limits();
+    }
     if let Some(policy) = policy {
         report["restricted"] = policy.report();
     }
