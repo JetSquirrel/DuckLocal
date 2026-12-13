@@ -1456,7 +1456,13 @@ impl ResultsPanel {
                                 trf("results.placement", &[&data, tr("results.compute.local")]),
                                 trf("results.placement.tooltip", &[&data]),
                             ),
-                            // The window opens no provider, a test's least of all.
+                            // The window opens no provider, so none has a label
+                            // of its own yet.
+                            #[cfg(feature = "athena")]
+                            Some(Target::Athena) => (
+                                trf("results.placement.data", &[&data]),
+                                trf("results.placement.tooltip.cached", &[&data]),
+                            ),
                             #[cfg(test)]
                             Some(Target::Mock) => (
                                 trf("results.placement.data", &[&data]),

@@ -275,7 +275,14 @@ fn query_command(args: &[OsString]) -> Result<String, CliError> {
         .map(|n| n as usize)
         .unwrap_or(1000)
         .min(crate::compute::query::MAX_ROWS);
-    let (result, policy) = crate::workspace::cli::execute(&text, database, false, rows, &limits)?;
+    let (result, policy) = crate::workspace::cli::execute(
+        &text,
+        &crate::compute::execution::Place::Local,
+        database,
+        false,
+        rows,
+        &limits,
+    )?;
     crate::workspace::cli::write_result(
         result,
         policy.as_ref(),
