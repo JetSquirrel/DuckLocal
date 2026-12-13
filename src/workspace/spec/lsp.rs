@@ -251,9 +251,10 @@ fn publish(
 
 /// Every complaint about the document, in the order `check` would list them:
 /// the parse error alone, else every semantic diagnostic, plus each query's
-/// SQL through the real DuckDB parser when a database was named. All
-/// severities are errors: every one of these is a file `check` rejects and
-/// the GUI refuses to draw, not a style note.
+/// SQL through the real DuckDB parser when a database was named. Those are
+/// errors: each is a file `check` rejects and the GUI refuses to draw. A file
+/// with none also gets `check`'s warnings — a query no plot draws, a filter
+/// that narrows nothing — as warnings: it draws, but not as meant.
 fn diagnose(source: &str, database: Option<&std::path::Path>) -> Vec<lsp_types::Diagnostic> {
     let file = match model::parse(source) {
         Ok(file) => file,
@@ -290,6 +291,16 @@ fn diagnose(source: &str, database: Option<&std::path::Path>) -> Vec<lsp_types::
                 ));
             }
         }
+    }
+    if out.is_empty() {
+        out.extend(
+            model::warnings(&spec)
+                .into_iter()
+                .map(|w| lsp_types::Diagnostic {
+                    severity: Some(DiagnosticSeverity::WARNING),
+                    ..diagnostic(span_range(source, w.span), w.message)
+                }),
+        );
     }
     out
 }
