@@ -254,7 +254,7 @@ fn publish(
 /// SQL through the real DuckDB parser when a database was named. Those are
 /// errors: each is a file `check` rejects and the GUI refuses to draw. A file
 /// with none also gets `check`'s warnings — a query no plot draws, a filter
-/// whose pick narrows nothing — as warnings: it draws, but not as meant.
+/// that narrows nothing — as warnings: it draws, but not as meant.
 fn diagnose(source: &str, database: Option<&std::path::Path>) -> Vec<lsp_types::Diagnostic> {
     let file = match model::parse(source) {
         Ok(file) => file,

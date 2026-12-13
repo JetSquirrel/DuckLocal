@@ -457,8 +457,8 @@ pub(crate) fn check_source_on(
         return Err(error);
     }
 
-    // What passes but does nothing: a query no plot draws, a filter whose
-    // pick narrows nothing. Said, never failed on.
+    // What passes but does nothing: a query no plot draws, a filter that
+    // narrows nothing. Said, never failed on.
     let warnings = model::warnings(&spec);
 
     let empty: Vec<serde_json::Value> = spec

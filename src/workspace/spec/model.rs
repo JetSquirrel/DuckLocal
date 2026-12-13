@@ -1682,7 +1682,7 @@ fn string(attr: &Attr, diagnostics: &mut Vec<Diagnostic>) -> Option<String> {
 }
 
 /// What a valid spec holds that does nothing: a query no plot draws, and a
-/// filter whose pick narrows nothing. Neither stops the dashboard from
+/// filter that narrows nothing. Neither stops the dashboard from
 /// drawing, so neither is a [`validate`] error; `check` lists them as
 /// warnings and the language server marks them as such, since each is
 /// usually a slip (a plot pointed at the wrong query, a `$name` left out).
@@ -1704,33 +1704,45 @@ pub(crate) fn warnings(spec: &Spec) -> Vec<Diagnostic> {
             });
         }
     }
-    // A pick narrows each query that reads `$name` except those the picking
-    // plot draws, which see TRUE (see `filter.rs`): so a filter read only
-    // there, or nowhere, changes nothing when clicked.
+    // A typed filter narrows each query that reads `$name`. A pick narrows
+    // each one except those the picking plot draws, which see TRUE (see
+    // `filter.rs`): so a filter read only there, or nowhere, does nothing.
+    // A metric query reads one in its `where` (`Query::filter_text`).
     for filter in &spec.filters {
-        let Some(picking) = spec.plots.iter().find(|plot| plot.name == filter.plot) else {
-            continue;
-        };
         let readers: Vec<&Query> = spec
             .queries
             .iter()
             .filter(|query| spec.filters_of(query).iter().any(|f| f.name == filter.name))
             .collect();
-        if readers.iter().any(|query| query.name != picking.query) {
-            continue;
-        }
-        let message = if readers.is_empty() {
+        let message = if filter.typed.is_some() {
+            if !readers.is_empty() {
+                continue;
+            }
             format!(
-                "filter {:?}: no query reads ${}, so a pick narrows nothing; \
+                "filter {:?}: no query reads ${}, so typing in its box narrows nothing; \
                  write `WHERE ${}` in the queries it should narrow",
                 filter.name, filter.name, filter.name
             )
         } else {
-            format!(
-                "filter {:?}: only query {:?} reads ${}, and that is plot {:?}'s own query, \
-                 which a filter picked on it never narrows; so a pick narrows nothing",
-                filter.name, picking.query, filter.name, picking.name
-            )
+            let Some(picking) = spec.plots.iter().find(|plot| plot.name == filter.plot) else {
+                continue;
+            };
+            if readers.iter().any(|query| query.name != picking.query) {
+                continue;
+            }
+            if readers.is_empty() {
+                format!(
+                    "filter {:?}: no query reads ${}, so a pick narrows nothing; \
+                     write `WHERE ${}` in the queries it should narrow",
+                    filter.name, filter.name, filter.name
+                )
+            } else {
+                format!(
+                    "filter {:?}: only query {:?} reads ${}, and that is plot {:?}'s own query, \
+                     which a filter picked on it never narrows; so a pick narrows nothing",
+                    filter.name, picking.query, filter.name, picking.name
+                )
+            }
         };
         warnings.push(Diagnostic {
             line: filter.line,
@@ -2088,6 +2100,56 @@ filter "channel" { plot = plot.channels }
             "{}",
             found[0].1
         );
+    }
+
+    #[test]
+    fn a_typed_filter_no_query_reads_is_a_warning() {
+        let found = warning_messages(
+            r#"
+query "daily" { sql = "SELECT day, sum(n) AS n FROM t GROUP BY 1" }
+plot "daily" { type = "line" query = query.daily x = day y = n }
+filter "period" {
+  type   = "time"
+  column = day
+}
+"#,
+        );
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!(found[0].0, 4);
+        assert!(
+            found[0]
+                .1
+                .starts_with("filter \"period\": no query reads $period, so typing"),
+            "{}",
+            found[0].1
+        );
+        // Read, even by the one plot's own query, it narrows: no warning.
+        let found = warning_messages(
+            r#"
+query "daily" { sql = "SELECT day, sum(n) AS n FROM t WHERE $period GROUP BY 1" }
+plot "daily" { type = "line" query = query.daily x = day y = n }
+filter "period" {
+  type   = "time"
+  column = day
+}
+"#,
+        );
+        assert!(found.is_empty(), "{found:?}");
+    }
+
+    #[test]
+    fn a_metric_query_reading_a_filter_in_where_counts() {
+        let found = warning_messages(
+            r#"
+query "by_channel" { metrics = [revenue] by = [orders.channel] where = "$period" }
+plot "channels" { type = "bar" query = query.by_channel x = channel y = revenue }
+filter "period" {
+  type   = "time"
+  column = orders.day
+}
+"#,
+        );
+        assert!(found.is_empty(), "{found:?}");
     }
 
     #[test]
