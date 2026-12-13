@@ -176,7 +176,9 @@ pub(crate) fn expand(sql: &str, sources: &[Source], views: &[View], base: &Path)
     format!("WITH {ctes}\nSELECT * FROM (\n{body}\n)")
 }
 
-fn statement_body(sql: &str) -> &str {
+/// The statement `sql` holds, without its closing `;`, ready to be wrapped in
+/// a CTE or a subquery; `sql` as written when it is not one statement.
+pub(crate) fn statement_body(sql: &str) -> &str {
     match crate::compute::script::split(sql).as_slice() {
         [piece] if piece.kind == crate::compute::script::PieceKind::Sql => {
             &sql[piece.range.clone()]

@@ -3103,6 +3103,148 @@ filter "channel" {
     assert_eq!(check["unresolved"], json!([]), "{out}");
 }
 
+/// `--pick` and `--set` run the queries in a view the window could show
+/// (docs/adr/0003): each filter says the value it ran with, `matched` says
+/// when a pick selects nothing its plot shows, and what the window could not
+/// show is refused before anything runs.
+#[test]
+fn check_runs_the_view_pick_and_set_ask_for() {
+    let s = Sandbox::new();
+    std::fs::write(
+        s.0.join("orders.csv"),
+        "day,channel,amount\n2026-01-01,web,10\n2026-01-01,shop,20\n2026-01-02,web,5\n",
+    )
+    .unwrap();
+    let spec = r#"
+source "orders" { path = "orders.csv" }
+query "by_channel" { sql = "SELECT channel, sum(amount) AS amount FROM orders WHERE $period GROUP BY 1" }
+query "by_day" { sql = "SELECT day, sum(amount) AS amount FROM orders WHERE $channel AND $period GROUP BY 1" }
+plot "channels" { type = "bar" query = query.by_channel x = channel y = amount }
+plot "trend" { type = "line" query = query.by_day x = day y = amount }
+filter "channel" {
+  plot     = plot.channels
+  multiple = true
+}
+filter "period" {
+  type   = "time"
+  column = day
+}
+"#;
+    std::fs::write(s.0.join("board.dash"), spec).unwrap();
+    let rows = |report: &Value, query: &str| {
+        report["queries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|q| q["name"] == query)
+            .map(|q| q["rows"].clone())
+            .unwrap()
+    };
+
+    // Nothing asked: as the dashboard opens, every filter unpicked.
+    let out = s.object(&["check", "board.dash"]);
+    assert_eq!(out["filters"][0]["picked"], false, "{out}");
+    assert_eq!(out["filters"][0]["values"], Value::Null, "{out}");
+    assert!(out["filters"][0].get("matched").is_none(), "{out}");
+    assert_eq!(out["filters"][1]["text"], Value::Null, "{out}");
+    assert_eq!(rows(&out, "by_day"), 2);
+
+    // A pick narrows the other plots' queries, never its own plot's.
+    let out = s.object(&["check", "board.dash", "--pick", "channel=shop"]);
+    assert_eq!(out["filters"][0]["picked"], true, "{out}");
+    assert_eq!(out["filters"][0]["values"], json!(["shop"]), "{out}");
+    assert_eq!(out["filters"][0]["matched"], true, "{out}");
+    assert_eq!(rows(&out, "by_day"), 1);
+    assert_eq!(rows(&out, "by_channel"), 2);
+
+    // A value spelled otherwise than the data runs, and says it matched
+    // nothing; the query it empties is listed as for this view.
+    let out = s.object(&["check", "board.dash", "--pick", "channel=Web"]);
+    assert_eq!(out["filters"][0]["matched"], false, "{out}");
+    assert_eq!(out["empty"][0]["query"], "by_day", "{out}");
+    assert_eq!(
+        out["empty"][0]["message"],
+        "returns no rows in the view asked for"
+    );
+    // NULL is `null`, and a multiple filter takes its values one flag each.
+    let out = s.object(&[
+        "check",
+        "board.dash",
+        "--pick",
+        "channel=null",
+        "--pick",
+        "channel=web",
+    ]);
+    assert_eq!(out["filters"][0]["values"], json!([null, "web"]), "{out}");
+    assert_eq!(out["filters"][0]["matched"], true, "{out}");
+
+    // A picking query closed with `;` and read with no source block is
+    // still probed: `matched` wraps the statement, not the semicolon.
+    std::fs::write(
+        s.0.join("semicolon.dash"),
+        spec.replace(
+            "FROM orders WHERE $period GROUP BY 1\" }",
+            "FROM 'orders.csv' WHERE $period GROUP BY 1; -- by channel\" }",
+        ),
+    )
+    .unwrap();
+    let out = s.object(&["check", "semicolon.dash", "--pick", "channel=web"]);
+    assert_eq!(out["filters"][0]["matched"], true, "{out}");
+
+    // A typed filter's text, and blank text, which is TRUE.
+    let out = s.object(&["check", "board.dash", "--set", "period=2026-01-02"]);
+    assert_eq!(out["filters"][1]["text"], "2026-01-02", "{out}");
+    assert_eq!(out["filters"][1]["picked"], true, "{out}");
+    assert_eq!(rows(&out, "by_channel"), 1);
+    let out = s.object(&["check", "board.dash", "--set", "period="]);
+    assert_eq!(out["filters"][1]["text"], "", "{out}");
+    assert_eq!(out["filters"][1]["picked"], false, "{out}");
+
+    // The summary line says which view it checked.
+    let out = s.object(&[
+        "check",
+        "board.dash",
+        "--summary",
+        "--pick",
+        "channel=web",
+        "--set",
+        "period=2026-01",
+    ]);
+    assert_eq!(out["ok"], true, "{out}");
+    assert_eq!(
+        out["picks"],
+        json!({"channel": ["web"], "period": "2026-01"}),
+        "{out}"
+    );
+    assert_eq!(out["unmatched"], json!([]), "{out}");
+    let out = s.object(&["check", "board.dash", "--summary", "--pick", "channel=Web"]);
+    assert_eq!(out["unmatched"], json!(["channel"]), "{out}");
+
+    // What the window could not show is refused, exit 2.
+    for (flags, says) in [
+        (vec!["--pick", "chanel=web"], "did you mean \"channel\""),
+        (vec!["--set", "channel=web"], "--pick channel=VALUE"),
+        (vec!["--pick", "period=2026"], "--set period=TEXT"),
+        (vec!["--set", "period=last fortnight"], "--set period: "),
+        (vec!["--pick", "channel"], "--pick NAME=VALUE"),
+    ] {
+        let mut args = vec!["check", "board.dash"];
+        args.extend(flags);
+        let error = s.error(&args, 2, "argument");
+        assert!(
+            error["error"]["message"].as_str().unwrap().contains(says),
+            "{error}"
+        );
+    }
+    // A spec mistake comes before the flags are read.
+    std::fs::write(
+        s.0.join("broken.dash"),
+        spec.replace("type = \"line\"", "type = \"lne\""),
+    )
+    .unwrap();
+    s.error(&["check", "broken.dash", "--pick", "nope=1"], 2, "spec");
+}
+
 /// An agent answers review threads by id, and starts them only on a plot the
 /// spec has.
 #[test]

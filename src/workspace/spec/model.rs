@@ -1618,7 +1618,7 @@ fn closest<'a>(text: &str, known: impl IntoIterator<Item = &'a str>) -> Option<&
 
 /// `; did you mean "title"?` when `text` is a slip of one of `known`, to end
 /// a message naming what was not found; nothing otherwise.
-fn did_you_mean<'a>(text: &str, known: impl IntoIterator<Item = &'a str>) -> String {
+pub(crate) fn did_you_mean<'a>(text: &str, known: impl IntoIterator<Item = &'a str>) -> String {
     closest(text, known)
         .map(|meant| format!("; did you mean {meant:?}?"))
         .unwrap_or_default()

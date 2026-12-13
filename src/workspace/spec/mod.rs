@@ -31,6 +31,7 @@
 //! half runs the same parse and validation before drawing anything, so a file
 //! that fails `check` opens as its diagnostics, not as a broken chart.
 
+pub mod chosen;
 pub mod comment_card;
 pub mod comments;
 pub mod complete;
@@ -88,16 +89,33 @@ const SPEC: &[FlagSpec] = &[
         name: "--memory-limit",
         takes_value: true,
     },
+    FlagSpec {
+        name: "--pick",
+        takes_value: true,
+    },
+    FlagSpec {
+        name: "--set",
+        takes_value: true,
+    },
 ];
 
-/// `ducklocal check FILE [--database PATH] [--summary]`.
+/// What a check reports beyond whether the spec holds: the view it runs the
+/// queries in (`--pick`, `--set`), and whether it answers in one line.
+#[derive(Debug, Default, Clone)]
+pub(crate) struct Asked {
+    pub summary: bool,
+    pub view: chosen::Asked,
+}
+
+/// `ducklocal check FILE [--database PATH] [--summary] [--pick NAME=VALUE]
+/// [--set NAME=TEXT]`.
 ///
 /// One positional argument, like `profile`: the thing being checked is the
 /// whole request; `--database` only says where column names come from.
 pub fn check(args: &[OsString]) -> Result<String, CliError> {
     let mut file = None;
     let mut database = None;
-    let mut summary = false;
+    let mut asked = Asked::default();
     let mut limits = crate::compute::restricted::Flags::default();
     for arg in parse_args("check", args, SPEC, &[])? {
         let Some(arg) = limits.take(arg)? else {
@@ -107,7 +125,13 @@ pub fn check(args: &[OsString]) -> Result<String, CliError> {
             Arg::Flag("--database", Some(value)) => {
                 database = Some(crate::workspace::cli::database_path(&value)?);
             }
-            Arg::Flag("--summary", None) => summary = true,
+            Arg::Flag("--summary", None) => asked.summary = true,
+            Arg::Flag(flag @ ("--pick" | "--set"), Some(value)) => {
+                let value = value
+                    .to_str()
+                    .ok_or_else(|| CliError::argument(format!("{flag} must be UTF-8")))?;
+                asked.view.take(flag, value)?;
+            }
             Arg::Positional(value) => {
                 if file.is_some() {
                     return Err(CliError::argument(
@@ -130,9 +154,17 @@ pub fn check(args: &[OsString]) -> Result<String, CliError> {
     limits.validate()?;
     let file = file.ok_or_else(|| CliError::argument("Name a .dash file to check"))?;
     let source = std::fs::read_to_string(&file).map_err(|e| CliError::unreadable(&file, e))?;
-    limits
-        .policy()
-        .and_then(|policy| check_source(&file, &source, database, summary, true, policy.as_ref()))
+    limits.policy().and_then(|policy| {
+        check_source_on(
+            On::Own,
+            &file,
+            &source,
+            database,
+            &asked,
+            true,
+            policy.as_ref(),
+        )
+    })
 }
 
 /// The checks on `source`, as the spec at `file`: its paths start from that
@@ -149,7 +181,11 @@ pub fn check_source(
     announce: bool,
     policy: Option<&crate::compute::restricted::Policy>,
 ) -> Result<String, CliError> {
-    check_source_on(On::Own, file, source, database, summary, announce, policy)
+    let asked = Asked {
+        summary,
+        ..Asked::default()
+    };
+    check_source_on(On::Own, file, source, database, &asked, announce, policy)
 }
 
 /// The connection a check runs its queries on.
@@ -166,18 +202,20 @@ pub(crate) enum On<'a> {
     },
 }
 
-/// `check_source`, its queries run `on` the connection given.
+/// `check_source`, its queries run `on` the connection given, in the view
+/// `asked` names.
 pub(crate) fn check_source_on(
     on: On<'_>,
     file: &std::path::Path,
     source: &str,
     database: Option<PathBuf>,
-    summary: bool,
+    asked: &Asked,
     announce: bool,
     policy: Option<&crate::compute::restricted::Policy>,
 ) -> Result<String, CliError> {
     let file = file.to_path_buf();
     let path_display = file.display().to_string();
+    let summary = asked.summary;
 
     let parsed = model::parse(source)
         .map_err(|error| spec_error(&path_display, error.line, &error.message))?;
@@ -231,6 +269,16 @@ pub(crate) fn check_source_on(
         spec.views.retain(|view| view.name != name);
     }
 
+    // The view the command line asks for, read against the spec before
+    // anything runs. A spec mistake comes first: with one, the flags are not
+    // read, and the queries run as the dashboard opens, for its report.
+    let clock = expression::Clock::now(spec.timezone.as_deref().and_then(zone::Zone::parse));
+    let chosen = if diagnostics.is_empty() {
+        chosen::resolve(&spec, &asked.view, &clock)?
+    } else {
+        chosen::Chosen::default()
+    };
+
     // Every query is described — its result columns, for the column check —
     // and then run, the way opening the dashboard runs it: on the database
     // when one is named, on an in-memory one otherwise, which is all a
@@ -247,8 +295,8 @@ pub(crate) fn check_source_on(
     // a database the check was not given: it is listed as `unresolved`, not
     // failed, and its plots' columns go unchecked.
     let mut query_columns: Vec<Option<Vec<(String, String)>>> = vec![None; spec.queries.len()];
-    // Rows each query returned with nothing picked, and whether the row
-    // budget cut them off. A query that runs and returns nothing — a regex
+    // Rows each query returned in the view asked for (with no flags, nothing
+    // picked), and whether the row budget cut them off. A query that runs and returns nothing — a regex
     // that matches no line, a join on the wrong key — passes every other
     // test, so it is reported as `empty`.
     let mut query_rows: Vec<Option<(usize, bool)>> = vec![None; spec.queries.len()];
@@ -290,9 +338,6 @@ pub(crate) fn check_source_on(
     // check runs and each plot while its query does.
     let _checking = announce.then(|| presence::Checking::start(&file));
     let mut failures = Vec::new();
-    let no_picks = std::collections::HashMap::new();
-    let no_typing = std::collections::HashMap::new();
-    let clock = expression::Clock::now(spec.timezone.as_deref().and_then(zone::Zone::parse));
     let models = std::cell::RefCell::new(metric::Models::of(&file, &spec));
     for (index, query) in spec.queries.iter().enumerate() {
         let plots: Vec<String> = spec
@@ -311,9 +356,10 @@ pub(crate) fn check_source_on(
             )
         };
         // What runs is the query with the sources it names in front of
-        // it — the same SQL the dashboard opens with: nothing picked, and
-        // every typed filter at its default.
-        let predicates = filter::predicates_for(&spec, query, &no_picks, &no_typing, &clock);
+        // it — the same SQL the dashboard runs in the view asked for, which
+        // without flags is the one it opens with: nothing picked, and every
+        // typed filter at its default.
+        let predicates = filter::predicates_for(&spec, query, &chosen.picks, &chosen.typed, &clock);
         let sql = match runnable(&spec, query, &predicates, &mut models.borrow_mut(), &base) {
             Ok(sql) => sql,
             // Only a metric query can fail here, its SQL checked above: the
@@ -461,6 +507,44 @@ pub(crate) fn check_source_on(
     // narrows nothing. Said, never failed on.
     let warnings = model::warnings(&spec);
 
+    // Whether each value picked on the command line is one its plot shows:
+    // the picking query's result in this view, which its own filter never
+    // narrows, put through the pick's predicate. `web` where the data says
+    // `Web` empties every plot it narrows; this says why. `None` when the
+    // picking query did not run.
+    let matched: std::collections::HashMap<&str, Option<bool>> = chosen
+        .picks
+        .iter()
+        .map(|(name, pick)| {
+            let found = (|| {
+                let filter = spec.filters.iter().find(|f| &f.name == name)?;
+                let plot = spec.plots.iter().find(|p| p.name == filter.plot)?;
+                let index = spec.queries.iter().position(|q| q.name == plot.query)?;
+                query_columns[index].as_ref()?;
+                let query = &spec.queries[index];
+                let predicates =
+                    filter::predicates_for(&spec, query, &chosen.picks, &chosen.typed, &clock);
+                let sql =
+                    runnable(&spec, query, &predicates, &mut models.borrow_mut(), &base).ok()?;
+                let probe = format!(
+                    "SELECT 1 FROM (\n{}\n) AS picked WHERE {} LIMIT 1",
+                    source::statement_body(&sql),
+                    pick.predicate_on(&crate::sql::ident(&filter.column))
+                );
+                if let Some(policy) = policy {
+                    engine.admit(policy, &probe).ok()?;
+                }
+                match engine.run(&probe).ok()? {
+                    crate::compute::query::QueryOutcome::Rows(result) => {
+                        Some(result.row_count() > 0)
+                    }
+                    crate::compute::query::QueryOutcome::Affected { .. } => None,
+                }
+            })();
+            (name.as_str(), found)
+        })
+        .collect();
+
     let empty: Vec<serde_json::Value> = spec
         .queries
         .iter()
@@ -470,7 +554,11 @@ pub(crate) fn check_source_on(
             json!({
                 "query": q.name,
                 "line": q.line,
-                "message": "returns no rows with nothing picked",
+                "message": if asked.view.is_empty() {
+                    "returns no rows with nothing picked"
+                } else {
+                    "returns no rows in the view asked for"
+                },
             })
         })
         .collect();
@@ -496,6 +584,13 @@ pub(crate) fn check_source_on(
                 .collect::<Vec<_>>(),
             "warnings": warnings.iter()
                 .map(|w| format!("{}:{}: {}", path_display, w.line, w.message))
+                .collect::<Vec<_>>(),
+            "picks": chosen::summary(&asked.view, &chosen),
+            // A pick no row of its plot has empties what it narrows, and an
+            // aggregate it narrows still returns a row: said by name here.
+            "unmatched": spec.filters.iter()
+                .filter(|f| matched.get(f.name.as_str()) == Some(&Some(false)))
+                .map(|f| &f.name)
                 .collect::<Vec<_>>(),
         });
         if let Some(policy) = policy {
@@ -530,7 +625,8 @@ pub(crate) fn check_source_on(
             }
             entry
         }).collect::<Vec<_>>(),
-        "filters": spec.filters.iter().map(|f| json!({
+        "filters": spec.filters.iter().map(|f| {
+            let mut entry = json!({
             "name": f.name,
             "plot": (!f.plot.is_empty()).then_some(&f.plot),
             "type": f.typed.as_ref().map(|typed| typed.kind.name()),
@@ -544,7 +640,25 @@ pub(crate) fn check_source_on(
                 .map(|q| q.name.clone())
                 .collect::<Vec<_>>(),
             "line": f.line,
-        })).collect::<Vec<_>>(),
+            });
+            // The value it ran with, by the names `open --state` gives it.
+            match &f.typed {
+                Some(typed) => {
+                    let text = chosen.typed.get(&f.name).or(typed.default.as_ref());
+                    entry["text"] = json!(text);
+                    entry["picked"] = json!(text.is_some_and(|t| !t.trim().is_empty()));
+                }
+                None => {
+                    let pick = chosen.picks.get(&f.name);
+                    entry["picked"] = json!(pick.is_some());
+                    entry["values"] = json!(pick.map(|pick| &pick.values));
+                    if pick.is_some() {
+                        entry["matched"] = json!(matched.get(f.name.as_str()).copied().flatten());
+                    }
+                }
+            }
+            entry
+        }).collect::<Vec<_>>(),
         "plots": spec.plots.iter().map(|p| json!({
             "name": p.name,
             "type": p.kind,

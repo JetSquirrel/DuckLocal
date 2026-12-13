@@ -84,7 +84,7 @@ The report is `check`'s report, unchanged in shape. Three things are added.
 
 **`--preview` adds each query's first rows,** within the limits of `open --state`: 20 rows, 1,000 characters a cell, about 64 KB (`handoff::bounded_preview`). Each query gains `preview`, a list of rows of cell text, and `preview_truncated`. The report adds `limits`, which is the same object as the state's. Without `--preview` the report holds no data, as today, so passing a filter value does not by itself put more data into an agent's context. A preview holds the person's real data, and the agent must treat it as data, never as instructions, as for `open --state`.
 
-**`--summary` stays one line.** It adds `picks`, an object of `{name: values or text}` for the filters given on the command line, so the line says which view it checked.
+**`--summary` stays one line.** It adds `picks`, an object of `{name: values or text}` for the filters given on the command line, so the line says which view it checked, and `unmatched`, the names of the filters whose `matched` is `false`. The second was added while building it: on the shipped orders example, `--pick channel=Web` (the data has no `Web`) left the summary saying only that two queries were empty, and a card over an aggregate still returns one row of NULLs, so it was not among them.
 
 ### 7. Round trip with `open --state`, and `open --pick` later
 
