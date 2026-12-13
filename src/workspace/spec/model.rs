@@ -28,6 +28,10 @@
 //!   is picked (a bar's `x` when left out; a table must name one); a query
 //!   reads it as `$name`, a predicate (see `filter.rs`); on a bar,
 //!   `multiple = true` lets clicks collect several values;
+//! * a `filter` block may instead take a `type` — `"time"`, `"string"` or
+//!   `"number"` — and a `column`, and is typed into a box above the plots as
+//!   a Malloy filter expression (`last 30 days`, `web%, -test`, `>= 10`),
+//!   starting at its optional `default` (see `expression.rs`);
 //! * one optional `dashboard` block holds settings for the whole file:
 //!   `timezone`, the zone every `TIMESTAMPTZ` is shown in (see `zone.rs`);
 //! * `query = query.latency` names a query block that exists;
@@ -103,6 +107,9 @@ pub(crate) struct Spec {
     pub filters: Vec<Filter>,
     /// The `dashboard` block's `timezone`, as written and known to parse.
     pub timezone: Option<String>,
+    /// The `dashboard` block's `model`: the semantic model metric queries
+    /// ask, relative to the file. `None` looks for one beside it.
+    pub model: Option<String>,
     /// Where every block and attribute sits in the source, in source order,
     /// for `Spec::locate`.
     sites: Vec<Site>,
@@ -138,7 +145,10 @@ pub(crate) struct View {
 #[derive(Debug, Clone)]
 pub(crate) struct Query {
     pub name: String,
+    /// Empty for a metric query, whose SQL the model writes.
     pub sql: String,
+    /// What a query that asks the semantic model by metric name asks.
+    pub metric: Option<MetricRequest>,
     /// Line and column of the block's kind keyword.
     pub line: usize,
     pub col: usize,
@@ -146,6 +156,59 @@ pub(crate) struct Query {
     pub span: (usize, usize),
     /// The quoted name's span, quotes included: the definition target.
     pub name_span: (usize, usize),
+}
+
+/// A `query` block that names metrics instead of holding SQL: the request
+/// `ducklocal metrics compile` takes, in the same words (see `metric.rs`).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub(crate) struct MetricRequest {
+    pub metrics: Vec<String>,
+    /// `dataset.field`, or `dataset.field:grain`.
+    pub by: Vec<String>,
+    /// Conditions over `dataset.field` or metric names; they may read
+    /// `$filter`s.
+    pub filters: Vec<String>,
+    /// An output column, and whether it is in descending order.
+    pub order_by: Vec<(String, bool)>,
+    pub limit: Option<u64>,
+}
+
+impl Query {
+    /// The text its `$name`s are read from: its SQL, or a metric query's
+    /// conditions.
+    pub(crate) fn filter_text(&self) -> String {
+        match &self.metric {
+            Some(request) => request.filters.join("\n"),
+            None => self.sql.clone(),
+        }
+    }
+
+    /// What it asks, as one text: its SQL, or a metric request written out
+    /// — what tells one version of the query from another.
+    pub(crate) fn text(&self) -> String {
+        match &self.metric {
+            None => self.sql.clone(),
+            Some(request) => {
+                let mut text = format!("metrics {}", request.metrics.join(", "));
+                if !request.by.is_empty() {
+                    text.push_str(&format!(" by {}", request.by.join(", ")));
+                }
+                for filter in &request.filters {
+                    text.push_str(&format!(" where {filter}"));
+                }
+                for (name, descending) in &request.order_by {
+                    text.push_str(&format!(
+                        " order by {name}{}",
+                        if *descending { " desc" } else { "" }
+                    ));
+                }
+                if let Some(limit) = request.limit {
+                    text.push_str(&format!(" limit {limit}"));
+                }
+                text
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -210,12 +273,20 @@ pub(crate) enum Note {
     Column(String),
 }
 
-/// A value a click on one plot picks, for the queries that read `$name`.
+/// A value a click on one plot picks, or a person types, for the queries
+/// that read `$name`.
 #[derive(Debug, Clone)]
 pub(crate) struct Filter {
     pub name: String,
-    /// The plot block the value is picked on.
+    /// The plot block the value is picked on; empty for a typed filter.
     pub plot: String,
+    /// The relation `column` is compared in, written `column = orders.day`:
+    /// what a metric query needs, since the model names every field by its
+    /// dataset. A click still picks the bare column from its plot's row.
+    pub qualifier: Option<String>,
+    /// What a typed filter compares and starts at; `None` for one picked on
+    /// a plot.
+    pub typed: Option<Typed>,
     /// The column picked and compared: as written, or the bar's `x`. Empty
     /// only while the file has diagnostics.
     pub column: String,
@@ -228,11 +299,35 @@ pub(crate) struct Filter {
     pub name_span: (usize, usize),
 }
 
+/// A filter a person types into a box above the plots, read as a Malloy
+/// filter expression (see `expression.rs`).
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Typed {
+    pub kind: super::expression::Kind,
+    /// The text in force until someone types another; shown to parse.
+    pub default: Option<String>,
+}
+
+impl Filter {
+    /// The column as a predicate compares it: quoted, and after its relation
+    /// when it names one.
+    pub(crate) fn column_sql(&self) -> String {
+        match &self.qualifier {
+            Some(relation) => format!(
+                "{}.{}",
+                crate::sql::ident(relation),
+                crate::sql::ident(&self.column)
+            ),
+            None => crate::sql::ident(&self.column),
+        }
+    }
+}
+
 impl Spec {
     /// The filters a query reads, by name, in the order its SQL names them.
     pub(crate) fn filters_of(&self, query: &Query) -> Vec<&Filter> {
         let mut used: Vec<&Filter> = Vec::new();
-        for placeholder in super::filter::placeholders(&query.sql) {
+        for placeholder in super::filter::placeholders(&query.filter_text()) {
             if let Some(filter) = self.filters.iter().find(|f| f.name == placeholder.name) {
                 if !used.iter().any(|f| f.name == filter.name) {
                     used.push(filter);
@@ -433,6 +528,7 @@ pub(crate) fn validate_partial(file: &File) -> (Spec, Vec<Diagnostic>) {
     let mut filters = Vec::new();
     let mut filter_names: HashSet<String> = HashSet::new();
     let mut timezone = None;
+    let mut model = None;
     let mut dashboard_seen = false;
 
     for block in &file.blocks {
@@ -514,7 +610,7 @@ pub(crate) fn validate_partial(file: &File) -> (Spec, Vec<Diagnostic>) {
                     ));
                 }
                 sites.push(site(block, block.name_span));
-                timezone = dashboard(block, &mut diagnostics);
+                (timezone, model) = dashboard(block, &mut diagnostics);
             }
             // `card "total" { … }` reads naturally, but a card is a plot.
             other if PLOT_TYPES.contains(&other) => diagnostics.push(Diagnostic::at_block(
@@ -607,7 +703,7 @@ pub(crate) fn validate_partial(file: &File) -> (Spec, Vec<Diagnostic>) {
 
     // Every `$name` a query reads is a filter the file defines.
     for query in &queries {
-        for placeholder in super::filter::placeholders(&query.sql) {
+        for placeholder in super::filter::placeholders(&query.filter_text()) {
             if !filters.iter().any(|f| f.name == placeholder.name) {
                 let block = file
                     .blocks
@@ -621,7 +717,11 @@ pub(crate) fn validate_partial(file: &File) -> (Spec, Vec<Diagnostic>) {
                     did_you_mean(&placeholder.name, filters.iter().map(|f| f.name.as_str()))
                 );
                 diagnostics.push(
-                    match block.and_then(|b| b.attrs.iter().find(|a| a.name == "sql")) {
+                    match block.and_then(|b| {
+                        b.attrs
+                            .iter()
+                            .find(|a| a.name == "sql" || a.name == "where")
+                    }) {
                         Some(attr) => Diagnostic::at_attr(attr, message),
                         None => Diagnostic {
                             line: query.line,
@@ -643,6 +743,7 @@ pub(crate) fn validate_partial(file: &File) -> (Spec, Vec<Diagnostic>) {
             plots,
             filters,
             timezone,
+            model,
             sites,
         },
         diagnostics,
@@ -743,6 +844,9 @@ fn filter(block: &Block, diagnostics: &mut Vec<Diagnostic>) -> Filter {
     let mut plot = None;
     let mut column_name = None;
     let mut multiple = false;
+    let mut kind = None;
+    let mut default = None;
+    let mut qualifier = None;
     let mut seen: HashSet<&str> = HashSet::new();
     for attr in &block.attrs {
         if !seen.insert(attr.name.as_str()) {
@@ -765,29 +869,122 @@ fn filter(block: &Block, diagnostics: &mut Vec<Diagnostic>) -> Filter {
                     ),
                 )),
             },
-            "column" => column_name = column(attr, diagnostics),
+            "column" => match &attr.value {
+                Value::Ref(segments) if segments.len() == 2 => {
+                    qualifier = Some(segments[0].clone());
+                    column_name = Some(segments[1].clone());
+                }
+                _ => column_name = column(attr, diagnostics),
+            },
             "multiple" => match attr.value {
                 Value::Bool(flag) => multiple = flag,
                 _ => diagnostics.push(Diagnostic::at_attr(attr, "multiple is true or false")),
             },
+            "type" => match &attr.value {
+                Value::Str(name) => match super::expression::Kind::parse(name) {
+                    Some(parsed) => kind = Some(parsed),
+                    None => diagnostics.push(Diagnostic::at_attr(
+                        attr,
+                        format!(
+                            "A typed filter's type is {}; not {name:?}{}",
+                            super::expression::KINDS.join(", "),
+                            did_you_mean(name, super::expression::KINDS.iter().copied())
+                        ),
+                    )),
+                },
+                _ => diagnostics.push(Diagnostic::at_attr(
+                    attr,
+                    format!(
+                        "type is a string: {}",
+                        super::expression::KINDS.join(", ")
+                    ),
+                )),
+            },
+            "default" => match &attr.value {
+                Value::Str(text) => default = Some((text.clone(), attr)),
+                _ => diagnostics.push(Diagnostic::at_attr(
+                    attr,
+                    "default is a string: the filter as a person would type it, default = \"last 30 days\"",
+                )),
+            },
             other => diagnostics.push(Diagnostic::at_attr(
                 attr,
                 format!(
-                    "A filter block holds plot, column and multiple; unknown attribute: {other}{}",
-                    did_you_mean(other, ["plot", "column", "multiple"])
+                    "A filter block holds plot, column and multiple, or type, column and default; unknown attribute: {other}{}",
+                    did_you_mean(other, ["plot", "column", "multiple", "type", "default"])
                 ),
             )),
         }
     }
-    if !seen.contains("plot") {
-        diagnostics.push(Diagnostic::at_block(
+    let typed_filter = seen.contains("type");
+    // Picked on a plot, or typed: the two read their value from different
+    // places, so a filter is one or the other.
+    match (seen.contains("plot"), typed_filter) {
+        (false, false) => diagnostics.push(Diagnostic::at_block(
             block,
-            format!("filter block {:?} requires plot", block.name),
+            format!(
+                "filter block {:?} requires plot (a click on it picks the value) or type (a person types it)",
+                block.name
+            ),
+        )),
+        (true, true) => diagnostics.push(Diagnostic::at_block_attr(
+            block,
+            "type",
+            format!(
+                "filter {:?} is picked on a plot or typed, not both: keep plot or type",
+                block.name
+            ),
+        )),
+        _ => {}
+    }
+    if typed_filter {
+        if !seen.contains("column") {
+            diagnostics.push(Diagnostic::at_block(
+                block,
+                format!(
+                    "filter {:?} is typed: name the column it compares, column = some_column",
+                    block.name
+                ),
+            ));
+        }
+        if seen.contains("multiple") {
+            diagnostics.push(Diagnostic::at_block_attr(
+                block,
+                "multiple",
+                format!(
+                    "filter {:?} is typed, and multiple is for clicks; type several values separated by commas",
+                    block.name
+                ),
+            ));
+        }
+    } else if seen.contains("default") {
+        diagnostics.push(Diagnostic::at_block_attr(
+            block,
+            "default",
+            format!(
+                "filter {:?}: default is what a typed filter starts at; give it a type",
+                block.name
+            ),
         ));
+    }
+    // A default that does not parse would fail every query that reads it on
+    // open: said here, with its line.
+    if let (Some(kind), Some((text, attr))) = (kind, &default) {
+        if let Err(message) = super::expression::check(kind, text) {
+            diagnostics.push(Diagnostic::at_attr(
+                attr,
+                format!("filter {:?}: default {message}", block.name),
+            ));
+        }
     }
     Filter {
         name: block.name.clone(),
         plot: plot.unwrap_or_default(),
+        qualifier,
+        typed: kind.map(|kind| Typed {
+            kind,
+            default: default.map(|(text, _)| text),
+        }),
         column: column_name.unwrap_or_default(),
         multiple,
         line: block.line,
@@ -798,11 +995,13 @@ fn filter(block: &Block, diagnostics: &mut Vec<Diagnostic>) -> Filter {
 }
 
 /// The `dashboard` block: settings for the whole file. Its name is a title
-/// for whoever reads the file. Returns the `timezone`.
-fn dashboard(block: &Block, diagnostics: &mut Vec<Diagnostic>) -> Option<String> {
+/// for whoever reads the file. Returns the `timezone` and the `model`.
+fn dashboard(block: &Block, diagnostics: &mut Vec<Diagnostic>) -> (Option<String>, Option<String>) {
     let mut timezone = None;
+    let mut model = None;
     for attr in &block.attrs {
         match attr.name.as_str() {
+            "model" => model = string(attr, diagnostics),
             "timezone" => match string(attr, diagnostics) {
                 Some(zone) if super::zone::Zone::parse(&zone).is_some() => timezone = Some(zone),
                 Some(zone) => diagnostics.push(Diagnostic::at_attr(
@@ -817,13 +1016,13 @@ fn dashboard(block: &Block, diagnostics: &mut Vec<Diagnostic>) -> Option<String>
             other => diagnostics.push(Diagnostic::at_attr(
                 attr,
                 format!(
-                    "A dashboard block holds timezone; unknown attribute: {other}{}",
-                    did_you_mean(other, ["timezone"])
+                    "A dashboard block holds timezone and model; unknown attribute: {other}{}",
+                    did_you_mean(other, ["timezone", "model"])
                 ),
             )),
         }
     }
-    timezone
+    (timezone, model)
 }
 
 /// Whether `name` can be written bare into SQL as one identifier.
@@ -902,37 +1101,110 @@ fn view(block: &Block, diagnostics: &mut Vec<Diagnostic>) -> View {
     }
 }
 
+/// The attributes a metric query takes in place of `sql`.
+const METRIC_ATTRS: &[&str] = &["metrics", "by", "where", "order_by", "limit"];
+
 fn query(block: &Block, diagnostics: &mut Vec<Diagnostic>) -> Query {
     let mut sql = None;
-    let mut seen = false;
+    let mut request = MetricRequest::default();
+    let mut seen: HashSet<&str> = HashSet::new();
     for attr in &block.attrs {
+        if !seen.insert(attr.name.as_str()) {
+            diagnostics.push(Diagnostic::at_attr(
+                attr,
+                format!("Duplicate attribute: {}", attr.name),
+            ));
+            continue;
+        }
         match attr.name.as_str() {
-            "sql" if seen => {
-                diagnostics.push(Diagnostic::at_attr(attr, "Duplicate attribute: sql"))
+            "sql" => match &attr.value {
+                Value::Heredoc(text) | Value::Str(text) => sql = Some(text.clone()),
+                _ => diagnostics.push(Diagnostic::at_attr(attr, "sql is a heredoc or a string")),
+            },
+            "metrics" => {
+                request.metrics = names(attr, 2, "metrics names the model's metrics: metrics = [revenue, orders]", diagnostics)
             }
-            "sql" => {
-                seen = true;
-                match &attr.value {
-                    Value::Heredoc(text) | Value::Str(text) => sql = Some(text.clone()),
-                    _ => {
-                        diagnostics.push(Diagnostic::at_attr(attr, "sql is a heredoc or a string"))
-                    }
+            "by" => {
+                request.by = names(attr, 2, "by names fields to break the metrics down by: by = [orders.channel, \"orders.day:month\"]", diagnostics)
+            }
+            "where" => match &attr.value {
+                Value::Str(text) | Value::Heredoc(text) => request.filters = vec![text.clone()],
+                Value::List(items)
+                    if items
+                        .iter()
+                        .all(|item| matches!(item, Value::Str(_) | Value::Heredoc(_))) =>
+                {
+                    request.filters = items
+                        .iter()
+                        .filter_map(|item| match item {
+                            Value::Str(text) | Value::Heredoc(text) => Some(text.clone()),
+                            _ => None,
+                        })
+                        .collect()
+                }
+                _ => diagnostics.push(Diagnostic::at_attr(
+                    attr,
+                    "where is a condition over dataset.field or metric names, as a string or a list of strings: where = \"$period AND orders.amount > 0\"",
+                )),
+            },
+            "order_by" => {
+                for name in names(attr, 1, "order_by names output columns, :desc for descending: order_by = [\"revenue:desc\"]", diagnostics) {
+                    let (column, descending) = match name.rsplit_once(':') {
+                        Some((column, dir)) if dir.eq_ignore_ascii_case("desc") => (column, true),
+                        Some((column, dir)) if dir.eq_ignore_ascii_case("asc") => (column, false),
+                        _ => (name.as_str(), false),
+                    };
+                    request.order_by.push((column.to_string(), descending));
                 }
             }
+            "limit" => match &attr.value {
+                Value::Number(text) => match text.parse::<u64>() {
+                    Ok(n) if n >= 1 => request.limit = Some(n),
+                    _ => diagnostics.push(Diagnostic::at_attr(attr, "limit is a whole number of rows, 1 or more")),
+                },
+                _ => diagnostics.push(Diagnostic::at_attr(attr, "limit is a whole number of rows, 1 or more")),
+            },
             other => diagnostics.push(Diagnostic::at_attr(
                 attr,
                 format!(
-                    "A query block holds only sql; unknown attribute: {other}{}",
-                    did_you_mean(other, ["sql"])
+                    "A query block holds sql, or metrics with by, where, order_by and limit; unknown attribute: {other}{}",
+                    did_you_mean(other, ["sql", "metrics", "by", "where", "order_by", "limit"])
                 ),
             )),
         }
     }
-    if !seen {
-        diagnostics.push(Diagnostic::at_block(
+    let asks_metrics = METRIC_ATTRS.iter().any(|name| seen.contains(name));
+    match (seen.contains("sql"), asks_metrics) {
+        (false, false) => diagnostics.push(Diagnostic::at_block(
             block,
-            format!("query block {:?} requires sql", block.name),
-        ));
+            format!(
+                "query block {:?} requires sql, or metrics to ask the semantic model",
+                block.name
+            ),
+        )),
+        (true, true) => {
+            let extra = METRIC_ATTRS
+                .iter()
+                .find(|name| seen.contains(*name))
+                .copied()
+                .unwrap_or("metrics");
+            diagnostics.push(Diagnostic::at_block_attr(
+                block,
+                extra,
+                format!(
+                    "query {:?} holds sql or asks for metrics, not both: {extra} is for a metric query",
+                    block.name
+                ),
+            ))
+        }
+        (false, true) if !seen.contains("metrics") => diagnostics.push(Diagnostic::at_block(
+            block,
+            format!(
+                "query {:?} asks the semantic model: name the metrics, metrics = [some_metric]",
+                block.name
+            ),
+        )),
+        _ => {}
     }
     // A flawed block still joins the model — with an empty sql — so that one
     // mistake does not cascade into every plot that references it. Nothing
@@ -940,11 +1212,36 @@ fn query(block: &Block, diagnostics: &mut Vec<Diagnostic>) -> Query {
     Query {
         name: block.name.clone(),
         sql: sql.unwrap_or_default(),
+        metric: (asks_metrics && !seen.contains("sql")).then_some(request),
         line: block.line,
         col: block.col,
         span: block.kind_span,
         name_span: block.name_span,
     }
+}
+
+/// A name or a list of names: bare identifiers, references of at most
+/// `segments` parts (`orders.channel`), or strings for what neither can
+/// spell (`"orders.day:month"`). `usage` says how, when it is something else.
+fn names(
+    attr: &Attr,
+    segments: usize,
+    usage: &str,
+    diagnostics: &mut Vec<Diagnostic>,
+) -> Vec<String> {
+    let one = |value: &Value| match value {
+        Value::Str(text) if !text.trim().is_empty() => Some(text.trim().to_string()),
+        Value::Ref(parts) if parts.len() <= segments => Some(parts.join(".")),
+        _ => None,
+    };
+    let found: Option<Vec<String>> = match &attr.value {
+        Value::List(items) if !items.is_empty() => items.iter().map(one).collect(),
+        value => one(value).map(|name| vec![name]),
+    };
+    found.unwrap_or_else(|| {
+        diagnostics.push(Diagnostic::at_attr(attr, usage));
+        Vec::new()
+    })
 }
 
 fn plot(block: &Block, diagnostics: &mut Vec<Diagnostic>) -> Plot {
@@ -1898,6 +2195,164 @@ filter "picked" {
             messages.iter().any(|m| m.contains("letters, digits")),
             "{messages:?}"
         );
+    }
+
+    const TYPED: &str = r#"
+query "q" { sql = "SELECT day, n FROM t WHERE $period" }
+plot "p" { type = "line" query = query.q x = day y = n }
+filter "period" {
+  type    = "time"
+  column  = day
+  default = "last 30 days"
+}
+"#;
+
+    #[test]
+    fn a_typed_filter_reads_its_type_column_and_default() {
+        let spec = validate_ok(TYPED);
+        let filter = &spec.filters[0];
+        assert_eq!(filter.plot, "");
+        assert_eq!(filter.column, "day");
+        assert_eq!(
+            filter.typed,
+            Some(Typed {
+                kind: super::super::expression::Kind::Time,
+                default: Some("last 30 days".into()),
+            })
+        );
+        // No default: the box starts empty, and `$period` is TRUE.
+        let spec = validate_ok(&TYPED.replace("  default = \"last 30 days\"\n", ""));
+        assert_eq!(spec.filters[0].typed.as_ref().unwrap().default, None);
+    }
+
+    #[test]
+    fn a_metric_query_reads_its_request() {
+        let spec = validate_ok(
+            r#"
+dashboard "d" { model = "../model.ossie.yaml" }
+query "q" {
+  metrics  = [event_count, events.errors]
+  by       = [events.service, "events.event_time:day"]
+  where    = ["$period", "events.ip <> '10.0.0.1'"]
+  order_by = ["event_count:desc", day]
+  limit    = 5
+}
+plot "p" { type = "table" query = query.q }
+filter "period" {
+  type   = "time"
+  column = events.event_time
+}
+"#,
+        );
+        assert_eq!(spec.model.as_deref(), Some("../model.ossie.yaml"));
+        let query = &spec.queries[0];
+        assert_eq!(query.sql, "");
+        assert_eq!(
+            query.metric,
+            Some(MetricRequest {
+                metrics: vec!["event_count".into(), "events.errors".into()],
+                by: vec!["events.service".into(), "events.event_time:day".into()],
+                filters: vec!["$period".into(), "events.ip <> '10.0.0.1'".into()],
+                order_by: vec![("event_count".into(), true), ("day".into(), false)],
+                limit: Some(5),
+            })
+        );
+        assert_eq!(spec.filters_of(query)[0].name, "period");
+        let filter = &spec.filters[0];
+        assert_eq!(filter.qualifier.as_deref(), Some("events"));
+        assert_eq!(filter.column, "event_time");
+        assert_eq!(filter.column_sql(), "\"events\".\"event_time\"");
+    }
+
+    #[test]
+    fn metric_query_mistakes_are_named() {
+        let messages = |source: &str| -> Vec<String> {
+            validate_err(source)
+                .into_iter()
+                .map(|d| d.message)
+                .collect()
+        };
+        for (source, expected) in [
+            (
+                r#"query "q" { sql = "SELECT 1" metrics = [n] }"#,
+                "not both",
+            ),
+            (r#"query "q" { by = [t.x] }"#, "name the metrics"),
+            (
+                r#"query "q" { metrics = 3 }"#,
+                "metrics names the model's metrics",
+            ),
+            (
+                r#"query "q" { metrics = [n] limit = 0 }"#,
+                "limit is a whole number",
+            ),
+            (
+                r#"query "q" { metrics = [n] where = 1 }"#,
+                "where is a condition",
+            ),
+            (
+                r#"query "q" { metrics = [n] where = "$nope" }"#,
+                "no filter block",
+            ),
+            (r#"query "q" { }"#, "requires sql, or metrics"),
+        ] {
+            let found = messages(source);
+            assert!(
+                found.iter().any(|m| m.contains(expected)),
+                "{expected}: {found:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn typed_filter_mistakes_are_named() {
+        let messages = |source: &str| -> Vec<String> {
+            validate_err(source)
+                .into_iter()
+                .map(|d| d.message)
+                .collect()
+        };
+        let cases = [
+            (
+                TYPED.replace("\"time\"", "\"tiem\""),
+                "did you mean \"time\"",
+            ),
+            (
+                TYPED.replace("last 30 days", "last fortnight"),
+                "default \"last fortnight\"",
+            ),
+            (
+                TYPED.replace("  column  = day\n", ""),
+                "name the column it compares",
+            ),
+            (
+                TYPED.replace("  type    = \"time\"\n", ""),
+                "default is what a typed filter starts at",
+            ),
+            (
+                TYPED.replace("  column  = day\n", "  column  = day\n  plot = plot.p\n"),
+                "picked on a plot or typed, not both",
+            ),
+            (
+                TYPED.replace("  column  = day\n", "  column  = day\n  multiple = true\n"),
+                "multiple is for clicks",
+            ),
+            (
+                TYPED
+                    .replace("  type    = \"time\"\n", "")
+                    .replace("  default = \"last 30 days\"\n", ""),
+                "requires plot (a click on it picks the value) or type",
+            ),
+        ];
+        for (source, expected) in cases {
+            let found = messages(&source);
+            assert!(
+                found
+                    .iter()
+                    .any(|m| m.to_lowercase().contains(&expected.to_lowercase())),
+                "{expected}: {found:?}"
+            );
+        }
     }
 
     #[test]

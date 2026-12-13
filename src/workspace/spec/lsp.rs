@@ -275,7 +275,7 @@ fn diagnose(source: &str, database: Option<&std::path::Path>) -> Vec<lsp_types::
         // Point at the sql attribute's name: the query's line is `check`'s
         // contract, but an editor wants a span, and the name is the precise
         // place a broken statement can be fixed.
-        for query in &spec.queries {
+        for query in spec.queries.iter().filter(|q| q.metric.is_none()) {
             if let Err(message) = super::validate_query_sql(&query.sql) {
                 let span = file
                     .blocks
@@ -409,10 +409,17 @@ fn hover_at(source: &str, position: Position) -> Option<Hover> {
     let (line, col) = line_col(source, position);
     let spec = validate(source)?;
     let text = match spec.locate(line, col)? {
+        Hit::Attr { block, name } if block == "filter" && name == "type" => {
+            "**type**\n\nA filter a person types into a box above the plots: `\"time\"`, `\"string\"` or `\"number\"`, read as a Malloy filter expression — `last 30 days`, `2026-Q3`, `web%, -test`, `>= 10 and < 100`. Takes `column` and an optional `default`, instead of `plot`.".to_string()
+        }
         Hit::Attr { name, .. } => attr_doc(&name)?.to_string(),
         Hit::Block { kind, name, .. } => match kind.as_str() {
             "query" => format!("**query \"{name}\"**\n\nA named query: one `sql` attribute holding one statement, as a heredoc or a string."),
             "plot" => format!("**plot \"{name}\"**\n\nA named plot: `type`, `query`, `x` and `y`, plus optional `series`, `title` and `width`; a `map` takes `lat`, `lng` and optional `color`, `size`, `size_scale` and `tooltip` instead of `x`, `y` and `series`; a `card` takes an optional `value` instead."),
+            "filter" if spec.filters.iter().any(|f| f.name == name && f.typed.is_some()) => {
+                let (kind, column) = spec.filters.iter().find(|f| f.name == name).map(|f| (f.typed.as_ref().map_or("", |t| t.kind.name()), f.column.clone())).unwrap_or_default();
+                format!("**filter \"{name}\"**\n\nA {kind} filter typed into a box above the plots, as a Malloy filter expression on `{column}`; a query reads it as `${name}`, or `TRUE` while the box is empty. Every query that reads it is narrowed.")
+            }
             "filter" => {
                 let (plot, column) = spec.filters.iter().find(|f| f.name == name).map(|f| (f.plot.clone(), f.column.clone())).unwrap_or_default();
                 format!("**filter \"{name}\"**\n\nA click on plot `{plot}` picks a `{column}`; a query reads it as `${name}` — `(\"{column}\" = <picked>)`, or `TRUE` while nothing is picked; with `multiple = true`, `IN` the values clicked. The plot's own query is never narrowed by it.")
@@ -427,11 +434,14 @@ fn hover_at(source: &str, position: Position) -> Option<Hover> {
         Hit::Ref { segments, .. } => {
             if segments.len() == 2 && segments[0] == "query" {
                 let query = spec.queries.iter().find(|q| q.name == segments[1])?;
-                format!(
-                    "**query \"{}\"**\n\n```sql\n{}\n```",
-                    query.name,
-                    sql_summary(&query.sql)
-                )
+                match query.metric {
+                    Some(_) => format!("**query \"{}\"**\n\nAsks the semantic model: {}", query.name, query.text()),
+                    None => format!(
+                        "**query \"{}\"**\n\n```sql\n{}\n```",
+                        query.name,
+                        sql_summary(&query.sql)
+                    ),
+                }
             } else if segments.len() == 2 && segments[0] == "plot" {
                 let plot = spec.plots.iter().find(|p| p.name == segments[1])?;
                 format!("**plot \"{}\"**\n\nA `{}` of query `{}`.", plot.name, plot.kind, plot.query)
@@ -487,7 +497,13 @@ fn validate(source: &str) -> Option<Spec> {
 /// vocabulary, not sentences.
 fn attr_doc(name: &str) -> Option<&'static str> {
     Some(match name {
-        "sql" => "**sql**\n\nOne statement, as a heredoc or a string. A query or view block holds only this.",
+        "sql" => "**sql**\n\nOne statement, as a heredoc or a string. A view block holds only this; a query block holds this or a metric request.",
+        "metrics" => "**metrics**\n\nA query that asks the semantic model instead of holding SQL: the metrics it computes, `metrics = [revenue, orders]`. Compiled as `ducklocal metrics compile` compiles them; a request the model cannot answer exactly fails `check` with the compiler's kind.",
+        "by" => "**by**\n\nOptional, in a metric query: the fields to break the metrics down by, `by = [orders.channel, \"orders.day:month\"]` — `:grain` truncates a time field.",
+        "where" => "**where**\n\nOptional, in a metric query: conditions over `dataset.field` (on rows) or metric names (on groups), a string or a list. May read filters as `$name`; such a filter names its column by dataset, `column = orders.day`.",
+        "order_by" => "**order_by**\n\nOptional, in a metric query: output columns to sort by, `:desc` for descending: `order_by = [\"revenue:desc\"]`. Default: the `by` columns.",
+        "limit" => "**limit**\n\nOptional, in a metric query: at most this many rows.",
+        "model" => "**model**\n\nThe semantic model this dashboard's metric queries ask: a file, or a folder holding `model.ossie.yaml`, relative to this file. Left out, the `model.ossie.yaml` in this file's folder or one above it.",
         "type" => "**type**\n\nThe plot's kind: one of `line`, `bar`, `area`, `scatter`, `pie`, `map`, `timeline`, `table`, `card`, `text`.",
         "query" => "**query**\n\nThe query block this plot draws: `query = query.some_name`.",
         "x" => "**x**\n\nA column of the query's result, as a bare identifier or a quoted string; a `pie`'s slices. Not for a `map` or a `card`, and optional for a `table`.",
@@ -511,7 +527,8 @@ fn attr_doc(name: &str) -> Option<&'static str> {
         "down_is_good" => "**down_is_good**\n\nOptional, with `delta`: `true` when a fall is the good direction — costs, latency, churn — so a fall shows green and a rise red.",
         "text" => "**text**\n\nFor a `text` panel: the words under its `title`, as a string or heredoc. A text panel takes no query.",
         "plot" => "**plot**\n\nThe plot a click picks a value on: `plot = plot.some_name`, a `bar` or a `table`.",
-        "column" => "**column**\n\nOptional for a bar, required for a table: the column whose value the click picks, and that `$name` compares. Default: the bar's `x`.",
+        "column" => "**column**\n\nOptional for a bar, required for a table and for a typed filter: the column whose value the click picks, or the typed text is compared with, and that `$name` compares. Default: the bar's `x`.",
+        "default" => "**default**\n\nOptional, on a typed filter: what its box starts at, as a person would type it — `default = \"last 30 days\"`. Checked when the file is.",
         "multiple" => "**multiple**\n\nOptional, on a filter that picks on a bar: `true` lets clicks collect several values, a second click taking one out; `$name` becomes `IN (...)`.",
         "caption" => "**caption**\n\nOptional, for a `timeline`: the column that says what each event was, written under its dot where it fits and on hover.",
         "timezone" => "**timezone**\n\nThe zone this dashboard shows every `TIMESTAMPTZ` in: `\"UTC\"`, `\"local\"` or an offset such as `\"+08:00\"`. A plain `TIMESTAMP` carries no zone and is shown as written, and a column a filter picks keeps its stored value.",
