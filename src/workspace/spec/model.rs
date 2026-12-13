@@ -1681,6 +1681,68 @@ fn string(attr: &Attr, diagnostics: &mut Vec<Diagnostic>) -> Option<String> {
     }
 }
 
+/// What a valid spec holds that does nothing: a query no plot draws, and a
+/// filter whose pick narrows nothing. Neither stops the dashboard from
+/// drawing, so neither is a [`validate`] error; `check` lists them as
+/// warnings and the language server marks them as such, since each is
+/// usually a slip (a plot pointed at the wrong query, a `$name` left out).
+///
+/// Sources and views are not judged: a semantic model can read them through
+/// `ducklocal metrics --views`, so one no query names may still be used.
+pub(crate) fn warnings(spec: &Spec) -> Vec<Diagnostic> {
+    let mut warnings = Vec::new();
+    for query in &spec.queries {
+        if !spec.plots.iter().any(|plot| plot.query == query.name) {
+            warnings.push(Diagnostic {
+                line: query.line,
+                col: query.col,
+                span: query.name_span,
+                message: format!(
+                    "query {:?}: no plot draws it; point a plot's `query` at it or remove it",
+                    query.name
+                ),
+            });
+        }
+    }
+    // A pick narrows each query that reads `$name` except those the picking
+    // plot draws, which see TRUE (see `filter.rs`): so a filter read only
+    // there, or nowhere, changes nothing when clicked.
+    for filter in &spec.filters {
+        let Some(picking) = spec.plots.iter().find(|plot| plot.name == filter.plot) else {
+            continue;
+        };
+        let readers: Vec<&Query> = spec
+            .queries
+            .iter()
+            .filter(|query| spec.filters_of(query).iter().any(|f| f.name == filter.name))
+            .collect();
+        if readers.iter().any(|query| query.name != picking.query) {
+            continue;
+        }
+        let message = if readers.is_empty() {
+            format!(
+                "filter {:?}: no query reads ${}, so a pick narrows nothing; \
+                 write `WHERE ${}` in the queries it should narrow",
+                filter.name, filter.name, filter.name
+            )
+        } else {
+            format!(
+                "filter {:?}: only query {:?} reads ${}, and that is plot {:?}'s own query, \
+                 which a filter picked on it never narrows; so a pick narrows nothing",
+                filter.name, picking.query, filter.name, picking.name
+            )
+        };
+        warnings.push(Diagnostic {
+            line: filter.line,
+            col: filter.col,
+            span: filter.name_span,
+            message,
+        });
+    }
+    warnings.sort_by_key(|w| (w.line, w.col));
+    warnings
+}
+
 /// A query's result columns as DuckDB describes them: `(name, type)` per
 /// column, or why the describe failed.
 pub(crate) type ColumnLookup<'a> = dyn Fn(&str) -> Result<Vec<(String, String)>, String> + 'a;
@@ -1987,6 +2049,82 @@ filter "picked" {
   column = id
 }
 "#;
+
+    fn warning_messages(source: &str) -> Vec<(usize, String)> {
+        warnings(&validate_ok(source))
+            .into_iter()
+            .map(|w| (w.line, w.message))
+            .collect()
+    }
+
+    #[test]
+    fn a_filter_no_query_reads_is_a_warning() {
+        // `channel` narrows `daily`; nothing reads `$picked`.
+        let found = warning_messages(FILTERED);
+        assert_eq!(found.len(), 1, "{found:?}");
+        let (line, message) = &found[0];
+        assert_eq!(*line, 22, "on the filter block");
+        assert!(
+            message.starts_with("filter \"picked\": no query reads $picked"),
+            "{message}"
+        );
+    }
+
+    #[test]
+    fn a_filter_read_only_by_its_own_plot_is_a_warning() {
+        let found = warning_messages(
+            r#"
+query "by_channel" { sql = "SELECT channel, sum(revenue) AS revenue FROM orders WHERE $channel GROUP BY 1" }
+plot "channels" { type = "bar" query = query.by_channel x = channel y = revenue }
+filter "channel" { plot = plot.channels }
+"#,
+        );
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(
+            found[0]
+                .1
+                .contains("only query \"by_channel\" reads $channel")
+                && found[0].1.contains("plot \"channels\"'s own query"),
+            "{}",
+            found[0].1
+        );
+    }
+
+    #[test]
+    fn a_query_no_plot_draws_is_a_warning() {
+        let found = warning_messages(
+            r#"
+query "drawn" { sql = "SELECT 1 AS n" }
+query "spare" { sql = "SELECT 2 AS n" }
+plot "n" { type = "card" query = query.drawn }
+"#,
+        );
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!(found[0].0, 3);
+        assert!(
+            found[0].1.starts_with("query \"spare\": no plot draws it"),
+            "{}",
+            found[0].1
+        );
+    }
+
+    #[test]
+    fn a_spec_that_uses_everything_has_no_warnings() {
+        // An unread source is not judged: a semantic model may read it.
+        let found = warning_messages(
+            r#"
+source "orders" { path = "orders.csv" }
+source "spare" { path = "spare.csv" }
+query "by_channel" { sql = "SELECT channel, sum(revenue) AS revenue FROM orders GROUP BY 1" }
+query "daily" { sql = "SELECT date, sum(orders) AS orders FROM orders WHERE $channel GROUP BY 1" }
+plot "intro" { type = "text" text = "Orders" }
+plot "channels" { type = "bar" query = query.by_channel x = channel y = revenue }
+plot "daily" { type = "line" query = query.daily x = date y = orders }
+filter "channel" { plot = plot.channels }
+"#,
+        );
+        assert!(found.is_empty(), "{found:?}");
+    }
 
     /// A misspelled block, attribute or name is answered with the one meant.
     #[test]

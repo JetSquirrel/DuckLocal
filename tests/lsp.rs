@@ -243,6 +243,36 @@ fn a_semantic_error_points_at_the_kind_keyword() {
 }
 
 #[test]
+fn a_query_no_plot_draws_is_a_warning_on_its_name() {
+    let mut lsp = Lsp::spawn();
+    lsp.initialize();
+    let uri = "file:///spare.dash";
+    lsp.open(uri, "query \"spare\" { sql = \"SELECT 1 AS n\" }\n");
+    let params = lsp.notification("textDocument/publishDiagnostics");
+    let diagnostics = &params["params"]["diagnostics"];
+    assert_eq!(diagnostics.as_array().unwrap().len(), 1, "{diagnostics}");
+    assert_eq!(diagnostics[0]["severity"], 2, "a warning, not an error");
+    assert!(
+        diagnostics[0]["message"]
+            .as_str()
+            .unwrap()
+            .contains("no plot draws it"),
+        "{diagnostics}"
+    );
+    // `"spare"`, quotes included: columns 6-13.
+    assert_eq!(
+        diagnostics[0]["range"],
+        json!({"start": {"line": 0, "character": 6}, "end": {"line": 0, "character": 13}}),
+        "{diagnostics}"
+    );
+
+    lsp.send(json!({"jsonrpc": "2.0", "id": 2, "method": "shutdown"}));
+    lsp.response(2);
+    lsp.send(json!({"jsonrpc": "2.0", "method": "exit"}));
+    assert_eq!(lsp.exit_code(), 0);
+}
+
+#[test]
 fn a_full_document_change_republishes_diagnostics() {
     let mut lsp = Lsp::spawn();
     lsp.initialize();

@@ -457,6 +457,10 @@ pub(crate) fn check_source_on(
         return Err(error);
     }
 
+    // What passes but does nothing: a query no plot draws, a filter whose
+    // pick narrows nothing. Said, never failed on.
+    let warnings = model::warnings(&spec);
+
     let empty: Vec<serde_json::Value> = spec
         .queries
         .iter()
@@ -473,7 +477,8 @@ pub(crate) fn check_source_on(
 
     // After an edit the question is only whether it passed: counts, the
     // queries it could not run, whose plots went unchecked — passing says
-    // nothing about those — and the ones that ran and came back empty.
+    // nothing about those — the ones that ran and came back empty, and what
+    // does nothing, as the `file:line: message` lines a failure prints.
     if summary {
         let mut line = json!({
             "file": path_display,
@@ -488,6 +493,9 @@ pub(crate) fn check_source_on(
             "truncated": spec.queries.iter().zip(&query_rows)
                 .filter(|(_, rows)| matches!(rows, Some((_, true))))
                 .map(|(q, _)| &q.name)
+                .collect::<Vec<_>>(),
+            "warnings": warnings.iter()
+                .map(|w| format!("{}:{}: {}", path_display, w.line, w.message))
                 .collect::<Vec<_>>(),
         });
         if let Some(policy) = policy {
@@ -569,6 +577,9 @@ pub(crate) fn check_source_on(
         "database": database.as_ref().map(|p| p.display().to_string()),
         "unresolved": unresolved,
         "empty": empty,
+        "warnings": warnings.iter()
+            .map(|w| json!({"line": w.line, "message": w.message}))
+            .collect::<Vec<_>>(),
     });
     if let Some(policy) = policy {
         report["restricted"] = policy.report();

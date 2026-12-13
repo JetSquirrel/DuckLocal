@@ -2889,6 +2889,49 @@ filter "day" {
     assert_eq!(filters[0]["column"], "channel");
     assert_eq!(filters[0]["queries"], json!(["by_day"]));
     assert_eq!(filters[1]["queries"], json!(["by_channel", "by_day"]));
+    assert_eq!(out["warnings"], json!([]), "{out}");
+
+    // What does nothing passes, and says so: a query no plot draws, a filter
+    // no query reads, and one read only by the query of the plot it is
+    // picked on, which it never narrows. Each line is a failure's
+    // `file:line: message`.
+    std::fs::write(
+        s.0.join("idle.dash"),
+        r#"
+source "orders" { path = "orders.csv" }
+query "by_channel" { sql = "SELECT channel, sum(amount) AS amount FROM orders GROUP BY 1" }
+query "rows" { sql = "SELECT channel, amount FROM orders WHERE $own" }
+query "spare" { sql = "SELECT 1 AS n" }
+plot "channels" { type = "bar" query = query.by_channel x = channel y = amount }
+plot "list" { type = "table" query = query.rows }
+filter "unread" { plot = plot.channels }
+filter "own" { plot = plot.list column = channel }
+"#,
+    )
+    .unwrap();
+    let out = s.object(&["check", "idle.dash", "--summary"]);
+    assert_eq!(out["ok"], true, "{out}");
+    let warnings: Vec<&str> = out["warnings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|w| w.as_str().unwrap())
+        .collect();
+    assert_eq!(warnings.len(), 3, "{out}");
+    assert!(
+        warnings[0].starts_with("idle.dash:5: query \"spare\": no plot draws it"),
+        "{out}"
+    );
+    assert!(
+        warnings[1].starts_with("idle.dash:8: filter \"unread\": no query reads $unread"),
+        "{out}"
+    );
+    assert!(
+        warnings[2].starts_with("idle.dash:9: filter \"own\": only query \"rows\""),
+        "{out}"
+    );
+    let full = s.object(&["check", "idle.dash"]);
+    assert_eq!(full["warnings"][0]["line"], 5, "{full}");
 
     // A placeholder with no filter, and a filter on a column its plot's
     // query does not return, are both spec mistakes.
