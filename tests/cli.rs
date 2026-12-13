@@ -3245,6 +3245,80 @@ filter "period" {
     s.error(&["check", "broken.dash", "--pick", "nope=1"], 2, "spec");
 }
 
+/// `--preview` adds each query's first rows, in the view asked for, within
+/// the bounds `open --state` keeps; without it the report holds no data.
+#[test]
+fn check_previews_each_querys_rows_only_when_asked() {
+    let s = Sandbox::new();
+    let mut csv = String::from("n,note\n");
+    for n in 1..=25 {
+        csv.push_str(&format!(
+            "{n},{}\n",
+            if n == 3 {
+                "x".repeat(1200)
+            } else {
+                "short".into()
+            }
+        ));
+    }
+    std::fs::write(s.0.join("t.csv"), csv).unwrap();
+    std::fs::write(
+        s.0.join("board.dash"),
+        r#"
+source "t" { path = "t.csv" }
+query "all" { sql = "SELECT n, note FROM t ORDER BY n" }
+query "picked" { sql = "SELECT n FROM t WHERE $n ORDER BY n" }
+plot "all" { type = "table" query = query.all }
+plot "picked" { type = "table" query = query.picked }
+filter "n" {
+  plot   = plot.all
+  column = n
+}
+"#,
+    )
+    .unwrap();
+
+    let out = s.object(&["check", "board.dash"]);
+    assert!(out["queries"][0].get("preview").is_none(), "{out}");
+    assert!(out.get("limits").is_none(), "{out}");
+
+    let out = s.object(&["check", "board.dash", "--preview", "--pick", "n=7"]);
+    assert_eq!(
+        out["limits"],
+        json!({"preview_rows": 20, "preview_cell_chars": 1000, "preview_bytes": 65536}),
+        "{out}"
+    );
+    let all = &out["queries"][0];
+    assert_eq!(all["rows"], 25, "{out}");
+    let preview = all["preview"].as_array().unwrap();
+    assert_eq!(preview.len(), 20, "rows past the limit are left out");
+    assert_eq!(preview[0], json!(["1", "short"]));
+    // A long cell is cut, and says so.
+    let long = preview[2][1].as_str().unwrap();
+    assert_eq!(
+        long.chars().count(),
+        1001,
+        "1,000 characters and an ellipsis"
+    );
+    assert_eq!(all["preview_truncated"], true);
+    // The narrowed query's preview is the view asked for.
+    assert_eq!(out["queries"][1]["preview"], json!([["7"]]), "{out}");
+    assert_eq!(out["queries"][1]["preview_truncated"], false);
+
+    let error = s.error(
+        &["check", "board.dash", "--preview", "--summary"],
+        2,
+        "argument",
+    );
+    assert!(
+        error["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("drop one of them"),
+        "{error}"
+    );
+}
+
 /// An agent answers review threads by id, and starts them only on a plot the
 /// spec has.
 #[test]
