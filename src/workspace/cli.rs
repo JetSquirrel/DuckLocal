@@ -80,6 +80,7 @@ TARGET is a csv/tsv/parquet/json file, a workbook (its first sheet), or, with
 
 pub(crate) const CHECK_HELP: &str = "\
 Usage: ducklocal check FILE [--database PATH] [--summary]
+                            [--pick NAME=VALUE]... [--set NAME=TEXT]...
                             [--restricted [--allow-read PATH]... [--timeout SECONDS]
                              [--memory-limit SIZE]]
 
@@ -91,13 +92,27 @@ is listed under \"unresolved\" instead of failing. Relative file paths, in
 source blocks and in the SQL alike, start from the spec's folder.
 
 On success the output describes every source, view, query, filter and plot;
-each query that ran has its rows (with nothing picked), and truncated: true
-when the dashboard's row budget cut it off. \"empty\" lists the queries that
-ran and returned no rows: not a failure, but usually a pattern or join that
-matched nothing. --summary prints one line instead: {file, ok, sources,
-views, queries, filters, plots, unresolved, empty}, with unresolved the names
-of the queries not run and empty those that returned no rows. Failures print the
-same either way.
+each query that ran has its rows, and truncated: true when the dashboard's row
+budget cut it off. \"empty\" lists the queries that ran and returned no rows:
+not a failure, but usually a pattern or join that matched nothing.
+\"warnings\" lists what passes but does nothing: a query no plot draws, a
+filter that narrows nothing. --summary prints one line instead: {file, ok,
+sources, views, queries, filters, plots, unresolved, empty, truncated,
+warnings, picks, unmatched}, with unresolved the names of the queries not run,
+empty those that returned no rows, and unmatched the filters whose --pick
+value no row of their plot has. Failures print the same either way.
+
+The queries run as the dashboard opens: nothing picked, each typed filter at
+its default. --pick and --set run them in another view, as the window would
+show it. --pick NAME=VALUE picks a value on a click filter: everything after
+the first = is the value, cast to the column's type; null alone is SQL NULL
+and \\null the text; repeat it for each value of a multiple = true filter.
+--set NAME=TEXT puts text in a typed filter's box, replacing its default;
+blank text is TRUE. Each filter then reports the value it ran with (values,
+or text), and a picked one matched: false when its plot shows no row with
+that value. An unknown filter, the other kind's flag, a second value for a
+filter that takes one, or text that does not parse is exit 2, before anything
+runs.
 
 Exit 2 for spec mistakes, 1 for database or I/O failures.
 

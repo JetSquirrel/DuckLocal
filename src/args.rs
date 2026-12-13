@@ -8,8 +8,17 @@
 use std::ffi::OsString;
 use std::path::PathBuf;
 
-/// Flags a command may give more than once.
-const REPEATABLE: &[&str] = &["--allow-read", "--metric", "--by", "--where", "--order-by"];
+/// Flags a command may give more than once. `--pick` and `--set` take one
+/// filter value each; `spec::chosen` refuses what may not repeat.
+const REPEATABLE: &[&str] = &[
+    "--allow-read",
+    "--metric",
+    "--by",
+    "--where",
+    "--order-by",
+    "--pick",
+    "--set",
+];
 
 #[derive(Debug)]
 pub(crate) struct CliError {

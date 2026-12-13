@@ -583,7 +583,10 @@ fn run_cells(args: &[OsString]) -> Result<(String, i32), CliError> {
                 &file,
                 &source,
                 options.database.clone(),
-                true,
+                &crate::workspace::spec::Asked {
+                    summary: true,
+                    ..Default::default()
+                },
                 false,
                 policy.as_ref(),
             )
