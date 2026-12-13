@@ -56,8 +56,15 @@ unicode-width = "0.2"
 # Profiler: every macro is a no-op and nothing is compiled in unless a
 # `hotpath*` feature is on (`cargo run --release --features hotpath,hotpath-alloc`).
 hotpath = "0.28"
+# Athena's results arrive as an Arrow IPC stream (`compute::athena`). The
+# same Arrow duckdb re-exports, so a batch read here is one DuckDB can scan.
+arrow-ipc = { version = "=60.0.0", optional = true }
 
 [features]
+# Experimental: `ducklocal query --target athena://REGION/WORKGROUP` runs a
+# query on Amazon Athena's DuckDB engine, which is itself in preview
+# (`docs/adr/0001-*`, phase B). Off in release builds.
+athena = ["dep:arrow-ipc"]
 hotpath = ["hotpath/hotpath"]
 hotpath-alloc = ["hotpath/hotpath-alloc"]
 hotpath-cpu = ["hotpath/hotpath-cpu"]

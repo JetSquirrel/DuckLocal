@@ -22,6 +22,8 @@ Use exactly one `--sql`/`--sql-file`. A file is UTF-8, `-` means stdin. Exactly 
 
 Without `--database`, each call has a new in-memory database. `--database PATH` opens an existing file read-only. `--read-write` requires `--database` and authorizes database writes/creation at that path, not parent directory creation. Do not silently fall back to memory after open/lock errors. When DuckDB refuses a database file, the error message first gives the reason read from the file's header (newer DuckDB, v0.9-era file, SQLite, not a database) and what to run instead; relay it rather than retrying. No GUI history/settings/registered views are read or changed. A GUI path named like a command (`query`, `schema`, `open`, `check`, and the hidden `profile`, `lsp`) must be written with `./`, e.g. `./query`.
 
+`--target athena://REGION/WORKGROUP` is experimental and exists only in a build with the `athena` feature; release builds answer that they have no Athena target. It sends the SQL to Amazon Athena's DuckDB engine, which bills the run, so use it only when the person asked for it by name. It takes one statement, no `--database` and no `--restricted`, and the result's `execution` then names the region, workgroup, Athena's `execution_id` and its `usage`. Every result's `execution` says where it ran; `"target": "local"` is this machine.
+
 ## Map what can be queried
 
 ```bash

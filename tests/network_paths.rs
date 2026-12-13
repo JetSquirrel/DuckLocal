@@ -34,6 +34,8 @@ const KNOWN: &[(&str, &str)] = &[
     // The Extensions tab.
     ("src/compute/extensions.rs", "INSTALL "),
     ("src/compute/extensions.rs", "UPDATE EXTENSIONS"),
+    // `query --target athena://…`, in a build with the `athena` feature.
+    ("src/compute/athena.rs", "ureq::"),
     // The window's listener for `ducklocal open`: loopback only.
     ("src/workspace/remote.rs", "TcpListener::"),
     ("src/workspace/remote.rs", "TcpStream::"),

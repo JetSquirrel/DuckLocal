@@ -5,6 +5,8 @@
 //!
 //! It may use storage and the shared modules, never context or workspace.
 
+#[cfg(feature = "athena")]
+pub(crate) mod athena;
 pub(crate) mod catalog;
 pub(crate) mod databases;
 pub(crate) mod db;

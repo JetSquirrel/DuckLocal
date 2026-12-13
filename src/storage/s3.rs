@@ -325,7 +325,7 @@ fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-fn sha256_hex(data: &[u8]) -> String {
+pub(crate) fn sha256_hex(data: &[u8]) -> String {
     hex(&Sha256::digest(data))
 }
 
@@ -340,7 +340,7 @@ fn hmac_sha256(key: &[u8], data: &[u8]) -> Vec<u8> {
 /// sorted internally. `payload_hash` is the hex SHA-256 of the body, or
 /// `UNSIGNED-PAYLOAD` for S3 HTTPS requests.
 #[allow(clippy::too_many_arguments)]
-fn sigv4_authorization(
+pub(crate) fn sigv4_authorization(
     service: &str,
     region: &str,
     key_id: &str,
