@@ -239,6 +239,11 @@ impl Policy {
     /// Interrupt `conn` when the time runs out; dropping the watch stops it.
     pub(crate) fn watch(&self, conn: &Connection) -> Watch {
         let handle = conn.interrupt_handle();
+        self.watch_with(move || handle.interrupt())
+    }
+
+    /// Call `interrupt` when the time runs out; dropping the watch stops it.
+    pub(crate) fn watch_with(&self, interrupt: impl FnOnce() + Send + 'static) -> Watch {
         let fired = Arc::new(AtomicBool::new(false));
         let (stop, stopped) = mpsc::channel::<()>();
         let timeout = Duration::from_secs(self.timeout_seconds);
@@ -246,7 +251,7 @@ impl Policy {
         std::thread::spawn(move || {
             if let Err(mpsc::RecvTimeoutError::Timeout) = stopped.recv_timeout(timeout) {
                 flag.store(true, Ordering::SeqCst);
-                handle.interrupt();
+                interrupt();
             }
         });
         Watch { _stop: stop, fired }

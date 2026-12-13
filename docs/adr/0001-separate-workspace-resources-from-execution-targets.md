@@ -80,7 +80,7 @@ The source is arranged in the four layers this ADR describes. Each layer uses on
 |---|---|---|
 | Workspace | `src/workspace` | the window (`ui`), notebooks, dashboards (`spec`), the CLI, projects, the agent channel (`remote`, `handoff`), the models the window finds beside its dashboards (`semantic`) |
 | Context | `src/context` | `semantic` (the Ossie model and its compiler) and `catalog`: how far what the connection reaches is, what a statement reads (`lineage`). Intent has no code yet; it lives in notebooks' Markdown and in the project manifest |
-| Compute | `src/compute` | every DuckDB connection: the window's (`db`), a command's (`engine`), the parser's (`parse`); statements (`query`, `script`), the connection's own catalog (`catalog`), attached databases (`databases`), `--restricted` limits, extensions, profiles and overviews, and where a query ran (`execution`) |
+| Compute | `src/compute` | every DuckDB connection: the window's (`db`), a command's (`engine`), the parser's (`parse`); statements (`query`, `script`), the connection's own catalog (`catalog`), attached databases (`databases`), `--restricted` limits, extensions, profiles and overviews, where a query ran (`execution`), and what runs one elsewhere (`provider`) |
 | Storage | `src/storage` | data files and their formats (`files`, `sources`), S3 objects, database file headers and the config a connection opens with (`duckdb_file`), the app's own store of history and settings (`history`) |
 
 `tests/layers.rs` enforces three rules, each with a list that can only shrink:
@@ -103,11 +103,13 @@ Each phase ships on its own and is useful without the ones after it.
   - The record appears in run-record entries, in results in `open --state`, and in `ducklocal query`'s JSON.
   - Where `reach` is `remote`, the results panel says "Data: S3 · Compute: this machine". Its tooltip notes that an attached remote database may run part of the query itself.
   - No new dependencies. This only makes the existing model explicit.
-- **B: Provider interface and an experimental Athena provider.**
+- **B: Provider interface and an experimental Athena provider.** The interface is done; Athena is not started.
   - A provider is a new `Target` variant. `Engine::open_on` and `compute::db::target` are where it is reached.
-  - Add a small `ExecutionProvider` trait: capabilities, run, cancel, stats.
-  - Athena is its first implementation, behind a cargo feature and an "experimental" label for as long as Athena DuckDB is in preview.
-  - A mock provider in tests covers the interface without an AWS account.
+  - `compute::provider::ExecutionProvider` is the interface: capabilities, run, cancel. A run returns Arrow, with the provider's execution id and usage figures, which the result's `execution` carries.
+  - An `Engine` holds either the embedded connection or a provider. On a provider it runs statements and nothing else: the catalog, profiles, `DESCRIBE` and file globs are refused by name, a script longer than the provider takes is refused before it is sent, and so is any `--restricted` run.
+  - A provider's result is read through an in-memory DuckDB (duckdb-rs's `vtab-arrow`), so one encoder serves local and remote results. The whole result is held in memory; a row cap sent to the provider waits for one that streams.
+  - A mock provider in tests (`Target::Mock`, compiled into tests only) covers the interface without an AWS account.
+  - Still to do: Athena as the first shipped provider, behind a cargo feature and an "experimental" label for as long as Athena DuckDB is in preview; a way to choose the target (a flag, the project); the window's side, `compute::db::target`; and the capabilities nothing reads yet (dialect, streaming).
 - **C: Save remote results locally.**
   - Save as a temporary table, a project-cache table or a Parquet file, reusing the Parquet writer in `notebook/cache.rs`.
   - Provenance goes in the run record.
@@ -145,7 +147,7 @@ The first acceptance test uses the CloudTrail example: one project, model, noteb
 
 - Should a notebook remember a preferred execution target, in the project bindings rather than in the `.sql` file, or should the target always be chosen per run?
 - How does a dashboard that has to run remotely fail when it is opened offline: with a cached result and a notice, or with an error?
-- Arrow decoding: can we use what `duckdb-rs` already depends on, or does this need a separate `arrow` dependency?
+- Arrow decoding: settled for the interface. `duckdb-rs` re-exports Arrow and its `vtab-arrow` feature reads a batch as a table, so no separate `arrow` dependency. Which Arrow types Athena returns that the table function cannot read (dictionaries, for one) is to be checked with the Athena provider.
 
 ## Not yet checked against AWS documentation
 

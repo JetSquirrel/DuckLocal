@@ -26,15 +26,26 @@ pub(crate) enum Target {
     /// shows as a remote source, not as a remote target.
     #[default]
     Local,
+    /// A provider that answers from memory, for tests: what stands in for a
+    /// remote target until one ships (`compute::provider::mock`).
+    #[cfg(test)]
+    Mock,
 }
 
 /// How a query was run, as the run record, `open --state` and the CLI's JSON
 /// report it: `{"target": "local", "engine": "duckdb", "version": "v2.0.1"}`.
+/// A run a provider made adds what the provider said of it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub(crate) struct Execution {
     pub target: Target,
     pub engine: &'static str,
     pub version: &'static str,
+    /// The provider's name for this run, to find it there again.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub execution_id: Option<String>,
+    /// What the run used, in the provider's own figures.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub usage: Option<Value>,
 }
 
 impl Target {
@@ -46,6 +57,16 @@ impl Target {
                 target: Target::Local,
                 engine: "duckdb",
                 version: crate::storage::duckdb_file::library_version(),
+                execution_id: None,
+                usage: None,
+            },
+            #[cfg(test)]
+            Target::Mock => Execution {
+                target: Target::Mock,
+                engine: "mock",
+                version: "v0",
+                execution_id: None,
+                usage: None,
             },
         }
     }
@@ -75,5 +96,7 @@ mod tests {
             described["version"].as_str().unwrap().starts_with('v'),
             "{described}"
         );
+        // Nothing a provider would add: the record is what it was.
+        assert_eq!(described.as_object().unwrap().len(), 3, "{described}");
     }
 }
