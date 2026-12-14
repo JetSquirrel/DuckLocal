@@ -16,8 +16,39 @@ use crate::storage::files::same_file;
 
 /// The skill agents load to learn the CLI: `skills/ducklocal` in this
 /// repository, compiled in so the app can install the copy that matches it.
-const SKILL: &str = include_str!("../../skills/ducklocal/SKILL.md");
-const SKILL_CLI_REFERENCE: &str = include_str!("../../skills/ducklocal/references/cli.md");
+/// `SKILL.md` stays short because agents load it whole on every use; the
+/// references beside it are read only when a task needs them.
+const SKILL_FILES: &[(&str, &str)] = &[
+    ("SKILL.md", include_str!("../../skills/ducklocal/SKILL.md")),
+    (
+        "references/cli.md",
+        include_str!("../../skills/ducklocal/references/cli.md"),
+    ),
+    (
+        "references/check.md",
+        include_str!("../../skills/ducklocal/references/check.md"),
+    ),
+    (
+        "references/dashboard.md",
+        include_str!("../../skills/ducklocal/references/dashboard.md"),
+    ),
+    (
+        "references/dashboard-collab.md",
+        include_str!("../../skills/ducklocal/references/dashboard-collab.md"),
+    ),
+    (
+        "references/metrics.md",
+        include_str!("../../skills/ducklocal/references/metrics.md"),
+    ),
+    (
+        "references/notebook.md",
+        include_str!("../../skills/ducklocal/references/notebook.md"),
+    ),
+    (
+        "references/window.md",
+        include_str!("../../skills/ducklocal/references/window.md"),
+    ),
+];
 
 /// Where the command stands on this machine.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -319,20 +350,20 @@ pub fn claude_skill_status() -> SkillStatus {
 }
 
 fn skill_status_at(dir: PathBuf) -> SkillStatus {
-    match std::fs::read_to_string(dir.join("SKILL.md")) {
-        Ok(text)
-            if text == SKILL
-                && std::fs::read_to_string(dir.join("references/cli.md"))
-                    .is_ok_and(|reference| reference == SKILL_CLI_REFERENCE) =>
-        {
-            SkillStatus::Current(dir)
-        }
-        Ok(_) => SkillStatus::Outdated(dir),
-        Err(_) => SkillStatus::NotInstalled,
+    if !dir.join("SKILL.md").is_file() {
+        return SkillStatus::NotInstalled;
+    }
+    let current = SKILL_FILES.iter().all(|(path, text)| {
+        std::fs::read_to_string(dir.join(path)).is_ok_and(|installed| installed == *text)
+    });
+    if current {
+        SkillStatus::Current(dir)
+    } else {
+        SkillStatus::Outdated(dir)
     }
 }
 
-/// Write the skill this build carries. Only its two files are written, so
+/// Write the skill this build carries. Only its own files are written, so
 /// anything else a user keeps in that folder survives an update.
 pub fn install_claude_skill() -> Result<PathBuf> {
     install_skill_into(&claude_skill_dir()?)
@@ -341,8 +372,9 @@ pub fn install_claude_skill() -> Result<PathBuf> {
 fn install_skill_into(dir: &Path) -> Result<PathBuf> {
     std::fs::create_dir_all(dir.join("references"))
         .with_context(|| format!("Cannot create {}", dir.display()))?;
-    std::fs::write(dir.join("SKILL.md"), SKILL)?;
-    std::fs::write(dir.join("references/cli.md"), SKILL_CLI_REFERENCE)?;
+    for (path, text) in SKILL_FILES {
+        std::fs::write(dir.join(path), text)?;
+    }
     Ok(dir.to_path_buf())
 }
 
@@ -385,15 +417,14 @@ mod tests {
         std::fs::write(dir.join("SKILL.md"), "an older skill").unwrap();
 
         install_skill_into(&dir).unwrap();
-        assert_eq!(
-            std::fs::read_to_string(dir.join("SKILL.md")).unwrap(),
-            SKILL
-        );
+        for (path, text) in SKILL_FILES {
+            assert_eq!(std::fs::read_to_string(dir.join(path)).unwrap(), *text);
+        }
         assert!(matches!(
             skill_status_at(dir.clone()),
             SkillStatus::Current(_)
         ));
-        std::fs::remove_file(dir.join("references/cli.md")).unwrap();
+        std::fs::remove_file(dir.join("references/dashboard.md")).unwrap();
         assert!(matches!(
             skill_status_at(dir.clone()),
             SkillStatus::Outdated(_)
