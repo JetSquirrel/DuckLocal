@@ -97,6 +97,9 @@ pub(super) struct SchemaNodeMeta {
     pub(super) hint: Option<SharedString>,
     /// Shown on hover over the label: a file's or document's full path.
     pub(super) tooltip: Option<SharedString>,
+    /// The empty semantic models row: a click takes the current result to
+    /// its Overview, where a model for it is offered.
+    pub(super) offers_model: bool,
 }
 
 impl SchemaNodeMeta {
@@ -114,6 +117,7 @@ impl SchemaNodeMeta {
             metric: None,
             hint: None,
             tooltip: None,
+            offers_model: false,
         }
     }
 }

@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use crate::context::semantic::{ast, compile, model, Refusal};
 
 /// The model's file name, in a folder.
-const MODEL_FILE: &str = "model.ossie.yaml";
+pub(crate) const MODEL_FILE: &str = "model.ossie.yaml";
 /// How many folders above a dashboard's own a model is looked for, when no
 /// project manifest says where the project ends first.
 const MAX_LEVELS_UP: usize = 3;
@@ -46,7 +46,8 @@ pub(crate) struct MetricEntry {
     pub time_field: Option<String>,
 }
 
-/// The models beside `dashboards`, each once, in the order first met.
+/// The models beside `dashboards` (and data files, which lead to a model
+/// the same way but define no views), each once, in the order first met.
 pub(crate) fn discover(dashboards: &[PathBuf]) -> Vec<ModelEntry> {
     // Each model with the dashboards that led to it.
     let mut found: Vec<(PathBuf, Vec<PathBuf>)> = Vec::new();
@@ -178,6 +179,10 @@ fn views_for(model: &model::Model, dashboards: &[PathBuf]) -> Option<PathBuf> {
 /// The names a dashboard's `source` and `view` blocks define, or `None` for
 /// one that does not read.
 fn defined_names(dashboard: &Path) -> Option<Vec<String>> {
+    // Data files lead to models too; only a dashboard defines views.
+    if dashboard.extension().is_none_or(|ext| ext != "dash") {
+        return None;
+    }
     let text = std::fs::read_to_string(dashboard).ok()?;
     let parsed = crate::workspace::spec::model::parse(&text).ok()?;
     let spec = crate::workspace::spec::model::validate(&parsed).ok()?;

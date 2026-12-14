@@ -84,7 +84,7 @@ fn a_model_beside_a_dashboard_lists_its_metrics_and_runs_one(cx: &mut TestAppCon
             .collect()
     });
     let at = |name: &str| labels.iter().position(|label| label == name);
-    let heading = at("指标").unwrap_or_else(|| panic!("no 指标 heading in {labels:?}"));
+    let heading = at("语义模型").unwrap_or_else(|| panic!("no 语义模型 heading in {labels:?}"));
     let model = at("cloudtrail").expect("the model's row");
     let metric = at("error_count").expect("a metric's row");
     assert!(heading < model && model < metric, "{labels:?}");

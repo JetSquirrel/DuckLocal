@@ -275,14 +275,26 @@ fn metrics_group(
     models: &[ModelEntry],
     meta: &mut HashMap<SharedString, SchemaNodeMeta>,
 ) -> Option<TreeItem> {
-    if models.is_empty() {
-        return None;
-    }
     let group_id: SharedString = "group:metrics".into();
-    let count: usize = models.iter().map(|model| model.metrics.len()).sum();
+    // Always there, so the semantic layer has a place before it has a
+    // model: empty, a click on it offers the first one.
+    if models.is_empty() {
+        meta.insert(
+            group_id.clone(),
+            SchemaNodeMeta {
+                tooltip: Some(tr("sidebar.metrics.make").into()),
+                offers_model: true,
+                ..SchemaNodeMeta::new(SchemaNodeKind::MetricsGroup, None)
+            },
+        );
+        return Some(TreeItem::new(group_id, tr("sidebar.group.metrics")));
+    }
     meta.insert(
         group_id.clone(),
-        SchemaNodeMeta::new(SchemaNodeKind::MetricsGroup, Some(count.to_string().into())),
+        SchemaNodeMeta::new(
+            SchemaNodeKind::MetricsGroup,
+            Some(models.len().to_string().into()),
+        ),
     );
     let model_items = models
         .iter()
@@ -321,7 +333,13 @@ fn metrics_group(
                         }),
                     ..SchemaNodeMeta::new(
                         SchemaNodeKind::SemanticModel,
-                        Some(model.metrics.len().to_string().into()),
+                        Some(
+                            crate::i18n::trf(
+                                "sidebar.metrics.count",
+                                &[&model.metrics.len().to_string()],
+                            )
+                            .into(),
+                        ),
                     )
                 },
             );
@@ -659,7 +677,8 @@ mod file_hint_tests {
                 "label:data",
                 "group:local-files",
                 "label:work",
-                "group:dashboards"
+                "group:dashboards",
+                "group:metrics"
             ]
         );
         // A table of its own: memory is data to see.
@@ -673,7 +692,8 @@ mod file_hint_tests {
                 "group:local-files",
                 "db:memory",
                 "label:work",
-                "group:dashboards"
+                "group:dashboards",
+                "group:metrics"
             ]
         );
     }
@@ -714,8 +734,11 @@ mod file_hint_tests {
                     "group:notebooks".to_string(),
                     vec!["group:notebooks:/ex/review.sql".to_string()]
                 ),
+                // Semantic models stay, empty, offering the first one.
+                ("group:metrics".to_string(), vec![]),
             ]
         );
+        assert!(meta[&gpui_kit::SharedString::from("group:metrics")].offers_model);
         let row = &meta[&gpui_kit::SharedString::from("group:notebooks:/ex/review.sql")];
         assert_eq!(row.doc.as_ref().unwrap().kind, RecentKind::Notebook);
     }

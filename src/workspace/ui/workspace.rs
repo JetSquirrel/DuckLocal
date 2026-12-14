@@ -1059,6 +1059,21 @@ impl Workspace {
         json!({"active_tab": self.active, "tabs": tabs})
     }
 
+    /// The sidebar's empty semantic models row: the front query tab's
+    /// result in its Overview, which offers the model; a note when there is
+    /// no result to make one from.
+    pub fn offer_model(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let shown = self
+            .active_tab()
+            .and_then(WorkspaceTab::as_query)
+            .map(|tab| tab.results.clone())
+            .is_some_and(|results| results.update(cx, |results, cx| results.show_overview(cx)));
+        if !shown {
+            use gpui_kit::component::WindowExt;
+            window.push_notification(tr("workspace.make_model.no_result"), cx);
+        }
+    }
+
     fn active_tab(&self) -> Option<&WorkspaceTab> {
         self.tabs.get(self.active)
     }
