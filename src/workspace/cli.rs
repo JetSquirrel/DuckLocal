@@ -732,37 +732,89 @@ const HIDDEN: [&str; 2] = ["profile", "lsp"];
 
 /// What a first word that is no command was meant as, when it is not a path
 /// to open in the window: the help, or a command spelled wrong. `None` leaves
-/// it to the window, as a file or folder.
-fn stray_command(first: &str) -> Option<Result<String, CliError>> {
+/// it to the window, as a file or folder. The window never opens on a request
+/// for help or on SQL: an agent probing the command line would otherwise wait
+/// on a window it cannot see until its own timeout.
+fn stray_command(first: &str, rest: &[OsString]) -> Option<Result<String, CliError>> {
+    let asks_for_help = rest.iter().any(|arg| arg == "--help" || arg == "-h");
     if std::path::Path::new(&crate::storage::files::expand_tilde(first)).exists() {
-        return None;
+        // `ducklocal sales.csv --help` asks how to open it, not to open a
+        // file named `--help` beside it.
+        return asks_for_help.then(|| Ok(HELP.to_string()));
     }
     if matches!(first, "help" | "-h") {
         return Some(Ok(HELP.to_string()));
+    }
+    if looks_like_sql(first) {
+        let shown: String = first.chars().take(60).collect();
+        let ellipsis = if first.chars().count() > 60 {
+            "…"
+        } else {
+            ""
+        };
+        return Some(Err(CliError::argument(format!(
+            "Not a command or a file: {shown}{ellipsis}"
+        ))
+        .with_hint("To run SQL: `ducklocal query --sql \"…\"`")));
     }
     // A bare word only: `sales.csv` and `./query` are paths.
     if !first
         .chars()
         .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
     {
-        return None;
+        return asks_for_help.then(|| Ok(HELP.to_string()));
     }
     let wanted = first.to_ascii_lowercase();
     // A short word is near too many things: `tmp`, `map` and `ls` are two
     // edits from a command and are far likelier a folder that is not there.
     let allowed = if wanted.len() <= 4 { 1 } else { 2 };
-    let (distance, command) = COMMANDS
+    let near = COMMANDS
         .iter()
         .filter(|command| !HIDDEN.contains(command))
         .map(|command| (crate::text::edit_distance(&wanted, command), *command))
-        .min()?;
-    (distance <= allowed).then(|| {
-        Err(
-            CliError::argument(format!("Unknown command: {first}")).with_hint(format!(
+        .min()
+        .filter(|(distance, _)| *distance <= allowed);
+    match near {
+        Some((_, command)) => Some(Err(CliError::argument(format!("Unknown command: {first}"))
+            .with_hint(format!(
                 "Did you mean `ducklocal {command}`? A file or folder named {first} opens as ./{first}"
-            )),
-        )
-    })
+            )))),
+        // `ducklocal stockinfo --help`: a word that is neither a command nor
+        // a file, asked about. Without the `--help` it is the window's to
+        // refuse, as a folder that is not there.
+        None if asks_for_help => Some(Err(CliError::argument(format!("Unknown command: {first}"))
+            .with_hint(format!(
+                "Run `ducklocal --help` for the commands. A file or folder named {first} opens as ./{first}"
+            )))),
+        None => None,
+    }
+}
+
+/// SQL given as the first argument: words with a statement's first keyword,
+/// which no file to open is named like.
+fn looks_like_sql(arg: &str) -> bool {
+    const KEYWORDS: [&str; 15] = [
+        "select",
+        "with",
+        "from",
+        "describe",
+        "show",
+        "summarize",
+        "pivot",
+        "unpivot",
+        "values",
+        "explain",
+        "create",
+        "insert",
+        "copy",
+        "attach",
+        "table",
+    ];
+    let mut words = arg.split_whitespace();
+    let Some(head) = words.next() else {
+        return false;
+    };
+    words.next().is_some() && KEYWORDS.contains(&head.to_ascii_lowercase().as_str())
 }
 
 pub fn dispatch(args: &[OsString]) -> Option<i32> {
@@ -770,7 +822,7 @@ pub fn dispatch(args: &[OsString]) -> Option<i32> {
     let stray = if COMMANDS.contains(&first) || first.starts_with("--") {
         None
     } else {
-        Some(stray_command(first)?)
+        Some(stray_command(first, &args[1..])?)
     };
     #[cfg(windows)]
     crate::windows::attach_cli_console();
@@ -871,7 +923,7 @@ mod tests {
 
     #[test]
     fn only_a_near_miss_of_a_command_is_kept_from_the_window() {
-        let suggested = |word: &str| match stray_command(word) {
+        let suggested = |word: &str| match stray_command(word, &[]) {
             Some(Err(error)) => error.hint,
             Some(Ok(_)) => Some("help".to_string()),
             None => None,
@@ -903,6 +955,43 @@ mod tests {
         let named = folder.join("querry");
         assert_eq!(suggested(&named.to_string_lossy()), None);
         std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    #[test]
+    fn a_request_for_help_or_sql_never_opens_the_window() {
+        let help = |args: &[&str]| args.iter().map(OsString::from).collect::<Vec<_>>();
+        // A word that is no command, asked about: an error, not a window.
+        let Some(Err(error)) = stray_command("stockinfo", &help(&["--help"])) else {
+            panic!("stockinfo --help went to the window");
+        };
+        assert_eq!(error.message, "Unknown command: stockinfo");
+        assert!(error.hint.unwrap().contains("ducklocal --help"));
+        // A path, there or not, asked about: the help.
+        let folder = std::env::temp_dir().join(format!("ducklocal_help_{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        for path in [
+            folder.to_string_lossy().into_owned(),
+            "data/missing.csv".to_string(),
+        ] {
+            for flag in ["--help", "-h"] {
+                assert!(
+                    matches!(stray_command(&path, &help(&[flag])), Some(Ok(text)) if text == HELP),
+                    "{path} {flag}"
+                );
+            }
+        }
+        std::fs::remove_dir_all(&folder).unwrap();
+        // SQL in place of a command.
+        for sql in ["SELECT * FROM 'sales.csv'", "with t as (select 1) from t"] {
+            let Some(Err(error)) = stray_command(sql, &[]) else {
+                panic!("{sql} went to the window");
+            };
+            assert!(error.hint.unwrap().contains("query --sql"), "{sql}");
+        }
+        // Without either, what is not there is still the window's to refuse.
+        for word in ["stockinfo", "Q3 report.csv", "select", "-psn_0_1"] {
+            assert!(stray_command(word, &[]).is_none(), "{word}");
+        }
     }
 
     #[test]
