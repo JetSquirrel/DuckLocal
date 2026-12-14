@@ -997,6 +997,18 @@ impl ResultsPanel {
         cx.notify();
     }
 
+    /// Show the current result's Overview, where a model for the file it
+    /// reads is offered. `false` when there is no result to describe.
+    pub fn show_overview(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.rows_sql.is_none() || !matches!(self.view, ResultView::Rows(_)) {
+            return false;
+        }
+        self.tab = ResultsTab::Overview;
+        self.load_overview(cx);
+        cx.notify();
+        true
+    }
+
     /// List the current result's columns for the overview, unless that is
     /// done or under way. The query runs again: the overview describes the
     /// result, not the rows the grid kept. Columns are profiled as they are
@@ -2908,13 +2920,54 @@ mod profile_render_tests {
         cx.update_window(window, |_, window, cx| {
             panel.update(cx, |panel, cx| {
                 panel.tab = super::ResultsTab::Overview;
+                // The columns as a model reads them: a label, a measure,
+                // one it does not name.
+                let meanings = crate::workspace::model_meanings::Meanings {
+                    model: "things".into(),
+                    path: "model.ossie.yaml".into(),
+                    metrics: 2,
+                    columns: (0..shell.columns.len())
+                        .map(|ix| {
+                            (ix < 2).then(|| crate::workspace::model_meanings::Meaning {
+                                label: Some(format!("名字 {ix}")),
+                                measure: ix == 0,
+                            })
+                        })
+                        .collect(),
+                };
                 panel.overview.update(cx, |overview, cx| {
-                    overview.show_profiled("t", shell, columns, cx)
+                    overview.show_profiled(
+                        "t",
+                        shell.clone(),
+                        columns.clone(),
+                        crate::workspace::model_meanings::Described::Model(meanings),
+                        cx,
+                    )
                 });
                 cx.notify();
             });
             // The list, its header and the first column's details.
             window.render_frame(cx);
+            assert!(window.find("overview-model").bounds().size.width > px(0.));
+
+            // With no model, the offer to make one.
+            panel.update(cx, |panel, cx| {
+                panel.overview.update(cx, |overview, cx| {
+                    overview.show_profiled(
+                        "t",
+                        shell,
+                        columns,
+                        crate::workspace::model_meanings::Described::Offer {
+                            table: "t".into(),
+                            file: "/data/t.csv".into(),
+                        },
+                        cx,
+                    )
+                });
+                cx.notify();
+            });
+            window.render_frame(cx);
+            assert!(window.find("overview-make-model").bounds().size.width > px(0.));
         })
         .unwrap();
     }

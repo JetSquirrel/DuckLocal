@@ -191,6 +191,7 @@ impl Sidebar {
                 }
             }),
             cx.subscribe(&state, |this, _, _: &AttachedFilesChanged, cx| {
+                this.reload_models(cx);
                 this.rebuild_tree(cx);
                 cx.notify();
             }),
@@ -245,13 +246,23 @@ impl Sidebar {
         sidebar
     }
 
-    /// Look for semantic models beside the remembered dashboards, off the UI
-    /// thread: loading one opens a DuckDB parser.
+    /// Look for semantic models beside the remembered dashboards and the
+    /// opened files on this machine, off the UI thread: loading one opens a
+    /// DuckDB parser.
     fn reload_models(&mut self, cx: &mut Context<Self>) {
+        let files: Vec<std::path::PathBuf> = self
+            .state
+            .read(cx)
+            .attached_files
+            .iter()
+            .filter(|file| !file.path.contains("://"))
+            .map(|file| std::path::PathBuf::from(&file.path))
+            .collect();
         let dashboards: Vec<std::path::PathBuf> = self
             .recents
             .iter()
             .map(|doc| std::path::PathBuf::from(&doc.path))
+            .chain(files)
             .collect();
         if dashboards.is_empty() {
             if !self.models.is_empty() {
@@ -657,6 +668,7 @@ impl Sidebar {
             let semantic_model = node_meta
                 .and_then(|m| m.semantic_model.clone())
                 .filter(|_| METRICS_SHOWN);
+            let offers_model = node_meta.is_some_and(|m| m.offers_model);
             let removable_doc = doc.clone();
             let is_s3_root = node_meta.map(|m| m.kind) == Some(SchemaNodeKind::S3Status);
             let editable_column = column.clone().filter(|column| !column.table.is_view);
@@ -838,6 +850,17 @@ impl Sidebar {
                                                     this.run_metric(metric.clone(), false, window, cx)
                                                 });
                                             }
+                                        })
+                                })
+                                .when(offers_model, |this| {
+                                    let workspace = workspace.clone();
+                                    this.cursor_pointer()
+                                        .hover(|this| this.text_color(cx.theme().primary))
+                                        .on_click(move |_, window, cx| {
+                                            cx.stop_propagation();
+                                            workspace.update(cx, |ws, cx| {
+                                                ws.offer_model(window, cx)
+                                            });
                                         })
                                 })
                                 .when_some(doc, |this, doc| {

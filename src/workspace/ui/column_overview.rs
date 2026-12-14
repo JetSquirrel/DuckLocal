@@ -26,6 +26,7 @@ use crate::compute::overview::{
 };
 use crate::compute::overview_cache::Stamp;
 use crate::i18n::{tr, trf};
+use crate::workspace::model_meanings::{describe, starter, starter_path, Described};
 use crate::workspace::ui::palette;
 use crate::workspace::ui::results::group_digits;
 
@@ -253,6 +254,9 @@ struct Lazy {
     /// The data changed since the shell was read.
     stale: bool,
     selected: Option<usize>,
+    /// What a semantic model says the columns are, or the offer to start
+    /// one for the file read.
+    described: Described,
 }
 
 enum State {
@@ -324,8 +328,15 @@ impl ColumnOverviewPanel {
         cx.notify();
         let read = relation.clone();
         cx.spawn(async move |this, cx| {
-            let loaded =
-                smol::unblock(move || crate::compute::overview_cache::open(&read, &cancel)).await;
+            let (loaded, described) = smol::unblock(move || {
+                let loaded = crate::compute::overview_cache::open(&read, &cancel);
+                let described = match &loaded {
+                    Ok(opened) => described_by_models(&read, &opened.shell.columns),
+                    Err(_) => Described::Nothing,
+                };
+                (loaded, described)
+            })
+            .await;
             this.update(cx, |this, cx| {
                 if this.request != request {
                     return;
@@ -354,6 +365,7 @@ impl ColumnOverviewPanel {
                             auto: true,
                             stale: false,
                             selected: None,
+                            described,
                         }))
                     }
                     Err(error) if error.is::<Cancelled>() => State::Idle,
@@ -364,6 +376,42 @@ impl ColumnOverviewPanel {
             .ok();
         })
         .detach();
+    }
+
+    /// Write a first model beside the file the result reads, show it in the
+    /// Finder to be filled in, and read the columns through it.
+    fn make_model(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let State::Ready(lazy) = &self.state else {
+            return;
+        };
+        let Described::Offer { table, file } = &lazy.described else {
+            return;
+        };
+        let Some(path) = starter_path(file) else {
+            return;
+        };
+        let text = starter(table, &lazy.shell.columns);
+        let relation = lazy.relation.clone();
+        // Never over another model: one there would have been read already,
+        // and the offer is not made beside one.
+        let written = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .and_then(|mut out| std::io::Write::write_all(&mut out, text.as_bytes()));
+        match written {
+            Ok(()) => {
+                cx.reveal_path(&path);
+                self.load(relation, cx);
+            }
+            Err(error) => {
+                use gpui_kit::component::WindowExt;
+                window.push_notification(
+                    trf("results.overview.model_failed", &[&error.to_string()]),
+                    cx,
+                );
+            }
+        }
     }
 
     /// Profile it all again: forget what the cache holds for this relation.
@@ -509,6 +557,7 @@ impl ColumnOverviewPanel {
         relation: &str,
         shell: Shell,
         columns: Vec<ColumnOverview>,
+        described: Described,
         cx: &mut Context<Self>,
     ) {
         let mut plan = Plan::new(shell.columns.len());
@@ -530,6 +579,7 @@ impl ColumnOverviewPanel {
             auto: false,
             stale: true,
             selected: Some(0),
+            described,
         }));
         cx.notify();
     }
@@ -544,10 +594,47 @@ impl ColumnOverviewPanel {
             let ms = since.elapsed().map(|d| d.as_millis()).unwrap_or(0);
             format_age(ms as u64)
         });
+        let model = match &lazy.described {
+            Described::Model(meanings) => Some(meanings.clone()),
+            _ => None,
+        };
+        let offer = match &lazy.described {
+            Described::Offer { table, .. } => Some(table.clone()),
+            _ => None,
+        };
         v_flex()
             .px_3()
             .py_2()
             .gap_2()
+            .when_some(offer, |this, table| {
+                this.child(
+                    h_flex()
+                        .gap_3()
+                        .px_3()
+                        .py_2()
+                        .items_center()
+                        .rounded(cx.theme().radius)
+                        .border_1()
+                        .border_color(cx.theme().border)
+                        .text_xs()
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_color(muted)
+                                .child(tr("results.overview.no_model")),
+                        )
+                        .child(
+                            Button::new("overview-make-model")
+                                .outline()
+                                .xsmall()
+                                .label(trf("results.overview.make_model", &[&table]))
+                                .on_click(
+                                    cx.listener(|this, _, window, cx| this.make_model(window, cx)),
+                                ),
+                        ),
+                )
+            })
             .when(lazy.stale, |this| {
                 this.child(Alert::warning("overview-stale", tr("results.overview.stale")).small())
             })
@@ -557,6 +644,20 @@ impl ColumnOverviewPanel {
                     .items_center()
                     .text_xs()
                     .text_color(muted)
+                    .when_some(model, |this, model| {
+                        let path = model.path.clone();
+                        this.child(
+                            Button::new("overview-model")
+                                .ghost()
+                                .xsmall()
+                                .label(trf(
+                                    "results.overview.model",
+                                    &[&model.model, &model.metrics.to_string()],
+                                ))
+                                .tooltip(model.path.display().to_string())
+                                .on_click(move |_, _, cx| cx.reveal_path(&path)),
+                        )
+                    })
                     .child(trf(
                         "results.overview.summary",
                         &[
@@ -637,15 +738,46 @@ impl ColumnOverviewPanel {
         let selected = lazy.selected == Some(ix);
         let hovered_bg = cx.theme().accent.opacity(0.5);
 
+        let meaning = match &lazy.described {
+            Described::Model(meanings) => meanings.columns.get(ix).cloned().flatten(),
+            _ => None,
+        };
         let identity = v_flex()
             .w(px(NAME_WIDTH))
             .flex_none()
             .child(
-                div()
-                    .text_sm()
-                    .font_semibold()
-                    .truncate()
-                    .child(name.clone()),
+                h_flex()
+                    .min_w_0()
+                    .gap_2()
+                    .items_baseline()
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_semibold()
+                            .flex_none()
+                            .max_w(px(NAME_WIDTH * 0.6))
+                            .truncate()
+                            .child(name.clone()),
+                    )
+                    .when_some(meaning, |this, meaning| {
+                        this.child(
+                            h_flex()
+                                .min_w_0()
+                                .gap_0p5()
+                                .text_xs()
+                                .when(meaning.measure, |this| {
+                                    this.child(
+                                        div()
+                                            .font_semibold()
+                                            .text_color(palette::color(6, cx))
+                                            .child("Σ"),
+                                    )
+                                })
+                                .when_some(meaning.label, |this, label| {
+                                    this.child(div().truncate().text_color(muted).child(label))
+                                }),
+                        )
+                    }),
             )
             .child(type_line(data_type, cx));
 
@@ -909,6 +1041,27 @@ impl Render for ColumnOverviewPanel {
             }
         }
     }
+}
+
+/// What the models beside the opened files and dashboards say about
+/// `columns` of `relation`. Runs off the UI thread: it reads model files.
+fn described_by_models(relation: &str, columns: &[(String, String)]) -> Described {
+    let files: Vec<(String, std::path::PathBuf)> = crate::storage::history::attached_files()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|file| (file.view_name, std::path::PathBuf::from(file.path)))
+        .collect();
+    let near: Vec<std::path::PathBuf> = files
+        .iter()
+        .map(|(_, path)| path.clone())
+        .chain(
+            crate::workspace::recents::list()
+                .into_iter()
+                .map(|doc| std::path::PathBuf::from(doc.path)),
+        )
+        .collect();
+    let names: Vec<String> = columns.iter().map(|(name, _)| name.clone()).collect();
+    describe(relation, &names, &near, &files)
 }
 
 /// How long ago, coarsely: the cache's age is a hint, not a measurement.
