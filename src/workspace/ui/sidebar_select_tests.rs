@@ -165,3 +165,53 @@ fn clicking_the_group_heading_clears_the_picked_files(cx: &mut TestAppContext) {
     })
     .unwrap();
 }
+
+/// A plain click at the middle of the element the window registered as `id`.
+fn click_element(window: &mut Window, id: &'static str, cx: &mut App) {
+    window.render_frame(cx);
+    let position = window.find(id).bounds().center();
+    for event in [
+        MouseDownEvent {
+            button: MouseButton::Left,
+            position,
+            modifiers: Modifiers::default(),
+            click_count: 1,
+            first_mouse: false,
+        }
+        .to_platform_input(),
+        MouseUpEvent {
+            button: MouseButton::Left,
+            position,
+            modifiers: Modifiers::default(),
+            click_count: 1,
+        }
+        .to_platform_input(),
+    ] {
+        window.dispatch_event(event, cx);
+    }
+    window.render_frame(cx);
+}
+
+#[gpui_kit::test]
+fn a_page_button_opens_its_page_and_a_second_click_closes_it(cx: &mut TestAppContext) {
+    let (window, sidebar, _guard) = open_sidebar(cx);
+    cx.update_window(window, |_, window, cx| {
+        click_element(window, "sidebar-history", cx);
+        assert!(
+            sidebar.read(cx).page_open(),
+            "History opens in the tree's place"
+        );
+
+        // The button stays where it was, so the same click goes back.
+        click_element(window, "sidebar-history", cx);
+        assert!(
+            !sidebar.read(cx).page_open(),
+            "a second click returns to the tree"
+        );
+
+        click_element(window, "sidebar-history", cx);
+        click_element(window, "sidebar-back", cx);
+        assert!(!sidebar.read(cx).page_open(), "and so does the back button");
+    })
+    .unwrap();
+}

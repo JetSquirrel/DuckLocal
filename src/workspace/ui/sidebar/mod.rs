@@ -35,7 +35,7 @@ use gpui_kit::component::menu::{PopupMenu, PopupMenuItem};
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::tree::{tree, TreeEvent, TreeState};
 use gpui_kit::component::{
-    h_flex, v_flex, ActiveTheme, Disableable, Icon, IconName, Sizable, WindowExt,
+    h_flex, v_flex, ActiveTheme, Disableable, Icon, IconName, Selectable, Sizable, WindowExt,
 };
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
@@ -443,6 +443,13 @@ impl Sidebar {
         self.run_metrics = false;
         self.reload_models(cx);
         self.rebuild_tree(cx);
+    }
+
+    /// Whether a page (History, Extensions, Metrics) is open in place of
+    /// the tree.
+    #[cfg(test)]
+    pub(crate) fn page_open(&self) -> bool {
+        self.tab != SidebarTab::Schema
     }
 
     /// The label of the tree row at `ix`, as the tree would draw it.
@@ -1290,117 +1297,139 @@ fn remove_label(count: usize) -> SharedString {
 }
 
 impl Sidebar {
-    /// The sidebar's top row. On the tree: the search, then History and
-    /// Extensions, which are not peers of the data and so are no tabs
-    /// beside it, then refresh. Away from the tree: the way back, the
-    /// page's name, and its own actions.
+    /// The sidebar's top row, the same on every page so a switch moves
+    /// nothing under the pointer: on the left the search, or on a page the
+    /// way back and the page's name, in the same space; on the right the
+    /// page buttons, the open one marked and a second click on it the way
+    /// back; then the open page's own action, in one place for all.
     fn render_header(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+        let current = self.tab;
         let page = |id: &'static str, icon: gpui_kit::assets::IconName, tip, tab: SidebarTab| {
+            let open = current == tab;
             Button::new(id)
                 .ghost()
                 .xsmall()
                 .icon(icon)
+                .selected(open)
                 .tooltip(tr(tip))
-                .on_click(cx.listener(move |this, _, _, cx| this.show_page(tab, cx)))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.show_page(if open { SidebarTab::Schema } else { tab }, cx)
+                }))
         };
-        let row = h_flex().p_2().gap_1().items_center();
-        if self.tab == SidebarTab::Schema {
-            return row
-                .child(
-                    div().flex_1().min_w_0().child(
-                        Input::new(&self.search)
-                            .prefix(Icon::new(IconName::Search).xsmall())
-                            .cleanable(true)
-                            .small(),
-                    ),
-                )
-                .when(METRICS_SHOWN, |this| {
-                    this.child(page(
-                        "sidebar-metrics",
-                        gpui_kit::assets::IconName::Sigma,
-                        "sidebar.tab.metrics",
-                        SidebarTab::Metrics,
-                    ))
-                })
-                .child(page(
-                    "sidebar-history",
-                    gpui_kit::assets::IconName::Clock,
-                    "sidebar.tab.history",
-                    SidebarTab::History,
-                ))
-                .child(page(
-                    "sidebar-extensions",
-                    gpui_kit::assets::IconName::Puzzle,
-                    "sidebar.tab.extensions",
-                    SidebarTab::Extensions,
-                ))
-                .child(
-                    Button::new("refresh-schema")
-                        .ghost()
-                        .xsmall()
-                        .icon(IconName::RotateCw)
-                        .tooltip(tr("sidebar.refresh_schema"))
-                        .loading(self.refreshing_schema)
-                        .disabled(self.refreshing_schema)
-                        .on_click(cx.listener(Self::refresh_schema)),
-                );
-        }
-        let title = tr(match self.tab {
-            SidebarTab::Metrics => "sidebar.tab.metrics",
-            SidebarTab::History => "sidebar.tab.history",
-            SidebarTab::Extensions => "sidebar.tab.extensions",
-            SidebarTab::Schema => "sidebar.tab.schema",
-        });
-        row.child(
-            Button::new("sidebar-back")
-                .ghost()
-                .xsmall()
-                .icon(IconName::ChevronLeft)
-                .tooltip(tr("sidebar.back"))
-                .on_click(cx.listener(|this, _, _, cx| this.show_page(SidebarTab::Schema, cx))),
-        )
-        .child(
+        let leading = if current == SidebarTab::Schema {
             div()
                 .flex_1()
                 .min_w_0()
-                .truncate()
-                .text_sm()
-                .font_weight(FontWeight::SEMIBOLD)
-                .child(title),
-        )
-        .when(self.tab == SidebarTab::Metrics, |this| {
-            this.child(
-                Button::new("pick-metrics-model")
-                    .ghost()
-                    .xsmall()
-                    .icon(IconName::FolderOpen)
-                    .tooltip(tr("sidebar.builder.pick"))
-                    .on_click(
-                        cx.listener(|this, _, window, cx| this.pick_metrics_model(window, cx)),
-                    ),
-            )
-            .child(
-                Button::new("reload-metrics-model")
-                    .ghost()
-                    .xsmall()
-                    .icon(IconName::RotateCw)
-                    .tooltip(tr("sidebar.builder.reload"))
-                    .loading(self.metrics.is_loading())
-                    .disabled(!self.metrics.has_source() || self.metrics.is_loading())
-                    .on_click(cx.listener(|this, _, _, cx| this.load_metrics_model(cx))),
-            )
-        })
-        .when(self.tab == SidebarTab::Extensions, |this| {
-            this.child(
-                Button::new("refresh-extensions")
-                    .ghost()
-                    .xsmall()
-                    .icon(IconName::RotateCw)
-                    .tooltip(tr("sidebar.extensions.refresh"))
-                    .loading(matches!(self.extensions, ExtensionList::Loading))
-                    .on_click(cx.listener(|this, _, _, cx| this.reload_extensions(cx))),
-            )
-        })
+                .child(
+                    Input::new(&self.search)
+                        .prefix(Icon::new(IconName::Search).xsmall())
+                        .cleanable(true)
+                        .small(),
+                )
+                .into_any_element()
+        } else {
+            let title = tr(match current {
+                SidebarTab::Metrics => "sidebar.tab.metrics",
+                SidebarTab::History => "sidebar.tab.history",
+                SidebarTab::Extensions => "sidebar.tab.extensions",
+                SidebarTab::Schema => "sidebar.tab.schema",
+            });
+            h_flex()
+                .flex_1()
+                .min_w_0()
+                .gap_1()
+                .items_center()
+                .child(
+                    Button::new("sidebar-back")
+                        .ghost()
+                        .xsmall()
+                        .icon(IconName::ChevronLeft)
+                        .tooltip(tr("sidebar.back"))
+                        .on_click(
+                            cx.listener(|this, _, _, cx| this.show_page(SidebarTab::Schema, cx)),
+                        ),
+                )
+                .child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .text_sm()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(title),
+                )
+                .into_any_element()
+        };
+        let action = match current {
+            SidebarTab::Schema => Button::new("refresh-schema")
+                .ghost()
+                .xsmall()
+                .icon(IconName::RotateCw)
+                .tooltip(tr("sidebar.refresh_schema"))
+                .loading(self.refreshing_schema)
+                .disabled(self.refreshing_schema)
+                .on_click(cx.listener(Self::refresh_schema))
+                .into_any_element(),
+            SidebarTab::Extensions => Button::new("refresh-extensions")
+                .ghost()
+                .xsmall()
+                .icon(IconName::RotateCw)
+                .tooltip(tr("sidebar.extensions.refresh"))
+                .loading(matches!(self.extensions, ExtensionList::Loading))
+                .on_click(cx.listener(|this, _, _, cx| this.reload_extensions(cx)))
+                .into_any_element(),
+            SidebarTab::Metrics => Button::new("reload-metrics-model")
+                .ghost()
+                .xsmall()
+                .icon(IconName::RotateCw)
+                .tooltip(tr("sidebar.builder.reload"))
+                .loading(self.metrics.is_loading())
+                .disabled(!self.metrics.has_source() || self.metrics.is_loading())
+                .on_click(cx.listener(|this, _, _, cx| this.load_metrics_model(cx)))
+                .into_any_element(),
+            // Nothing to reload: the list is kept as queries run. The slot
+            // stays, empty, so the buttons beside it do not move.
+            SidebarTab::History => div().size_5().flex_none().into_any_element(),
+        };
+        h_flex()
+            .h(px(44.))
+            .flex_none()
+            .px_2()
+            .gap_1()
+            .items_center()
+            .child(leading)
+            .when(current == SidebarTab::Metrics, |this| {
+                this.child(
+                    Button::new("pick-metrics-model")
+                        .ghost()
+                        .xsmall()
+                        .icon(IconName::FolderOpen)
+                        .tooltip(tr("sidebar.builder.pick"))
+                        .on_click(
+                            cx.listener(|this, _, window, cx| this.pick_metrics_model(window, cx)),
+                        ),
+                )
+            })
+            .when(METRICS_SHOWN, |this| {
+                this.child(page(
+                    "sidebar-metrics",
+                    gpui_kit::assets::IconName::Sigma,
+                    "sidebar.tab.metrics",
+                    SidebarTab::Metrics,
+                ))
+            })
+            .child(page(
+                "sidebar-history",
+                gpui_kit::assets::IconName::Clock,
+                "sidebar.tab.history",
+                SidebarTab::History,
+            ))
+            .child(page(
+                "sidebar-extensions",
+                gpui_kit::assets::IconName::Puzzle,
+                "sidebar.tab.extensions",
+                SidebarTab::Extensions,
+            ))
+            .child(action)
     }
 
     /// Show `tab`'s page in the sidebar, loading what it lists.
@@ -1433,7 +1462,36 @@ impl Render for Sidebar {
             .border_color(cx.theme().border)
             .bg(cx.theme().sidebar)
             .child(self.render_header(cx))
-            .child(div().flex_1().min_h_0().child(match self.tab {
+            .child(self.render_page(history, window, cx))
+    }
+}
+
+impl Sidebar {
+    /// The open page's body. A switch fades it in from a few pixels to the
+    /// side rather than swapping it in one frame; the id carries the page,
+    /// so each switch starts the fade again.
+    fn render_page(
+        &mut self,
+        history: Rc<Vec<HistoryEntry>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let key = match self.tab {
+            SidebarTab::Schema => "schema",
+            SidebarTab::Metrics => "metrics",
+            SidebarTab::History => "history",
+            SidebarTab::Extensions => "extensions",
+        };
+        let from_side = if self.tab == SidebarTab::Schema {
+            -1.
+        } else {
+            1.
+        };
+        div()
+            .flex_1()
+            .min_h_0()
+            .relative()
+            .child(match self.tab {
                 SidebarTab::Schema => self.render_schema(window, cx),
                 SidebarTab::Metrics => self.render_metrics(cx),
                 SidebarTab::Extensions => self.render_extensions(cx),
@@ -1463,8 +1521,20 @@ impl Render for Sidebar {
                             .into_any_element()
                     }
                 }
-            }))
+            })
+            .with_animation(
+                SharedString::from(format!("sidebar-page-{key}")),
+                Animation::new(PAGE_SWITCH).with_easing(ease_out_cubic),
+                move |this, t| this.opacity(t).left(px(from_side * 8. * (1. - t))),
+            )
     }
+}
+
+/// How long a page of the sidebar takes to come in.
+const PAGE_SWITCH: std::time::Duration = std::time::Duration::from_millis(160);
+
+fn ease_out_cubic(t: f32) -> f32 {
+    1. - (1. - t).powi(3)
 }
 
 #[cfg(test)]
