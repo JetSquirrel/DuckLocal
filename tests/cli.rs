@@ -3481,6 +3481,13 @@ fn slips_at_the_command_line_are_answered_with_the_way_out() {
     for word in ["help", "-h"] {
         assert_eq!(s.text(&[word]), s.text(&["--help"]), "{word}");
     }
+    // Asking about a word that is no command, or passing SQL with no
+    // command, answers at once instead of opening a window no one sees.
+    let error = s.error(&["stockinfo", "--help"], 2, "argument");
+    assert_eq!(error["error"]["message"], "Unknown command: stockinfo");
+    let error = s.error(&["SELECT 1 AS n"], 2, "argument");
+    let hint = error["error"]["hint"].as_str().unwrap();
+    assert!(hint.contains("query --sql"), "{hint}");
 
     // SQL given without its flag.
     let error = s.error(&["query", "SELECT 1"], 2, "argument");
