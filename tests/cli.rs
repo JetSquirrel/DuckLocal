@@ -1570,6 +1570,55 @@ fn errors_say_what_to_do_next() {
 }
 
 #[test]
+fn a_target_is_named_or_refused_before_anything_runs() {
+    let s = Sandbox::new();
+    let out = s.success(&["query", "--target", "local", "--sql", "SELECT 1 AS a"]);
+    assert_eq!(out["execution"]["target"], "local");
+    assert_eq!(out["rows"][0][0], 1);
+
+    let error = s.error(
+        &["query", "--target", "redshift://x", "--sql", "SELECT 1"],
+        2,
+        "argument",
+    );
+    assert!(error["error"]["message"]
+        .as_str()
+        .unwrap()
+        .starts_with("Unknown target"));
+
+    // Refused from the arguments alone: no request is made for either.
+    let athena = [
+        "query",
+        "--target",
+        "athena://us-east-1/lake",
+        "--sql",
+        "SELECT 1",
+    ];
+    if cfg!(feature = "athena") {
+        let error = s.error(&[&athena[..], &["--restricted"]].concat(), 2, "argument");
+        assert_eq!(
+            error["error"]["message"],
+            "--restricted runs on this machine only; it cannot take --target"
+        );
+        let error = s.error(
+            &[&athena[..], &["--database", "w.duckdb"]].concat(),
+            2,
+            "argument",
+        );
+        assert!(error["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("does not go with --target"));
+    } else {
+        let error = s.error(&athena, 2, "argument");
+        assert!(error["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("--features athena"));
+    }
+}
+
+#[test]
 fn presence_names_a_plot_about_to_be_added_only_when_editing() {
     let s = Sandbox::new();
     std::fs::write(

@@ -51,9 +51,11 @@ Options:
   --timeout SECONDS  With --restricted: stop after this long, default 60
   --memory-limit SIZE
                      With --restricted: such as 512MB, default 2GB
+  --target TARGET    Where it runs: local (default), or, experimental and
+                     only in a build that has it, athena://REGION/WORKGROUP
 
 Output: {columns, rows, row_count, truncated, total_rows, total_rows_exact,
-elapsed_ms}, at most 2,000,000 cells. Past the limit, rows are counted up to
+elapsed_ms, execution}, at most 2,000,000 cells. Past the limit, rows are counted up to
 100,000 more; beyond that total_rows is a lower bound and total_rows_exact is
 false. Column types are Arrow names. Errors are JSON on stderr; exit 2 for
 arguments, 1 for SQL or I/O. Read-only is not a sandbox: COPY can write files.
@@ -361,6 +363,8 @@ struct Options {
     limit: usize,
     format: Format,
     limits: crate::compute::restricted::Flags,
+    /// Where the statement runs: this machine unless `--target` says.
+    target: crate::compute::execution::Place,
 }
 
 const QUERY_SPEC: &[FlagSpec] = &[
@@ -404,6 +408,10 @@ const QUERY_SPEC: &[FlagSpec] = &[
         name: "--memory-limit",
         takes_value: true,
     },
+    FlagSpec {
+        name: "--target",
+        takes_value: true,
+    },
 ];
 
 /// The flags that may be given more than once.
@@ -421,6 +429,7 @@ fn parse(args: &[OsString]) -> Result<Options, CliError> {
         limit: 1000,
         format: Format::Json,
         limits: Default::default(),
+        target: Default::default(),
     };
     for arg in parse_args("query", args, QUERY_SPEC, &["--sql"])? {
         let Some(arg) = options.limits.take(arg)? else {
@@ -442,6 +451,10 @@ fn parse(args: &[OsString]) -> Result<Options, CliError> {
             Arg::Flag("--read-write", None) => options.read_write = true,
             Arg::Flag("--format", Some(value)) => options.format = Format::parse(&value)?,
             Arg::Flag("--limit", Some(value)) => options.limit = row_limit(&value)?,
+            Arg::Flag("--target", Some(value)) => {
+                options.target = crate::compute::execution::Place::parse(&value.to_string_lossy())
+                    .map_err(CliError::argument)?;
+            }
             Arg::Positional(value) => {
                 let text = value.to_string_lossy();
                 let error = CliError::argument(format!("Unknown query option: {text}"));
@@ -479,6 +492,21 @@ fn parse(args: &[OsString]) -> Result<Options, CliError> {
             CliError::argument("--restricted only reads; it cannot take --read-write")
                 .with_hint("Writing needs the person's approval to run without --restricted"),
         );
+    }
+    if !options.target.is_local() {
+        if options.limits.restricted {
+            return Err(CliError::argument(
+                "--restricted runs on this machine only; it cannot take --target",
+            )
+            .with_hint(
+                "Sending a query elsewhere needs the person's approval to run without --restricted",
+            ));
+        }
+        if options.database.is_some() {
+            return Err(CliError::argument(
+                "--database opens a file on this machine; it does not go with --target",
+            ));
+        }
     }
     options.limits.validate()?;
     Ok(options)
@@ -519,6 +547,7 @@ fn query(args: &[OsString]) -> Result<String, CliError> {
     };
     let (result, policy) = execute(
         &sql,
+        &options.target,
         options.database,
         options.read_write,
         options.limit,
@@ -531,6 +560,7 @@ fn query(args: &[OsString]) -> Result<String, CliError> {
 /// asked — for every command that runs SQL it was given or made.
 pub(crate) fn execute(
     sql: &str,
+    target: &crate::compute::execution::Place,
     database: Option<PathBuf>,
     read_write: bool,
     limit: usize,
@@ -545,7 +575,7 @@ pub(crate) fn execute(
     let run = || -> Result<_, CliError> {
         validate_sql(sql).map_err(|e| with_keyword_hint(e, sql))?;
         let policy = limits.policy()?;
-        let engine = crate::compute::engine::Engine::open(database.clone(), read_write)?;
+        let engine = crate::compute::engine::Engine::open_on(target, database.clone(), read_write)?;
         let watch = match &policy {
             Some(policy) => {
                 engine.enforce(policy)?;

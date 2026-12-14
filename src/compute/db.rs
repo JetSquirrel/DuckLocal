@@ -257,6 +257,8 @@ pub(crate) fn target() -> crate::compute::execution::Target {
     use crate::compute::execution::Target;
     match Target::default() {
         Target::Local => Target::Local,
+        #[cfg(feature = "athena")]
+        Target::Athena => unreachable!("the window opens the default target only"),
         #[cfg(test)]
         Target::Mock => unreachable!("the window opens the default target only"),
     }
