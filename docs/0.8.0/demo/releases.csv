@@ -1,0 +1,4 @@
+release_id,function_name,start_utc,end_utc
+R41,checkout,2026-12-10T08:00:00Z,2026-12-10T08:05:00Z
+R42,checkout,2026-12-10T09:00:00Z,2026-12-10T09:05:00Z
+R43,checkout,2026-12-10T10:00:00Z,2026-12-10T10:05:00Z
