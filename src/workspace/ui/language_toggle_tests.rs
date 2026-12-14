@@ -203,18 +203,18 @@ fn switching_language_relabels_the_sidebar_groups(cx: &mut TestAppContext) {
 
     cx.update_window(window, |_, window, cx| {
         window.render_frame(cx);
-        assert_eq!(
-            sidebar.read(cx).tree_label(0, cx).as_deref(),
-            Some("本地文件")
-        );
+        let labels = |cx: &gpui_kit::App| {
+            [0, 1].map(|ix| sidebar.read(cx).tree_label(ix, cx).unwrap_or_default())
+        };
+        assert_eq!(labels(cx), ["数据", "本地文件"]);
 
         crate::i18n::set_current(Language::En);
         cx.refresh_windows();
         window.render_frame(cx);
         assert_eq!(
-            sidebar.read(cx).tree_label(0, cx).as_deref(),
-            Some("Local files"),
-            "the group label follows the switch without a data change"
+            labels(cx),
+            ["Data", "Local files"],
+            "the section and group labels follow the switch without a data change"
         );
     })
     .unwrap();

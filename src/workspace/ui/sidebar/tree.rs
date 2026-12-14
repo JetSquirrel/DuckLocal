@@ -105,6 +105,13 @@ pub(super) fn build_tree_items(
         if is_main && db.tables.is_empty() {
             continue;
         }
+        // Nothing in it but the files' own views, already listed under
+        // Local files: a second list of the same names. Shown again once it
+        // holds a table of its own, or beside another database, where it is
+        // one to tell apart and to `USE`.
+        if is_main && catalog.len() == 1 && only_file_views(db, attached_files) {
+            continue;
+        }
         let db_id: SharedString = format!("db:{}", db.name).into();
         let mut db_meta = SchemaNodeMeta::new(
             SchemaNodeKind::Database,
@@ -158,7 +165,52 @@ pub(super) fn build_tree_items(
         );
     }
 
-    (items, meta)
+    (sections(items, &mut meta), meta)
+}
+
+/// Whether every relation of `db` is the view a listed file was opened as.
+fn only_file_views(db: &DatabaseInfo, attached_files: &[AttachedFileView]) -> bool {
+    db.tables.iter().all(|table| {
+        table.kind == NodeKind::View
+            && table.schema == "main"
+            && attached_files
+                .iter()
+                .any(|file| file.view_name == table.name)
+    })
+}
+
+/// The tree in two parts under their labels: what can be queried (files,
+/// S3, databases), then what was made from it (dashboards, notebooks,
+/// semantic models). A part with nothing in it has no label.
+fn sections(
+    items: Vec<TreeItem>,
+    meta: &mut HashMap<SharedString, SchemaNodeMeta>,
+) -> Vec<TreeItem> {
+    let is_work = |item: &TreeItem| {
+        matches!(
+            item.id.as_ref(),
+            "group:dashboards" | "group:notebooks" | "group:metrics"
+        )
+    };
+    let (work, data): (Vec<TreeItem>, Vec<TreeItem>) = items.into_iter().partition(is_work);
+    let mut out = Vec::with_capacity(work.len() + data.len() + 2);
+    for (id, label, part) in [
+        ("label:data", tr("sidebar.section.data"), data),
+        ("label:work", tr("sidebar.section.work"), work),
+    ] {
+        if part.is_empty() {
+            continue;
+        }
+        let id: SharedString = id.into();
+        meta.insert(
+            id.clone(),
+            SchemaNodeMeta::new(SchemaNodeKind::SectionLabel, None),
+        );
+        // A heading, not a row: no hover, no selection, skipped by the keys.
+        out.push(TreeItem::new(id, label).disabled(true));
+        out.extend(part);
+    }
+    out
 }
 
 /// A recent documents group (dashboards, or notebooks): a row per remembered document,
@@ -566,6 +618,67 @@ mod file_hint_tests {
     }
 
     #[test]
+    fn data_comes_first_and_memory_holding_only_the_files_is_not_listed_again() {
+        use crate::compute::catalog::{DatabaseInfo, NodeKind, TableInfo};
+        use crate::workspace::state::AttachedFileView;
+        let relation = |name: &str, kind| TableInfo {
+            database: "memory".into(),
+            schema: "main".into(),
+            name: name.into(),
+            kind,
+            estimated_rows: None,
+            columns: Vec::new(),
+        };
+        let memory = |tables| DatabaseInfo {
+            name: "memory".into(),
+            path: None,
+            kind: "duckdb".into(),
+            read_only: false,
+            tables,
+        };
+        let files = [AttachedFileView {
+            id: 1,
+            path: "/data/sales.csv".into(),
+            view_name: "sales".into(),
+            row_count: Some(3),
+        }];
+        let recents = [RecentDocument {
+            kind: RecentKind::Dashboard,
+            path: "/ex/sales.dash".into(),
+            title: "sales".into(),
+        }];
+        let top = |catalog: &[DatabaseInfo]| -> Vec<String> {
+            let (items, _) = super::build_tree_items(catalog, &files, &recents, &[], None);
+            items.iter().map(|item| item.id.to_string()).collect()
+        };
+
+        // Only the file's own view: the file is listed once.
+        assert_eq!(
+            top(&[memory(vec![relation("sales", NodeKind::View)])]),
+            [
+                "label:data",
+                "group:local-files",
+                "label:work",
+                "group:dashboards"
+            ]
+        );
+        // A table of its own: memory is data to see.
+        assert_eq!(
+            top(&[memory(vec![
+                relation("sales", NodeKind::View),
+                relation("scratch", NodeKind::Table),
+            ])]),
+            [
+                "label:data",
+                "group:local-files",
+                "db:memory",
+                "label:work",
+                "group:dashboards"
+            ]
+        );
+    }
+
+    #[test]
     fn dashboards_and_notebooks_each_get_their_own_group() {
         let doc = |kind, path: &str| RecentDocument {
             kind,
@@ -577,7 +690,9 @@ mod file_hint_tests {
             doc(RecentKind::Dashboard, "/ex/sales.dash"),
         ];
         let (items, meta) = super::build_tree_items(&[], &[], &recents, &[], None);
-        let groups: Vec<(String, Vec<String>)> = items
+        // Both are work, under its label; there is no data to label.
+        assert_eq!(items[0].id.as_ref(), "label:work");
+        let groups: Vec<(String, Vec<String>)> = items[1..]
             .iter()
             .map(|group| {
                 let rows = group

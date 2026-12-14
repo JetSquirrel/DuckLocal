@@ -27,6 +27,9 @@ pub(super) enum SchemaNodeKind {
     SemanticModel,
     /// One metric of a model.
     Metric,
+    /// The label over a part of the tree: what can be queried (data), or
+    /// what was made from it (work). Not a row to act on.
+    SectionLabel,
 }
 
 /// What the remove button on a registered-file row needs to act on.
@@ -112,20 +115,5 @@ impl SchemaNodeMeta {
             hint: None,
             tooltip: None,
         }
-    }
-}
-
-impl SchemaNodeKind {
-    /// The tree's top-level groupings, which are headings rather than things:
-    /// drawn as a small muted title with a disclosure arrow, so they never
-    /// read as a folder the way a schema does.
-    pub(super) fn is_section(self) -> bool {
-        matches!(
-            self,
-            SchemaNodeKind::LocalFilesGroup
-                | SchemaNodeKind::DashboardsGroup
-                | SchemaNodeKind::MetricsGroup
-                | SchemaNodeKind::S3Status
-        )
     }
 }

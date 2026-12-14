@@ -43,7 +43,11 @@ icon_assets!(
         FileCode,
         Trash,
         FastForward,
-        Type
+        Type,
+        Clock,
+        Puzzle,
+        Layers,
+        Database
     ]
 );
 

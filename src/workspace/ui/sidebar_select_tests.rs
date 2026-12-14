@@ -119,12 +119,13 @@ fn shift_click_picks_the_files_between(cx: &mut TestAppContext) {
     let (window, sidebar, _guard) = open_sidebar(cx);
     cx.update_window(window, |_, window, cx| {
         click_file(window, 2, Modifiers::default(), cx);
-        assert_eq!(sidebar.read(cx).picked_files(cx), (vec![2], Some(2)));
+        // File N is row N + 1: the Data label, then Local files, then the files.
+        assert_eq!(sidebar.read(cx).picked_files(cx), (vec![2], Some(3)));
 
         click_file(window, 4, shift(), cx);
         let (picked, selected) = sidebar.read(cx).picked_files(cx);
         assert_eq!(picked, [2, 3, 4], "the run from the first click to here");
-        assert_eq!(selected, Some(4), "the tree follows the row just clicked");
+        assert_eq!(selected, Some(5), "the tree follows the row just clicked");
 
         // A plain click starts over.
         click_file(window, 5, Modifiers::default(), cx);
@@ -140,7 +141,7 @@ fn cmd_click_adds_and_drops_one_file(cx: &mut TestAppContext) {
         let secondary = Modifiers::secondary_key(cx);
         click_file(window, 1, Modifiers::default(), cx);
         click_file(window, 3, secondary, cx);
-        assert_eq!(sidebar.read(cx).picked_files(cx), (vec![1, 3], Some(3)));
+        assert_eq!(sidebar.read(cx).picked_files(cx), (vec![1, 3], Some(4)));
 
         click_file(window, 3, secondary, cx);
         assert_eq!(
@@ -161,6 +162,56 @@ fn clicking_the_group_heading_clears_the_picked_files(cx: &mut TestAppContext) {
         // The row above the first file is the group heading.
         press(window, 1, 1., Modifiers::default(), cx);
         assert!(sidebar.read(cx).picked_files(cx).0.is_empty());
+    })
+    .unwrap();
+}
+
+/// A plain click at the middle of the element the window registered as `id`.
+fn click_element(window: &mut Window, id: &'static str, cx: &mut App) {
+    window.render_frame(cx);
+    let position = window.find(id).bounds().center();
+    for event in [
+        MouseDownEvent {
+            button: MouseButton::Left,
+            position,
+            modifiers: Modifiers::default(),
+            click_count: 1,
+            first_mouse: false,
+        }
+        .to_platform_input(),
+        MouseUpEvent {
+            button: MouseButton::Left,
+            position,
+            modifiers: Modifiers::default(),
+            click_count: 1,
+        }
+        .to_platform_input(),
+    ] {
+        window.dispatch_event(event, cx);
+    }
+    window.render_frame(cx);
+}
+
+#[gpui_kit::test]
+fn a_page_button_opens_its_page_and_a_second_click_closes_it(cx: &mut TestAppContext) {
+    let (window, sidebar, _guard) = open_sidebar(cx);
+    cx.update_window(window, |_, window, cx| {
+        click_element(window, "sidebar-history", cx);
+        assert!(
+            sidebar.read(cx).page_open(),
+            "History opens in the tree's place"
+        );
+
+        // The button stays where it was, so the same click goes back.
+        click_element(window, "sidebar-history", cx);
+        assert!(
+            !sidebar.read(cx).page_open(),
+            "a second click returns to the tree"
+        );
+
+        click_element(window, "sidebar-history", cx);
+        click_element(window, "sidebar-back", cx);
+        assert!(!sidebar.read(cx).page_open(), "and so does the back button");
     })
     .unwrap();
 }
