@@ -4,6 +4,8 @@
 //! Lowest layer: it may use the shared modules at the crate root and nothing
 //! above it (`tests/layers.rs` holds every layer to that).
 
+#[cfg(feature = "athena")]
+pub(crate) mod aws;
 pub(crate) mod duckdb_file;
 pub(crate) mod files;
 pub(crate) mod history;

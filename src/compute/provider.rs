@@ -9,9 +9,9 @@
 //! ([`crate::compute::query`]): there is no second encoder for a big integer
 //! to become a float in.
 //!
-//! No shipped target is a provider yet. The one in `mock` answers from
-//! memory, so the engine's side of this is tested without an account
-//! anywhere.
+//! The one shipped provider is experimental and behind the `athena` feature
+//! ([`crate::compute::athena`]). The one in `mock` answers from memory, so
+//! the engine's side of this is tested without an account anywhere.
 
 use std::sync::Arc;
 
@@ -36,6 +36,7 @@ pub(crate) struct Capabilities {
 }
 
 /// One statement's result, as the provider returned it.
+#[derive(Debug)]
 pub(crate) struct Ran {
     /// The result's columns; none when the statement returns no rows.
     pub schema: SchemaRef,
@@ -47,6 +48,10 @@ pub(crate) struct Ran {
 }
 
 pub(crate) trait ExecutionProvider: Send {
+    /// How a query this provider runs is reported, before what one run adds
+    /// ([`Ran::execution`]).
+    fn execution(&self) -> Execution;
+
     fn capabilities(&self) -> Capabilities;
 
     /// Run `sql` to its end and return all of its result.
@@ -61,9 +66,11 @@ impl Ran {
     /// How this run is reported: `execution`, the target's, with what the
     /// provider said of this run.
     pub(crate) fn execution(&self, execution: Execution) -> Execution {
+        let mut provided = execution.provided.unwrap_or_default();
+        provided.execution_id = self.execution_id.clone();
+        provided.usage = self.usage.clone();
         Execution {
-            execution_id: self.execution_id.clone(),
-            usage: self.usage.clone(),
+            provided: Some(provided),
             ..execution
         }
     }
@@ -181,6 +188,10 @@ pub(crate) mod mock {
     }
 
     impl ExecutionProvider for Mock {
+        fn execution(&self) -> crate::compute::execution::Execution {
+            crate::compute::execution::Target::Mock.execution()
+        }
+
         fn capabilities(&self) -> Capabilities {
             self.capabilities
         }

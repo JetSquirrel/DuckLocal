@@ -14,6 +14,8 @@
 //! side, because remote data computed here and local data computed remotely
 //! are different things to a person deciding what leaves the machine.
 
+use std::borrow::Cow;
+
 use serde::Serialize;
 use serde_json::Value;
 
@@ -26,6 +28,9 @@ pub(crate) enum Target {
     /// shows as a remote source, not as a remote target.
     #[default]
     Local,
+    /// Amazon Athena's DuckDB engine (`compute::athena`). Experimental.
+    #[cfg(feature = "athena")]
+    Athena,
     /// A provider that answers from memory, for tests: what stands in for a
     /// remote target until one ships (`compute::provider::mock`).
     #[cfg(test)]
@@ -39,7 +44,21 @@ pub(crate) enum Target {
 pub(crate) struct Execution {
     pub target: Target,
     pub engine: &'static str,
-    pub version: &'static str,
+    pub version: Cow<'static, str>,
+    /// What a provider adds, beside the three above. Boxed: every result
+    /// carries an `Execution`, and a local one has none of this.
+    #[serde(flatten)]
+    pub provided: Option<Box<Provided>>,
+}
+
+/// What a provider says of a run it made.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+pub(crate) struct Provided {
+    /// Where it ran, when that is somewhere with a name.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub region: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub workgroup: Option<String>,
     /// The provider's name for this run, to find it there again.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub execution_id: Option<String>,
@@ -56,19 +75,118 @@ impl Target {
             Target::Local => Execution {
                 target: Target::Local,
                 engine: "duckdb",
-                version: crate::storage::duckdb_file::library_version(),
-                execution_id: None,
-                usage: None,
+                version: Cow::Borrowed(crate::storage::duckdb_file::library_version()),
+                provided: None,
+            },
+            // Which workgroup, and the engine it runs, are the provider's
+            // to say: `execution_at`.
+            #[cfg(feature = "athena")]
+            Target::Athena => Execution {
+                target: Target::Athena,
+                engine: "athena",
+                version: Cow::Borrowed(""),
+                provided: None,
             },
             #[cfg(test)]
             Target::Mock => Execution {
                 target: Target::Mock,
                 engine: "mock",
-                version: "v0",
-                execution_id: None,
-                usage: None,
+                version: Cow::Borrowed("v0"),
+                provided: None,
             },
         }
+    }
+}
+
+#[cfg(feature = "athena")]
+impl Target {
+    /// How a query run on `workgroup`, whose engine is `version`, is reported.
+    pub(crate) fn execution_at(
+        self,
+        workgroup: &crate::compute::athena::Workgroup,
+        version: &str,
+    ) -> Execution {
+        Execution {
+            version: Cow::Owned(version.to_string()),
+            provided: Some(Box::new(Provided {
+                region: Some(workgroup.region.clone()),
+                workgroup: Some(workgroup.name.clone()),
+                ..Provided::default()
+            })),
+            ..self.execution()
+        }
+    }
+}
+
+/// A target as a run names it: `local`, or `athena://REGION/WORKGROUP`.
+/// What [`crate::compute::engine::Engine::open_on`] opens.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) enum Place {
+    #[default]
+    Local,
+    #[cfg(feature = "athena")]
+    Athena(crate::compute::athena::Workgroup),
+    #[cfg(test)]
+    Mock,
+}
+
+impl Place {
+    pub(crate) fn parse(text: &str) -> Result<Self, String> {
+        if text == "local" {
+            return Ok(Place::Local);
+        }
+        #[cfg(test)]
+        if text == "mock://" {
+            return Ok(Place::Mock);
+        }
+        if let Some(_rest) = text.strip_prefix("athena://") {
+            #[cfg(feature = "athena")]
+            return crate::compute::athena::Workgroup::parse(_rest).map(Place::Athena);
+            #[cfg(not(feature = "athena"))]
+            return Err(
+                "This build of DuckLocal has no Athena target; it is experimental and built \
+                 with `--features athena`"
+                    .to_string(),
+            );
+        }
+        Err(format!(
+            "Unknown target {text:?}: use local or athena://REGION/WORKGROUP"
+        ))
+    }
+
+    /// Whether a query run here leaves this machine.
+    pub(crate) fn is_local(&self) -> bool {
+        matches!(self, Place::Local)
+    }
+
+    /// The target a run here is reported as.
+    pub(crate) fn target(&self) -> Target {
+        match self {
+            Place::Local => Target::Local,
+            #[cfg(feature = "athena")]
+            Place::Athena(_) => Target::Athena,
+            #[cfg(test)]
+            Place::Mock => Target::Mock,
+        }
+    }
+
+    /// The name [`Self::parse`] reads back: `local`, `athena://REGION/WORKGROUP`.
+    pub(crate) fn address(&self) -> String {
+        match self {
+            Place::Local => "local".to_string(),
+            #[cfg(feature = "athena")]
+            Place::Athena(workgroup) => {
+                format!("athena://{}/{}", workgroup.region, workgroup.name)
+            }
+            #[cfg(test)]
+            Place::Mock => "mock://".to_string(),
+        }
+    }
+
+    /// Whether this build can run anything anywhere but here: the window
+    /// offers a choice of target only then.
+    pub(crate) const fn remote_offered() -> bool {
+        cfg!(any(test, feature = "athena"))
     }
 }
 
@@ -98,5 +216,27 @@ mod tests {
         );
         // Nothing a provider would add: the record is what it was.
         assert_eq!(described.as_object().unwrap().len(), 3, "{described}");
+    }
+
+    #[test]
+    fn a_place_is_local_or_names_where() {
+        assert_eq!(Place::parse("local"), Ok(Place::Local));
+        assert!(Place::parse("local").unwrap().is_local());
+        assert!(Place::parse("redshift://x")
+            .unwrap_err()
+            .starts_with("Unknown target"));
+        #[cfg(feature = "athena")]
+        {
+            let place = Place::parse("athena://us-east-1/lake").unwrap();
+            assert!(!place.is_local());
+            assert_eq!(place.address(), "athena://us-east-1/lake");
+        }
+        for text in ["local", "mock://"] {
+            assert_eq!(Place::parse(text).unwrap().address(), text);
+        }
+        #[cfg(not(feature = "athena"))]
+        assert!(Place::parse("athena://us-east-1/lake")
+            .unwrap_err()
+            .contains("--features athena"));
     }
 }

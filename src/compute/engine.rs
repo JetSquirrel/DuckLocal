@@ -11,60 +11,73 @@ use duckdb::{AccessMode, Connection};
 use serde_json::Value;
 
 use crate::args::CliError;
-use crate::compute::execution::{Execution, Target};
+use crate::compute::execution::{Execution, Place, Target};
 use crate::compute::provider::ExecutionProvider;
 use crate::compute::query::{CliResult, QueryOutcome};
 use crate::compute::restricted::{Policy, Watch};
 
 pub(crate) struct Engine {
     backend: Backend,
-    target: Target,
 }
 
 /// What runs an engine's queries. A command never sees which.
 enum Backend {
     /// The embedded DuckDB, on a connection of the engine's own.
     Local(Connection),
-    /// Somewhere else. No shipped [`Target`] opens one yet; the tests' does.
-    #[cfg_attr(not(test), allow(dead_code))]
+    /// Somewhere else: the `athena` feature's target, or a test's.
+    #[cfg_attr(not(any(test, feature = "athena")), allow(dead_code))]
     Provider(Box<dyn ExecutionProvider>),
 }
 
 impl Engine {
     /// [`Self::open_on`] the default target, the embedded DuckDB.
     pub(crate) fn open(database: Option<PathBuf>, read_write: bool) -> Result<Self, CliError> {
-        Self::open_on(Target::default(), database, read_write)
+        Self::open_on(&Place::Local, database, read_write)
     }
 
-    /// Open the engine a command runs on, on `target`. The one place a
-    /// command's target is reached: a new [`Target`] says here how.
+    /// Open the engine a command runs on, at `place`. The one place a
+    /// command's target is reached: a new [`Place`] says here how. A
+    /// database file is the embedded DuckDB's to open, so `database` and
+    /// `read_write` mean nothing anywhere else and are refused there.
     pub(crate) fn open_on(
-        target: Target,
+        place: &Place,
         database: Option<PathBuf>,
         read_write: bool,
     ) -> Result<Self, CliError> {
-        let backend = match target {
-            Target::Local => Backend::Local(open_local(database, read_write)?),
+        if !place.is_local() && (database.is_some() || read_write) {
+            return Err(CliError::argument(
+                "--database and --read-write open a file on this machine; they do not go with --target",
+            ));
+        }
+        let backend = match place {
+            Place::Local => Backend::Local(open_local(database, read_write)?),
+            #[cfg(feature = "athena")]
+            Place::Athena(workgroup) => Backend::Provider(Box::new(
+                crate::compute::athena::Athena::open(workgroup.clone())
+                    .map_err(|e| CliError::failure("target", e))?,
+            )),
             #[cfg(test)]
-            Target::Mock => {
+            Place::Mock => {
                 Backend::Provider(Box::<crate::compute::provider::mock::Mock>::default())
             }
         };
-        Ok(Self { backend, target })
+        Ok(Self { backend })
     }
 
-    /// An engine on `provider`, reported as `target`.
+    /// An engine on `provider`.
     #[cfg(test)]
-    fn on(target: Target, provider: impl ExecutionProvider + 'static) -> Self {
+    fn on(provider: impl ExecutionProvider + 'static) -> Self {
         Self {
             backend: Backend::Provider(Box::new(provider)),
-            target,
         }
     }
 
     /// How a query run on this engine is reported.
     pub(crate) fn execution(&self) -> Execution {
-        self.target.execution()
+        match &self.backend {
+            Backend::Local(_) => Target::Local.execution(),
+            Backend::Provider(provider) => provider.execution(),
+        }
     }
 
     /// The embedded connection, for what only it can answer: `what` names
@@ -166,6 +179,28 @@ impl Engine {
                     QueryOutcome::Affected { elapsed_ms, .. } => *elapsed_ms = elapsed,
                 }
                 Ok(outcome)
+            }
+        }
+    }
+
+    /// [`Self::run`], with how this run is reported: a provider's names its
+    /// execution and what the run used, which the window shows beside the
+    /// result.
+    pub(crate) fn run_reported(&self, sql: &str) -> Result<(QueryOutcome, Execution)> {
+        match &self.backend {
+            Backend::Local(conn) => {
+                Ok((crate::compute::query::run_of(conn, sql)?, self.execution()))
+            }
+            Backend::Provider(provider) => {
+                let started = Instant::now();
+                let ran = self.send(provider.as_ref(), sql)?;
+                let mut outcome = ran.outcome()?;
+                let elapsed = started.elapsed().as_millis();
+                match &mut outcome {
+                    QueryOutcome::Rows(result) => result.elapsed_ms = elapsed,
+                    QueryOutcome::Affected { elapsed_ms, .. } => *elapsed_ms = elapsed,
+                }
+                Ok((outcome, ran.execution(self.execution())))
             }
         }
     }
@@ -361,7 +396,7 @@ mod tests {
     use crate::compute::provider::mock::Mock;
 
     fn mock() -> Engine {
-        Engine::open_on(Target::Mock, None, false).unwrap()
+        Engine::open_on(&Place::Mock, None, false).unwrap()
     }
 
     #[test]
@@ -439,7 +474,7 @@ mod tests {
     #[test]
     fn a_provider_is_sent_no_more_statements_than_it_takes() {
         let provider = Mock::default();
-        let engine = Engine::on(Target::Mock, provider.clone());
+        let engine = Engine::on(provider.clone());
         let error = engine.run_cli("SELECT 1; SELECT 2", 100).unwrap_err();
         assert_eq!(
             error.to_string(),
@@ -449,7 +484,7 @@ mod tests {
 
         let mut provider = Mock::default();
         provider.capabilities.multiple_statements = true;
-        let engine = Engine::on(Target::Mock, provider.clone());
+        let engine = Engine::on(provider.clone());
         engine.run_cli("SELECT 1; SELECT 2", 100).unwrap();
         assert_eq!(*provider.sent.lock().unwrap(), ["SELECT 1; SELECT 2"]);
     }
@@ -463,7 +498,7 @@ mod tests {
     #[test]
     fn a_restricted_run_is_not_sent_to_a_provider() {
         let provider = Mock::default();
-        let engine = Engine::on(Target::Mock, provider.clone());
+        let engine = Engine::on(provider.clone());
         let policy = Policy::new(&[], None, None).unwrap();
         let error = engine.enforce(&policy).unwrap_err();
         assert_eq!(error.kind, "policy_denied");
@@ -492,16 +527,23 @@ mod tests {
     }
 
     #[test]
+    fn a_database_file_does_not_go_with_another_target() {
+        let error = Engine::open_on(&Place::Mock, Some("x.duckdb".into()), false)
+            .err()
+            .unwrap();
+        assert_eq!(error.kind, "argument");
+        assert!(Engine::open_on(&Place::Mock, None, true).is_err());
+    }
+
+    #[test]
     fn cancel_reaches_a_provider_that_can_stop() {
         let provider = Mock::default();
-        Engine::on(Target::Mock, provider.clone()).cancel().unwrap();
+        Engine::on(provider.clone()).cancel().unwrap();
         assert!(provider.cancelled.load(Ordering::SeqCst));
 
         let mut provider = Mock::default();
         provider.capabilities.cancellation = false;
-        let error = Engine::on(Target::Mock, provider.clone())
-            .cancel()
-            .unwrap_err();
+        let error = Engine::on(provider.clone()).cancel().unwrap_err();
         assert_eq!(error.to_string(), "mock cannot stop a running statement");
         assert!(!provider.cancelled.load(Ordering::SeqCst));
 

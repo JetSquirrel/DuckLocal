@@ -47,6 +47,15 @@ jobs:
       - name: Run tests
         run: cargo test --locked --workspace
 
+      # Release builds leave the experimental Athena target out, so nothing
+      # above compiles it. Its tests answer from a script: no AWS account,
+      # no request.
+      - name: Clippy and tests with the Athena target
+        run: |
+          cargo clippy --locked --all-targets --features athena -- -D warnings
+          cargo test --locked --features athena --bin ducklocal -- compute:: storage::aws::
+          cargo test --locked --features athena --test cli a_target
+
       # The test run built the app; a pull request that drops the pinned
       # deployment target fails here rather than on a release tag.
       - name: Check macOS deployment target

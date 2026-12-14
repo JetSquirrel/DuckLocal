@@ -1225,6 +1225,13 @@ impl ResultsPanel {
         )
     }
 
+    /// What the header says of a run made somewhere other than this
+    /// machine, and its tooltip: the engine and where, then the provider's
+    /// name for the run. `None` for a local run, which says nothing.
+    fn remote_compute(&self) -> Option<(String, String)> {
+        remote_compute_of(self.execution.as_ref()?)
+    }
+
     pub fn set_explain(
         &mut self,
         result: anyhow::Result<Explained>,
@@ -1456,7 +1463,13 @@ impl ResultsPanel {
                                 trf("results.placement", &[&data, tr("results.compute.local")]),
                                 trf("results.placement.tooltip", &[&data]),
                             ),
-                            // The window opens no provider, a test's least of all.
+                            // The window opens no provider, so none has a label
+                            // of its own yet.
+                            #[cfg(feature = "athena")]
+                            Some(Target::Athena) => (
+                                trf("results.placement.data", &[&data]),
+                                trf("results.placement.tooltip.cached", &[&data]),
+                            ),
                             #[cfg(test)]
                             Some(Target::Mock) => (
                                 trf("results.placement.data", &[&data]),
@@ -1479,6 +1492,21 @@ impl ResultsPanel {
                                 .aria_label(label.clone())
                                 .text_xs()
                                 .text_color(cx.theme().muted_foreground)
+                                .child(label)
+                                .tooltip(move |window, cx| {
+                                    gpui_kit::component::tooltip::Tooltip::new(tip.clone())
+                                        .build(window, cx)
+                                }),
+                        )
+                    })
+                    .when_some(self.remote_compute(), |this, (label, tip)| {
+                        this.child(
+                            div()
+                                .id("results-compute")
+                                .role(Role::Status)
+                                .aria_label(label.clone())
+                                .text_xs()
+                                .text_color(cx.theme().foreground)
                                 .child(label)
                                 .tooltip(move |window, cx| {
                                     gpui_kit::component::tooltip::Tooltip::new(tip.clone())
@@ -2332,6 +2360,35 @@ fn flatten_plan<'a>(node: &'a PlanNode, depth: usize, out: &mut Vec<(usize, &'a 
     }
 }
 
+/// See [`ResultsPanel::remote_compute`].
+fn remote_compute_of(execution: &crate::compute::execution::Execution) -> Option<(String, String)> {
+    let described = execution.describe();
+    if described["target"] == "local" {
+        return None;
+    }
+    let engine =
+        crate::workspace::ui::run_target::engine_name(described["engine"].as_str().unwrap_or(""));
+    let place = [
+        described["region"].as_str(),
+        described["workgroup"].as_str(),
+    ]
+    .into_iter()
+    .flatten()
+    .collect::<Vec<_>>()
+    .join("/");
+    let name = if place.is_empty() {
+        engine
+    } else {
+        format!("{engine} · {place}")
+    };
+    let mut tip = trf("results.compute.remote.tooltip", &[&name]);
+    if let Some(id) = described["execution_id"].as_str() {
+        tip.push(' ');
+        tip.push_str(&trf("results.compute.remote.id", &[id]));
+    }
+    Some((trf("results.compute.remote", &[&name]), tip))
+}
+
 /// `1234567` → `1,234,567`.
 pub(crate) fn group_digits(n: u64) -> String {
     let digits = n.to_string();
@@ -2475,6 +2532,21 @@ fn format_thousands(n: usize) -> String {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn a_remote_run_names_where_it_ran_and_its_execution() {
+        use crate::compute::execution::Place;
+        let ran = crate::compute::script::run_on(&Place::Mock, "SELECT * FROM people");
+        let (label, tip) = super::remote_compute_of(&ran.execution).unwrap();
+        assert_eq!(label, crate::i18n::trf("results.compute.remote", &["Mock"]));
+        assert!(tip.contains("mock-1"), "{tip}");
+        // A local run says nothing more than it did.
+        let local = crate::compute::script::run_of(
+            &duckdb::Connection::open_in_memory().unwrap(),
+            "SELECT 1",
+        );
+        assert!(super::remote_compute_of(&local.execution).is_none());
+    }
     use super::{
         filter_row_indices, fit_column_width, overview_relation, ResultTableDelegate,
         MAX_FIT_WIDTH, MIN_FIT_WIDTH,
