@@ -681,9 +681,29 @@ pub fn run(sql: &str) -> Result<QueryOutcome> {
     crate::compute::db::with_connection(|conn| run_of(conn, sql))
 }
 
-/// [`explain_of`] on the window's connection.
-pub fn explain(sql: &str) -> Result<(Vec<String>, u128)> {
-    crate::compute::db::with_connection(|conn| explain_of(conn, sql))
+/// [`explain_of`] on the window's connection, with the plan's operators
+/// read from `EXPLAIN (FORMAT JSON)` so the window can draw them as a tree.
+pub fn explain(sql: &str) -> Result<Explained> {
+    crate::compute::db::with_connection(|conn| {
+        let (lines, elapsed_ms) = explain_of(conn, sql)?;
+        Ok(Explained {
+            lines,
+            roots: plan_of(conn, sql),
+            elapsed_ms,
+        })
+    })
+}
+
+/// A statement's plan, unrun: DuckDB's `EXPLAIN` text and the same plan as
+/// operators.
+#[derive(Clone, Debug)]
+pub struct Explained {
+    pub lines: Vec<String>,
+    /// Each operator with the optimizer's row estimate and its details;
+    /// `seconds` and `rows` are 0, nothing having run. Empty when DuckDB's
+    /// JSON plan could not be read, and the text is shown instead.
+    pub roots: Vec<PlanNode>,
+    pub elapsed_ms: u128,
 }
 
 /// [`profile_of`] on the window's connection.
@@ -953,6 +973,24 @@ pub fn explain_of(conn: &Connection, sql: &str) -> Result<(Vec<String>, u128)> {
     Ok((lines, started.elapsed().as_millis()))
 }
 
+/// The operators of `sql`'s plan from `EXPLAIN (FORMAT JSON)`; empty when
+/// the plan cannot be read that way.
+fn plan_of(conn: &Connection, sql: &str) -> Vec<PlanNode> {
+    let read = || -> Result<Vec<PlanNode>> {
+        let statement = single_statement(sql)?;
+        let mut stmt = conn.prepare(&format!("EXPLAIN (FORMAT JSON) {statement}\n"))?;
+        let mut rows = stmt.query([])?;
+        let mut roots = Vec::new();
+        while let Some(row) = rows.next()? {
+            if let Ok(text) = row.get::<_, String>(1) {
+                roots.extend(plan_nodes(&serde_json::from_str(&text)?));
+            }
+        }
+        Ok(roots)
+    };
+    read().unwrap_or_default()
+}
+
 /// One operator of a profiled plan, as `EXPLAIN ANALYZE` measured it.
 #[derive(Clone, Debug)]
 pub struct PlanNode {
@@ -1051,6 +1089,10 @@ fn subtree_seconds(node: &PlanNode) -> f64 {
 /// off `operator` rather than `children` and shortens the keys
 /// (`type`, `timing`, `intermediate_rows`); both shapes are read.
 fn plan_nodes(value: &serde_json::Value) -> Vec<PlanNode> {
+    // A plain `EXPLAIN (FORMAT JSON)` is a list of trees.
+    if let Some(trees) = value.as_array() {
+        return trees.iter().flat_map(plan_nodes).collect();
+    }
     let children = || -> Vec<PlanNode> {
         value
             .get("children")
@@ -1061,6 +1103,7 @@ fn plan_nodes(value: &serde_json::Value) -> Vec<PlanNode> {
     };
     let name = value
         .get("operator_name")
+        .or_else(|| value.get("name"))
         .or_else(|| value.get("operator_type"))
         .or_else(|| value.get("type"))
         .and_then(|n| n.as_str())
@@ -1894,6 +1937,36 @@ mod tests {
         assert!(!lines.is_empty());
         // A trailing comment does not swallow anything.
         assert!(explain_of(&conn, "SELECT 42 -- answer").is_ok());
+    }
+
+    #[test]
+    fn explain_reads_the_plan_as_operators() {
+        let conn = mem();
+        conn.execute_batch("CREATE TABLE t AS SELECT range AS a FROM range(10)")
+            .unwrap();
+        let roots = plan_of(&conn, "SELECT a FROM t WHERE a > 3 LIMIT 5 -- top");
+        let mut names = Vec::new();
+        let mut node = roots.first();
+        while let Some(n) = node {
+            names.push(n.name.as_str());
+            node = n.children.first();
+        }
+        assert!(
+            names.contains(&"FILTER") || names.contains(&"SEQ_SCAN"),
+            "{names:?}"
+        );
+        let scan = names.last().unwrap();
+        assert!(scan.contains("SCAN"), "{names:?}");
+        // Nothing ran: no operator has rows or time, and estimates are kept.
+        fn walk(n: &PlanNode, out: &mut Vec<Option<u64>>) {
+            assert_eq!((n.rows, n.seconds), (0, 0.0));
+            out.push(n.estimated);
+            n.children.iter().for_each(|c| walk(c, out));
+        }
+        let mut estimates = Vec::new();
+        roots.iter().for_each(|r| walk(r, &mut estimates));
+        assert!(estimates.iter().any(Option::is_some));
+        assert!(plan_of(&conn, "SELECT * FROM missing").is_empty());
     }
 
     #[test]

@@ -23,7 +23,8 @@ use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 
 use crate::compute::query::{
-    ColumnKind, ColumnMeta, ExportFormat, PlanNode, QueryOutcome, QueryProfile, QueryResult,
+    ColumnKind, ColumnMeta, Explained, ExportFormat, PlanNode, QueryOutcome, QueryProfile,
+    QueryResult,
 };
 use crate::i18n::{tr, trf};
 use crate::workspace::ui::chart::{parse_number, ChartData, ChartKind, ChartPanel};
@@ -52,15 +53,9 @@ enum ResultView {
     Empty,
     Running,
     Rows(Rc<QueryResult>),
-    Affected {
-        count: u64,
-        elapsed_ms: u128,
-    },
+    Affected { count: u64, elapsed_ms: u128 },
     Failed(String),
-    Explain {
-        lines: Vec<String>,
-        elapsed_ms: u128,
-    },
+    Explain(Rc<Explained>),
     Profile(Rc<QueryProfile>),
 }
 
@@ -753,10 +748,10 @@ impl ResultsPanel {
                 "elapsed_ms": elapsed_ms,
             }),
             ResultView::Failed(message) => json!({"status": "failed", "error": message}),
-            ResultView::Explain { lines, elapsed_ms } => json!({
+            ResultView::Explain(explained) => json!({
                 "status": "explain",
-                "plan": lines,
-                "elapsed_ms": elapsed_ms,
+                "plan": explained.lines,
+                "elapsed_ms": explained.elapsed_ms,
             }),
             ResultView::Profile(profile) => {
                 fn node(n: &PlanNode) -> serde_json::Value {
@@ -1232,13 +1227,13 @@ impl ResultsPanel {
 
     pub fn set_explain(
         &mut self,
-        result: anyhow::Result<(Vec<String>, u128)>,
+        result: anyhow::Result<Explained>,
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         self.chart_data = None;
         self.view = match result {
-            Ok((lines, elapsed_ms)) => ResultView::Explain { lines, elapsed_ms },
+            Ok(explained) => ResultView::Explain(Rc::new(explained)),
             Err(e) => ResultView::Failed(e.to_string()),
         };
         self.tab = ResultsTab::Table;
@@ -1617,35 +1612,7 @@ impl ResultsPanel {
                         .title(tr("results.failed.title")),
                 )
                 .into_any_element(),
-            ResultView::Explain { lines, elapsed_ms } => v_flex()
-                .size_full()
-                .child(
-                    h_flex().px_3().py_2().child(
-                        div()
-                            .text_xs()
-                            .text_color(cx.theme().muted_foreground)
-                            .child(trf(
-                                "results.explain.elapsed",
-                                &[&crate::workspace::state::format_duration(
-                                    *elapsed_ms as i64,
-                                )],
-                            )),
-                    ),
-                )
-                .child(
-                    v_flex()
-                        .id("explain-scroll")
-                        .flex_1()
-                        .min_h_0()
-                        .overflow_y_scroll()
-                        .px_3()
-                        .pb_3()
-                        .font_family(cx.theme().mono_font_family.clone())
-                        .text_xs()
-                        .children(lines.iter().map(|line| div().child(line.clone())))
-                        .into_any_element(),
-                )
-                .into_any_element(),
+            ResultView::Explain(explained) => render_explain(explained, cx),
             ResultView::Profile(profile) => render_profile(profile, cx),
         }
     }
@@ -2182,7 +2149,7 @@ fn render_profile(profile: &QueryProfile, cx: &mut Context<ResultsPanel>) -> Any
                         div()
                             .font_semibold()
                             .when(is_hottest, |d| d.text_color(cx.theme().danger))
-                            .child(node.name.clone()),
+                            .child(operator_label(&node.name)),
                     )
                     .child(
                         div()
@@ -2252,6 +2219,109 @@ fn render_profile(profile: &QueryProfile, cx: &mut Context<ResultsPanel>) -> Any
                 .children(rows),
         )
         .into_any_element()
+}
+
+/// An unrun plan: each operator under the one that reads it, with the
+/// optimizer's row estimate and what it does. DuckDB's own box drawing is
+/// kept for a plan its JSON did not give.
+fn render_explain(explained: &Explained, cx: &mut Context<ResultsPanel>) -> AnyElement {
+    let muted = cx.theme().muted_foreground;
+    let header = h_flex()
+        .px_3()
+        .py_2()
+        .child(div().text_xs().text_color(muted).child(trf(
+            "results.explain.elapsed",
+            &[&crate::workspace::state::format_duration(
+                explained.elapsed_ms as i64,
+            )],
+        )));
+    let body = v_flex()
+        .id("explain-scroll")
+        .flex_1()
+        .min_h_0()
+        .overflow_y_scroll()
+        .px_3()
+        .pb_3()
+        .text_xs();
+    if explained.roots.is_empty() {
+        return v_flex()
+            .size_full()
+            .child(header)
+            .child(
+                body.font_family(cx.theme().mono_font_family.clone())
+                    .children(explained.lines.iter().map(|line| div().child(line.clone()))),
+            )
+            .into_any_element();
+    }
+    let mut nodes = Vec::new();
+    for root in &explained.roots {
+        flatten_plan(root, 0, &mut nodes);
+    }
+    let rows = nodes.into_iter().map(|(depth, node)| {
+        v_flex()
+            .py_1p5()
+            .ml(px(depth as f32 * PROFILE_INDENT))
+            .pl_2()
+            .border_l_2()
+            .border_color(if depth == 0 {
+                cx.theme().primary
+            } else {
+                cx.theme().border
+            })
+            .gap_0p5()
+            .child(
+                h_flex()
+                    .gap_2()
+                    .items_baseline()
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_semibold()
+                            .child(operator_label(&node.name)),
+                    )
+                    .when_some(node.estimated, |row, est| {
+                        row.child(
+                            div()
+                                .text_color(muted)
+                                .child(trf("results.explain.estimated", &[&group_digits(est)])),
+                        )
+                    }),
+            )
+            .children(node.details.iter().map(|(key, value)| {
+                h_flex()
+                    .gap_1()
+                    .items_start()
+                    .child(div().flex_none().text_color(muted).child(format!("{key}:")))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .font_family(cx.theme().mono_font_family.clone())
+                            .child(value.replace('\n', " ")),
+                    )
+            }))
+    });
+    v_flex()
+        .size_full()
+        .child(header)
+        .child(body.gap_1().children(rows))
+        .into_any_element()
+}
+
+/// `HASH_GROUP_BY` → `Hash Group By`, as DuckDB's own plan text names it.
+fn operator_label(name: &str) -> String {
+    name.split('_')
+        .filter(|word| !word.is_empty())
+        .map(|word| {
+            let mut chars = word.chars();
+            chars.next().map_or_else(String::new, |first| {
+                first
+                    .to_uppercase()
+                    .chain(chars.flat_map(char::to_lowercase))
+                    .collect()
+            })
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 /// The plan in reading order, each operator with its depth in the tree.
