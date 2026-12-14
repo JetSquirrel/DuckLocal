@@ -860,6 +860,14 @@ impl ResultsPanel {
         }
     }
 
+    /// The error a run that failed shows; `None` otherwise.
+    pub fn failure(&self) -> Option<String> {
+        match &self.view {
+            ResultView::Failed(message) => Some(message.clone()),
+            _ => None,
+        }
+    }
+
     fn shown_rows(&self) -> Option<Rc<QueryResult>> {
         match &self.view {
             ResultView::Rows(result) => Some(result.clone()),

@@ -1888,6 +1888,7 @@ dependencies = [
  "image",
  "lsp-server",
  "lsp-types",
+ "markdown",
  "quick-xml 0.36.2",
  "rust_xlsxwriter",
  "serde",

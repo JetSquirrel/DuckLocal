@@ -1346,6 +1346,68 @@ impl Notebook {
     /// move and delete at its top right. The selected cell is marked by a bar
     /// down its left edge rather than a box around it, so a column of cells
     /// reads as one document.
+    /// The notebook as `format`, as it stands: each cell's text and what it
+    /// shows now. Nothing runs.
+    pub fn export(&self, format: crate::workspace::notebook::export::Format, cx: &App) -> String {
+        use crate::workspace::notebook::export::{export, ExportCell, Output};
+        let rows_of = |id: u64| {
+            self.cells
+                .iter()
+                .find(|cell| cell.id == id)
+                .and_then(|cell| cell.results.as_ref())
+                .and_then(|results| results.read(cx).primary_rows())
+        };
+        let cells: Vec<ExportCell> = self
+            .cells
+            .iter()
+            .map(|cell| {
+                let output = match cell.kind {
+                    CellKind::Markdown => Output::Nothing,
+                    CellKind::Sql => match cell.results.as_ref().map(|r| r.read(cx)) {
+                        None => Output::Nothing,
+                        Some(results) => {
+                            if let Some(message) = results.failure() {
+                                Output::Failed(message)
+                            } else if let Some((count, _)) = results.affected() {
+                                Output::Affected(count)
+                            } else {
+                                results.primary_rows().map_or(Output::Nothing, Output::Rows)
+                            }
+                        }
+                    },
+                    CellKind::Plot => match cell.plot.as_ref() {
+                        None => Output::Nothing,
+                        Some(view) => match &view.shown {
+                            PlotShown::Plot(plot) => {
+                                Output::Plot(plot, view.from.1.and_then(&rows_of))
+                            }
+                            PlotShown::Waiting(why) => Output::Note(why.to_string()),
+                            PlotShown::Invalid(errors) => Output::Note(errors.join("\n")),
+                        },
+                    },
+                    CellKind::Dash => cell
+                        .dash
+                        .as_ref()
+                        .and_then(|(dashboard, _)| dashboard.read(cx).export_html())
+                        .map_or(Output::Nothing, |page| Output::Dashboard(page_body(&page))),
+                };
+                ExportCell {
+                    kind: cell.kind,
+                    source: cell.editor.read(cx).value().to_string(),
+                    run: cell.run_number,
+                    output,
+                }
+            })
+            .collect();
+        let title = self
+            .path
+            .as_deref()
+            .and_then(Path::file_stem)
+            .map(|stem| stem.to_string_lossy().into_owned())
+            .unwrap_or_else(|| tr("notebook.untitled").to_string());
+        export(format, &title, &cells)
+    }
+
     fn render_cell(&self, ix: usize, cx: &mut Context<Self>) -> AnyElement {
         let cell = &self.cells[ix];
         let id = cell.id;
@@ -1977,6 +2039,14 @@ fn with_extension(path: PathBuf) -> PathBuf {
 /// Completion in a plot cell: `.dash` plot attributes, the notebook's named
 /// SQL cells after `data =`, and the drawn cell's columns after `x =` and
 /// the other column attributes.
+/// What is between a page's `<body>` tags: a dashboard's page, set into
+/// the notebook's.
+fn page_body(page: &str) -> String {
+    let start = page.find("<body>").map_or(0, |at| at + "<body>".len());
+    let end = page.rfind("</body>").unwrap_or(page.len());
+    page[start..end.max(start)].to_string()
+}
+
 struct PlotCompletion {
     notebook: WeakEntity<Notebook>,
     cell: u64,
@@ -2163,5 +2233,60 @@ mod tests {
             assert_eq!(view.holds, Holds::Changed);
             assert_eq!(view.since[0].english(), "o.csv has changed since");
         });
+    }
+
+    /// Exported after a run, the notebook carries its cells and what they
+    /// show: Markdown as Markdown, each SQL cell with its rows.
+    #[gpui_kit::test]
+    fn an_export_carries_each_cell_and_its_result(cx: &mut TestAppContext) {
+        use crate::workspace::notebook::export::Format;
+
+        cx.executor().allow_parking();
+        let _guard = crate::compute::db::connection_guard();
+        crate::compute::db::open_memory().unwrap();
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::workspace::ui::init(cx);
+        });
+        let dir: PathBuf =
+            std::env::temp_dir().join(format!("ducklocal_nb_export_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("sales.sql");
+        std::fs::write(
+            &path,
+            "-- %% [markdown]\n-- # Sales\n\n-- %%\nSELECT 41 + 1 AS answer\n",
+        )
+        .unwrap();
+
+        let (window, notebook) = open(cx, &path);
+        cx.update_window(window, |_, window, cx| {
+            notebook.update(cx, |notebook, cx| notebook.run_all(window, cx))
+        })
+        .unwrap();
+        wait_for(cx, "the run", |cx| {
+            let notebook = notebook.read(cx);
+            !notebook.is_running() && notebook.cells[1].run_number.is_some()
+        });
+
+        let text = cx.update(|cx| notebook.read(cx).export(Format::Ipynb, cx));
+        let nb: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(nb["metadata"]["title"], "sales");
+        assert_eq!(nb["cells"][0]["cell_type"], "markdown");
+        assert_eq!(nb["cells"][0]["source"][0], "# Sales");
+        let sql = &nb["cells"][1];
+        assert_eq!(sql["source"][0], "SELECT 41 + 1 AS answer");
+        let shown = sql["outputs"][0]["data"]["text/html"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|line| line.as_str())
+            .collect::<String>();
+        assert!(shown.contains(">42</td>"), "{shown}");
+
+        let report = cx.update(|cx| notebook.read(cx).export(Format::Report, cx));
+        assert!(report.contains("<h1>Sales</h1>"));
+        assert!(!report.contains("SELECT 41"), "a report leaves the SQL out");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

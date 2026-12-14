@@ -42,6 +42,7 @@ use crate::workspace::spec::tabs::OpenDocument;
 
 pub mod cache;
 pub mod cli;
+pub(crate) mod export;
 pub mod plot;
 pub mod run;
 

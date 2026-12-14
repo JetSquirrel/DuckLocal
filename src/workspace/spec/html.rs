@@ -57,6 +57,71 @@ pub(crate) fn render(
     page(title, &body)
 }
 
+/// One plot as the page draws it, for a page laid out by someone else (a
+/// notebook's): a full-width grid of that one panel.
+pub(crate) fn panel_html(plot: &PreparedPlot, result: Option<&QueryResult>) -> String {
+    let mut drawn = String::new();
+    panel(&mut drawn, plot, result);
+    // The whole row, whatever width the plot asked of a dashboard's grid.
+    let span = format!(
+        "--span:{}\"",
+        plot.width.clamp(1, super::model::GRID_COLUMNS)
+    );
+    let full = format!("--span:{}\"", super::model::GRID_COLUMNS);
+    format!(
+        "<div class=\"grid\">{}</div>",
+        drawn.replacen(&span, &full, 1)
+    )
+}
+
+/// A result's rows as the page's table, at most the page's row count.
+pub(crate) fn table_html(result: &QueryResult) -> String {
+    let mut out = String::new();
+    table(&mut out, Some(result));
+    out
+}
+
+/// A chart as one SVG file that draws the same anywhere, an image in a
+/// Jupyter notebook included: its colours written out (light appearance),
+/// its few styles inside it. `None` for what is not drawn as one SVG.
+pub(crate) fn standalone_svg(plot: &PreparedPlot) -> Option<String> {
+    let mut drawn = String::new();
+    match plot.kind.as_str() {
+        "line" | "area" | "bar" | "stacked_bar" | "histogram" | "scatter" => {
+            chart(&mut drawn, plot)
+        }
+        "pie" => pie(&mut drawn, plot),
+        _ => return None,
+    }
+    let start = drawn.find("<svg")?;
+    let end = drawn.rfind("</svg>")? + "</svg>".len();
+    let svg = &drawn[start..end];
+    let open = svg.find('>')?;
+    let palette: String = crate::workspace::ui::palette::LIGHT
+        .iter()
+        .enumerate()
+        .map(|(i, hex)| format!("--s{i}:#{hex:06x};"))
+        .collect();
+    let style = format!(
+        "<style>svg{{{palette}--other:#aeaeb2;--line:#e5e5ea;--muted:#6e6e73;--fg:#1d1d1f;\
+         font:12px system-ui,-apple-system,sans-serif;background:#fff}}\
+         .grid{{stroke:var(--line);stroke-width:1}}.tick{{fill:var(--muted);font-size:11px}}\
+         .total{{fill:var(--fg);font-size:18px;font-weight:650}}</style>"
+    );
+    Some(format!(
+        "{} xmlns=\"http://www.w3.org/2000/svg\"{}{style}{}",
+        &svg[..4],
+        &svg[4..=open],
+        &svg[open + 1..]
+    ))
+}
+
+/// The page around `body`, with the dashboard page's look, and `style`
+/// added to it.
+pub(crate) fn page_styled(title: &str, body: &str, style: &str) -> String {
+    page(title, body).replacen("</style>", &format!("{style}</style>"), 1)
+}
+
 fn panel(out: &mut String, plot: &PreparedPlot, result: Option<&QueryResult>) {
     let span = plot.width.clamp(1, super::model::GRID_COLUMNS);
     if plot.kind == "text" {
