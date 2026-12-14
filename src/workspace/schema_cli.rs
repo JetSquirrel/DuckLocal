@@ -228,7 +228,11 @@ pub(crate) fn run(args: &[OsString]) -> Result<String, CliError> {
     }
 
     if let Some(wanted) = table {
-        let Some(index) = relations.iter().position(|r| names_match(r, &wanted)) else {
+        let index = match relations.iter().position(|r| names_match(r, &wanted)) {
+            Some(index) => Some(index),
+            None => by_file_stem(&relations, &wanted)?,
+        };
+        let Some(index) = index else {
             let error = CliError::argument(format!("No relation named {wanted:?}"));
             let hint = match closest_name(&relations, &wanted) {
                 Some(name) => format!("Did you mean {name:?}?"),
@@ -449,6 +453,45 @@ fn names_match(relation: &Relation, wanted: &str) -> bool {
             || Path::new(path)
                 .file_name()
                 .is_some_and(|name| name.to_string_lossy() == wanted)
+    })
+}
+
+/// The one file whose name, without its extensions, is `wanted`
+/// (`index_trade` for `data/index_trade.parquet`), as an agent names a file
+/// it has just seen listed. Two such files (`orders.csv` beside
+/// `orders.parquet`) are a question, not a pick: the error lists them.
+fn by_file_stem(relations: &[Relation], wanted: &str) -> Result<Option<usize>, CliError> {
+    let wanted = wanted.trim();
+    let hits: Vec<usize> = relations
+        .iter()
+        .enumerate()
+        .filter(|(_, r)| r.kind == "file")
+        .filter(|(_, r)| file_stem(r).is_some_and(|stem| stem.eq_ignore_ascii_case(wanted)))
+        .map(|(i, _)| i)
+        .collect();
+    match hits.as_slice() {
+        [] => Ok(None),
+        [one] => Ok(Some(*one)),
+        several => {
+            let names: Vec<&str> = several
+                .iter()
+                .map(|&i| relations[i].name.as_str())
+                .collect();
+            Err(
+                CliError::argument(format!("{wanted:?} names {} files", names.len()))
+                    .with_hint(format!("Pass --table with one of: {}", names.join(", "))),
+            )
+        }
+    }
+}
+
+/// A file's name without its extensions: `orders` for `orders.csv.gz`.
+fn file_stem(relation: &Relation) -> Option<String> {
+    let path = relation.path.as_deref().unwrap_or(&relation.name);
+    let name = Path::new(path).file_name()?.to_string_lossy().into_owned();
+    Some(match name.split_once('.') {
+        Some((stem, _)) if !stem.is_empty() => stem.to_string(),
+        _ => name,
     })
 }
 
@@ -688,5 +731,28 @@ mod tests {
         table.path = Some("data/orders.csv".into());
         assert!(names_match(&table, "orders.csv"));
         assert!(!names_match(&table, "orders"));
+    }
+
+    #[test]
+    fn a_bare_file_name_picks_the_one_file_it_names() {
+        let file = |path: &str| Relation {
+            kind: "file",
+            path: Some(path.into()),
+            ..relation(path, None)
+        };
+        let relations = [
+            file("data/index_trade.parquet"),
+            file("data/index_info.parquet"),
+            file("logs/events.json.gz"),
+            relation("index_trade", None),
+        ];
+        assert_eq!(by_file_stem(&relations, "index_trade").unwrap(), Some(0));
+        assert_eq!(by_file_stem(&relations, "EVENTS").unwrap(), Some(2));
+        assert_eq!(by_file_stem(&relations, "index").unwrap(), None);
+
+        let both = [file("orders.csv"), file("orders.parquet")];
+        let error = by_file_stem(&both, "orders").unwrap_err();
+        let error = error.message();
+        assert!(error.contains("names 2 files"), "{error}");
     }
 }

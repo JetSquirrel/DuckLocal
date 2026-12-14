@@ -2696,6 +2696,9 @@ fn schema_stats_profiles_one_relation() {
     );
     let picked = s.object(&["schema", ".", "--stats", "--table", "orders.csv"]);
     assert_eq!(picked["row_count"], 2);
+    // The file's name alone picks it, as an agent names a file it saw listed.
+    let by_stem = s.object(&["schema", ".", "--stats", "--table", "orders"]);
+    assert_eq!(by_stem["row_count"], 2);
     s.success(&[
         "query",
         "--database",
