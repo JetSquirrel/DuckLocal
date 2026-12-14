@@ -27,6 +27,9 @@ pub(super) enum SchemaNodeKind {
     SemanticModel,
     /// One metric of a model.
     Metric,
+    /// The label over a part of the tree: what can be queried (data), or
+    /// what was made from it (work). Not a row to act on.
+    SectionLabel,
 }
 
 /// What the remove button on a registered-file row needs to act on.

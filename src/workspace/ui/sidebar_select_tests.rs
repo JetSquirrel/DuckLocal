@@ -119,12 +119,13 @@ fn shift_click_picks_the_files_between(cx: &mut TestAppContext) {
     let (window, sidebar, _guard) = open_sidebar(cx);
     cx.update_window(window, |_, window, cx| {
         click_file(window, 2, Modifiers::default(), cx);
-        assert_eq!(sidebar.read(cx).picked_files(cx), (vec![2], Some(2)));
+        // File N is row N + 1: the Data label, then Local files, then the files.
+        assert_eq!(sidebar.read(cx).picked_files(cx), (vec![2], Some(3)));
 
         click_file(window, 4, shift(), cx);
         let (picked, selected) = sidebar.read(cx).picked_files(cx);
         assert_eq!(picked, [2, 3, 4], "the run from the first click to here");
-        assert_eq!(selected, Some(4), "the tree follows the row just clicked");
+        assert_eq!(selected, Some(5), "the tree follows the row just clicked");
 
         // A plain click starts over.
         click_file(window, 5, Modifiers::default(), cx);
@@ -140,7 +141,7 @@ fn cmd_click_adds_and_drops_one_file(cx: &mut TestAppContext) {
         let secondary = Modifiers::secondary_key(cx);
         click_file(window, 1, Modifiers::default(), cx);
         click_file(window, 3, secondary, cx);
-        assert_eq!(sidebar.read(cx).picked_files(cx), (vec![1, 3], Some(3)));
+        assert_eq!(sidebar.read(cx).picked_files(cx), (vec![1, 3], Some(4)));
 
         click_file(window, 3, secondary, cx);
         assert_eq!(
