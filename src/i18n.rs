@@ -413,6 +413,7 @@ static STRINGS: &[(&str, &str, &str)] = &[
         "Tip: in DuckDB, double quotes name a column or table; strings take single quotes, as in {}.",
     ),
     ("results.explain.elapsed", "EXPLAIN，耗时 {}", "EXPLAIN, took {}"),
+    ("results.explain.estimated", "预估 {} 行", "est. {} rows"),
     (
         "results.profile.summary",
         "性能分析：总耗时 {}，算子合计 {}",
