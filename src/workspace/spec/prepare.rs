@@ -613,6 +613,10 @@ pub(crate) fn prepare<R: std::borrow::Borrow<QueryResult>>(
     let breaks_at_null = plot.kind == "line";
     let mut nulls: HashSet<(usize, usize)> = HashSet::new();
     let mut nonfinite = 0usize;
+    // Each series' own order of bands, as pairs of neighbours: the axis
+    // follows all of them, not just the first series' (#177).
+    let mut last_band: Vec<Option<usize>> = Vec::new();
+    let mut follows: HashSet<(usize, usize)> = HashSet::new();
     for row in &result.rows {
         let (Some(band), Some(cell)) = (row.get(x_ix), row.get(y_ix)) else {
             continue;
@@ -640,6 +644,7 @@ pub(crate) fn prepare<R: std::borrow::Borrow<QueryResult>>(
                 let s = series.len();
                 series_ix_of.insert(series_name.clone(), s);
                 series.push(series_name);
+                last_band.push(None);
                 for column in sums.iter_mut() {
                     column.push((0.0, 0));
                 }
@@ -652,6 +657,9 @@ pub(crate) fn prepare<R: std::borrow::Borrow<QueryResult>>(
             sums.push(vec![(0.0, 0); series.len()]);
             b
         });
+        if let Some(before) = last_band[s].replace(b).filter(|&before| before != b) {
+            follows.insert((before, b));
+        }
         match value {
             Some(value) => {
                 let cell = &mut sums[b][s];
@@ -661,6 +669,25 @@ pub(crate) fn prepare<R: std::borrow::Borrow<QueryResult>>(
             None => {
                 nulls.insert((b, s));
             }
+        }
+    }
+
+    if series_ix.is_some() {
+        if let Some(order) = merged_order(bands.len(), &follows) {
+            bands = order
+                .iter()
+                .map(|&b| std::mem::take(&mut bands[b]))
+                .collect();
+            sums = order
+                .iter()
+                .map(|&b| std::mem::take(&mut sums[b]))
+                .collect();
+            let at: HashMap<usize, usize> = order
+                .iter()
+                .enumerate()
+                .map(|(new, &old)| (old, new))
+                .collect();
+            nulls = nulls.into_iter().map(|(b, s)| (at[&b], s)).collect();
         }
     }
 
@@ -867,6 +894,34 @@ impl PlotPoint {
         !self.present.get(s).copied().unwrap_or(true)
             && self.values.get(s).is_some_and(|value| value.is_nan())
     }
+}
+
+/// One order of `count` bands that keeps every pair in `follows` (the first
+/// before the second), choosing the earliest-seen band whenever several
+/// could come next: each series' rows in the query's order, merged. A band
+/// one series lacks takes its place from the series that have it, where
+/// first-seen order would put it last. `None` when the series disagree
+/// (one ascending, another descending): first-seen order stands then.
+fn merged_order(count: usize, follows: &HashSet<(usize, usize)>) -> Option<Vec<usize>> {
+    let mut waiting_on = vec![0usize; count];
+    let mut next: Vec<Vec<usize>> = vec![Vec::new(); count];
+    for &(before, after) in follows {
+        waiting_on[after] += 1;
+        next[before].push(after);
+    }
+    let mut ready: std::collections::BTreeSet<usize> =
+        (0..count).filter(|&b| waiting_on[b] == 0).collect();
+    let mut order = Vec::with_capacity(count);
+    while let Some(b) = ready.pop_first() {
+        order.push(b);
+        for &after in &next[b] {
+            waiting_on[after] -= 1;
+            if waiting_on[after] == 0 {
+                ready.insert(after);
+            }
+        }
+    }
+    (order.len() == count).then_some(order)
 }
 
 fn truncated_notice(result: &QueryResult) -> String {
@@ -1868,6 +1923,60 @@ mod tests {
         assert_eq!(prepared.points[0].present, [true, false]);
         let notice = prepared.notice.unwrap();
         assert!(notice.contains(&(MAX_BARS + 7).to_string()), "{notice}");
+    }
+
+    /// #177: rows ordered by weekday, then hour. Monday has no 02:00, so
+    /// in first-seen order Tuesday's 2 would follow Monday's 3.
+    #[test]
+    fn a_band_one_series_lacks_keeps_its_place_on_the_axis() {
+        let data = result(
+            vec![
+                column("x", ColumnKind::Numeric),
+                column("day", ColumnKind::Numeric),
+                column("y", ColumnKind::Numeric),
+            ],
+            vec![
+                vec!["0", "0", "5"],
+                vec!["1", "0", "5"],
+                vec!["3", "0", "5"],
+                vec!["0", "1", "5"],
+                vec!["1", "1", "5"],
+                vec!["2", "1", "5"],
+                vec!["3", "1", "5"],
+                vec!["4", "2", "5"],
+            ],
+        );
+        for kind in ["heatmap", "bar", "stacked_bar"] {
+            let prepared = prepare(&plot(kind, Some("y"), Some("day")), Some(&Ok(data.clone())));
+            let bands: Vec<&str> = prepared.points.iter().map(|p| p.band.as_ref()).collect();
+            assert_eq!(bands, ["0", "1", "2", "3", "4"], "{kind}");
+            assert_eq!(prepared.points[2].present, [false, true, false], "{kind}");
+            let ixs: Vec<usize> = prepared.points.iter().map(|p| p.ix).collect();
+            assert_eq!(ixs, [0, 1, 2, 3, 4], "{kind}");
+        }
+    }
+
+    /// Series in opposite orders cannot both be kept: the rows' first-seen
+    /// order stands, as it did.
+    #[test]
+    fn series_that_disagree_keep_the_first_seen_order() {
+        let data = result(
+            vec![
+                column("x", ColumnKind::Text),
+                column("svc", ColumnKind::Text),
+                column("y", ColumnKind::Numeric),
+            ],
+            vec![
+                vec!["b", "up", "1"],
+                vec!["c", "up", "2"],
+                vec!["c", "down", "3"],
+                vec!["b", "down", "4"],
+                vec!["a", "down", "5"],
+            ],
+        );
+        let prepared = prepare(&plot("heatmap", Some("y"), Some("svc")), Some(&Ok(data)));
+        let bands: Vec<&str> = prepared.points.iter().map(|p| p.band.as_ref()).collect();
+        assert_eq!(bands, ["b", "c", "a"]);
     }
 
     #[test]
