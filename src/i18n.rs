@@ -1333,6 +1333,12 @@ static STRINGS: &[(&str, &str, &str)] = &[
         "New query or notebook",
     ),
     ("workspace.new_notebook", "新建笔记本", "New notebook"),
+    ("workspace.new_dashboard", "新建看板…", "New dashboard…"),
+    (
+        "dashboard.new.starter",
+        "加一个 source（数据从哪来）、一个 query（查什么）和一个 plot（怎么画），看板就有了第一块。",
+        "Add a source (where the data is), a query (what to ask) and a plot (how to draw it) for the dashboard's first panel.",
+    ),
     ("workspace.open_notebook", "打开笔记本…", "Open notebook…"),
 
     // ── src/workspace/ui/notebook.rs ────────────────────────────────────────────────

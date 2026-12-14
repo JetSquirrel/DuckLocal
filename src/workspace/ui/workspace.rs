@@ -402,6 +402,12 @@ struct ActiveQuery {
     results: Entity<ResultsPanel>,
 }
 
+/// A new dashboard's text: one text panel saying what to add.
+fn starter_dashboard(hint: &str) -> String {
+    let escaped = hint.replace('\\', "\\\\").replace('"', "\\\"");
+    format!("plot \"start\" {{\n  type = \"text\"\n  text = \"{escaped}\"\n}}\n")
+}
+
 /// How long a run goes before Stop is offered.
 const STOP_AFTER: std::time::Duration = std::time::Duration::from_millis(400);
 
@@ -1237,6 +1243,14 @@ impl Workspace {
             Err(error) => window.push_notification(Notification::error(error), cx),
         }
         cx.notify();
+    }
+
+    /// The `+` menu's "New dashboard…": a `.dash` file the system picker
+    /// names, holding one text panel that says what to add, opened as a tab.
+    /// A dashboard is a file from the start: its blocks are edited in it.
+    pub fn new_dashboard(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let text = starter_dashboard(tr("dashboard.new.starter"));
+        self.new_dashboard_file(text, window, cx);
     }
 
     /// "New dashboard…" in a destination menu: `text` as a `.dash` file the
@@ -2080,6 +2094,7 @@ impl Workspace {
                     .dropdown_menu(move |menu, _window, _cx| {
                         let new_query = view.clone();
                         let new_notebook = view.clone();
+                        let new_dashboard = view.clone();
                         // Only what is new: opening a file is the title bar's
                         // Open menu. Each entry wears the glyph its tab will
                         // wear.
@@ -2098,6 +2113,15 @@ impl Workspace {
                                 .on_click(move |_, window, cx| {
                                     if let Some(view) = new_notebook.upgrade() {
                                         view.update(cx, |this, cx| this.new_notebook(window, cx));
+                                    }
+                                }),
+                        )
+                        .item(
+                            PopupMenuItem::new(tr("workspace.new_dashboard"))
+                                .icon(TabKind::Dashboard.glyph())
+                                .on_click(move |_, window, cx| {
+                                    if let Some(view) = new_dashboard.upgrade() {
+                                        view.update(cx, |this, cx| this.new_dashboard(window, cx));
                                     }
                                 }),
                         )
@@ -2733,8 +2757,21 @@ mod tests {
     // `test` macro shadows the built-in `#[test]`.
     use super::{
         active_after_close, default_title_number, duplicate_titles, editor_target, parent_name,
-        run_range, sql_file_name, EditorTarget, TabKind,
+        run_range, sql_file_name, starter_dashboard, EditorTarget, TabKind,
     };
+
+    /// A new dashboard is a spec that checks, whatever its hint says.
+    #[test]
+    fn a_new_dashboard_starts_as_a_valid_spec() {
+        for hint in ["加一个 source", r#"a "quoted" \ hint"#] {
+            let text = starter_dashboard(hint);
+            let parsed = crate::workspace::spec::model::parse(&text).unwrap();
+            let spec = crate::workspace::spec::model::validate(&parsed)
+                .unwrap_or_else(|e| panic!("{e:?}\n{text}"));
+            assert_eq!(spec.plots.len(), 1);
+            assert_eq!(spec.plots[0].text.as_deref(), Some(hint));
+        }
+    }
 
     #[test]
     fn a_query_title_becomes_a_file_name() {
