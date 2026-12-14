@@ -555,6 +555,20 @@ impl TitleBarView {
                             }
                         }),
                 )
+                // Where queries run, beside where data comes from: offered
+                // only in a build that can run them elsewhere.
+                .when(crate::compute::execution::Place::remote_offered(), |menu| {
+                    menu.item(
+                        PopupMenuItem::new(tr("title_bar.open.athena"))
+                            .icon(IconName::Globe)
+                            .on_click(|_, window, cx| {
+                                window.dispatch_action(
+                                    Box::new(crate::workspace::ui::ConnectAthena),
+                                    cx,
+                                );
+                            }),
+                    )
+                })
                 .item(
                     PopupMenuItem::new(tr("title_bar.open.memory"))
                         .icon(IconName::HardDrive)

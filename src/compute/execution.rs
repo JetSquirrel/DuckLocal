@@ -135,6 +135,10 @@ impl Place {
         if text == "local" {
             return Ok(Place::Local);
         }
+        #[cfg(test)]
+        if text == "mock://" {
+            return Ok(Place::Mock);
+        }
         if let Some(_rest) = text.strip_prefix("athena://") {
             #[cfg(feature = "athena")]
             return crate::compute::athena::Workgroup::parse(_rest).map(Place::Athena);
@@ -153,6 +157,36 @@ impl Place {
     /// Whether a query run here leaves this machine.
     pub(crate) fn is_local(&self) -> bool {
         matches!(self, Place::Local)
+    }
+
+    /// The target a run here is reported as.
+    pub(crate) fn target(&self) -> Target {
+        match self {
+            Place::Local => Target::Local,
+            #[cfg(feature = "athena")]
+            Place::Athena(_) => Target::Athena,
+            #[cfg(test)]
+            Place::Mock => Target::Mock,
+        }
+    }
+
+    /// The name [`Self::parse`] reads back: `local`, `athena://REGION/WORKGROUP`.
+    pub(crate) fn address(&self) -> String {
+        match self {
+            Place::Local => "local".to_string(),
+            #[cfg(feature = "athena")]
+            Place::Athena(workgroup) => {
+                format!("athena://{}/{}", workgroup.region, workgroup.name)
+            }
+            #[cfg(test)]
+            Place::Mock => "mock://".to_string(),
+        }
+    }
+
+    /// Whether this build can run anything anywhere but here: the window
+    /// offers a choice of target only then.
+    pub(crate) const fn remote_offered() -> bool {
+        cfg!(any(test, feature = "athena"))
     }
 }
 
@@ -192,7 +226,14 @@ mod tests {
             .unwrap_err()
             .starts_with("Unknown target"));
         #[cfg(feature = "athena")]
-        assert!(!Place::parse("athena://us-east-1/lake").unwrap().is_local());
+        {
+            let place = Place::parse("athena://us-east-1/lake").unwrap();
+            assert!(!place.is_local());
+            assert_eq!(place.address(), "athena://us-east-1/lake");
+        }
+        for text in ["local", "mock://"] {
+            assert_eq!(Place::parse(text).unwrap().address(), text);
+        }
         #[cfg(not(feature = "athena"))]
         assert!(Place::parse("athena://us-east-1/lake")
             .unwrap_err()

@@ -13,6 +13,7 @@ pub mod notebook;
 pub mod palette;
 pub mod results;
 pub mod run;
+pub mod run_target;
 pub mod save_database;
 pub mod scale;
 #[cfg(feature = "scroll-bench")]
@@ -66,6 +67,7 @@ gpui_kit::actions!(
         OpenData,
         OpenNotebook,
         OpenDashboard,
+        ConnectAthena,
         OpenSetup,
         ToggleBaseMap,
         CheckForUpdates,

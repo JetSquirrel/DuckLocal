@@ -414,6 +414,12 @@ pub struct Workspace {
     running: bool,
     explaining: bool,
     profiling: bool,
+    /// Where the query tabs' Run sends SQL, and the targets that can be
+    /// picked (`run_target`).
+    run_targets: crate::workspace::ui::run_target::RunTargets,
+    /// Whether the run under way went to a remote target, which the
+    /// window's Stop does not reach.
+    running_remote: bool,
     /// The query tab and its editor selection as the pointer went down on
     /// the toolbar, for the button it lands on: by the click, the press has
     /// moved focus to the button and the editor's selection is not to be
@@ -455,6 +461,12 @@ impl Workspace {
             running: false,
             explaining: false,
             profiling: false,
+            run_targets: if crate::compute::execution::Place::remote_offered() {
+                crate::workspace::ui::run_target::RunTargets::load()
+            } else {
+                Default::default()
+            },
+            running_remote: false,
             toolbar_press: None,
             editor_shown: false,
             renaming: None,
@@ -1728,13 +1740,32 @@ impl Workspace {
         if self.busy() {
             return;
         }
+        // The first run on a remote target asks before any SQL leaves.
+        if !self.run_targets.may_send() {
+            let view = cx.entity().downgrade();
+            crate::workspace::ui::run_target::ask_consent(
+                &self.run_targets.current,
+                move |window, cx| {
+                    view.update(cx, |this, cx| {
+                        this.run_targets.consent();
+                        this.run_active(window, cx);
+                    })
+                    .ok();
+                },
+                window,
+                cx,
+            );
+            return;
+        }
         let Some(query) = self.active_sql(cx) else {
             return;
         };
+        let place = self.run_targets.current.clone();
         // ⌘↵ on the first-run screen means "I want to write SQL": show the
         // editor the results belong to instead of running behind it.
         self.editor_shown = true;
         self.running = true;
+        self.running_remote = !place.is_local();
         self.offer_stop_later(cx);
         // The previous run's mark names a range in SQL that is about to be
         // judged again; stale red is worse than none.
@@ -1750,10 +1781,12 @@ impl Workspace {
         cx.spawn_in(window, async move |this, cx| {
             let run_sql = sql.clone();
             let executed =
-                smol::unblock(move || crate::workspace::ui::run::execute(&run_sql)).await;
+                smol::unblock(move || crate::workspace::ui::run::execute_on(&place, &run_sql))
+                    .await;
 
             this.update_in(cx, move |this, window, cx| {
                 this.running = false;
+                this.running_remote = false;
                 if let Some((ix, Err(error))) = executed.primary() {
                     let range = executed.script.steps[ix].piece.range.clone();
                     Self::mark_sql_error(&query, range, error, cx);
@@ -2225,6 +2258,69 @@ impl Workspace {
             .into_any_element()
     }
 
+    /// The Open menu's "Connect Athena…": ask for a workgroup, then keep
+    /// it and pick it, which puts the target button beside Run.
+    fn connect_athena(
+        &mut self,
+        _: &crate::workspace::ui::ConnectAthena,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !crate::compute::execution::Place::remote_offered() {
+            return;
+        }
+        let view = cx.entity().downgrade();
+        crate::workspace::ui::run_target::open_add_dialog(
+            move |place, _, cx| {
+                view.update(cx, |this, cx| {
+                    this.run_targets.add(place);
+                    cx.notify();
+                })
+                .ok();
+            },
+            window,
+            cx,
+        );
+    }
+
+    /// The button beside Run that says, and picks, where the query runs.
+    fn render_run_target(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        use crate::workspace::ui::run_target;
+        let targets = self.run_targets.clone();
+        let view = cx.entity().downgrade();
+        Button::new("run-target")
+            .outline()
+            .small()
+            .label(run_target::label(&targets.current))
+            .dropdown_caret(true)
+            .tooltip(tr("workspace.target.tooltip"))
+            .dropdown_menu(move |menu, _, _| {
+                let pick = {
+                    let view = view.clone();
+                    move |place, _: &mut Window, cx: &mut App| {
+                        view.update(cx, |this, cx| {
+                            this.run_targets.pick(place);
+                            cx.notify();
+                        })
+                        .ok();
+                    }
+                };
+                let forget = {
+                    let view = view.clone();
+                    move |place, _: &mut Window, cx: &mut App| {
+                        view.update(cx, |this, cx| {
+                            this.run_targets.forget(&place);
+                            cx.notify();
+                        })
+                        .ok();
+                    }
+                };
+                run_target::menu_items(&targets, pick, forget)
+                    .into_iter()
+                    .fold(menu, |menu, item| menu.item(item))
+            })
+    }
+
     fn render_query_toolbar(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
         h_flex()
             // In the capture phase, so it runs before a button takes the
@@ -2262,10 +2358,16 @@ impl Workspace {
                         crate::workspace::ui::tour::Target::Run,
                     )),
             )
+            // Only once a remote target is connected: until then every query
+            // runs here and there is nothing to choose.
+            .when(!self.run_targets.known.is_empty(), |this| {
+                this.child(self.render_run_target(cx))
+            })
             // An accidental cross join can run for minutes; this ends it
-            // rather than leaving the only way out to quit the app.
+            // rather than leaving the only way out to quit the app. It stops
+            // the window's connection, which a remote run is not on.
             .when(
-                (self.running || self.profiling) && self.stop_offered,
+                (self.running || self.profiling) && self.stop_offered && !self.running_remote,
                 |this| {
                     this.child(
                         Button::new("stop-query")
@@ -2292,7 +2394,15 @@ impl Workspace {
                     .small()
                     .icon(AssetIcon::ListTree)
                     .loading(self.explaining)
-                    .tooltip(tr("workspace.explain.tooltip"))
+                    // Explain and Profile ask the window's own connection,
+                    // which would describe a plan the remote target does not
+                    // run.
+                    .disabled(!self.run_targets.current.is_local())
+                    .tooltip(if self.run_targets.current.is_local() {
+                        tr("workspace.explain.tooltip")
+                    } else {
+                        tr("workspace.target.local_only")
+                    })
                     .on_click(cx.listener(Self::explain_active)),
             )
             .child(
@@ -2301,7 +2411,12 @@ impl Workspace {
                     .small()
                     .icon(AssetIcon::Gauge)
                     .loading(self.profiling)
-                    .tooltip(tr("workspace.profile.tooltip"))
+                    .disabled(!self.run_targets.current.is_local())
+                    .tooltip(if self.run_targets.current.is_local() {
+                        tr("workspace.profile.tooltip")
+                    } else {
+                        tr("workspace.target.local_only")
+                    })
                     .on_click(cx.listener(Self::profile_active)),
             )
             .child(
@@ -2473,6 +2588,7 @@ impl Render for Workspace {
             .min_w_0()
             .key_context(WORKSPACE_KEY_CONTEXT)
             .on_action(cx.listener(Self::run_query_action))
+            .on_action(cx.listener(Self::connect_athena))
             .on_action(cx.listener(Self::save_spec_action))
             .when(first_run, |this| this.child(self.render_first_run(cx)))
             .when(!first_run, |this| {

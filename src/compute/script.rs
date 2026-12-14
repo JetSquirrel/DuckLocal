@@ -230,6 +230,38 @@ pub fn run(script: &str) -> Result<ScriptOutcome> {
     crate::compute::db::with_connection(|conn| Ok(run_of(conn, script)))
 }
 
+/// Run `script` at `place`, on an engine of its own rather than the
+/// window's connection: the window's own catalog, attached files and
+/// search path stay on this machine and mean nothing there. The script goes
+/// as one request, so a target that takes one statement refuses more than
+/// one before anything is sent (`Engine::send`). A target that cannot be
+/// reached fails the script as a statement that fails there does: as its
+/// one step's error.
+pub fn run_on(place: &crate::compute::execution::Place, script: &str) -> ScriptOutcome {
+    let piece = Piece {
+        kind: PieceKind::Sql,
+        range: 0..script.len(),
+    };
+    let (outcome, execution) = match crate::compute::engine::Engine::open_on(place, None, false) {
+        Ok(engine) => match engine.run_reported(script) {
+            Ok((outcome, execution)) => (Ok(outcome), execution),
+            Err(e) => (Err(e), engine.execution()),
+        },
+        Err(e) => (
+            Err(anyhow::anyhow!(e.message().to_string())),
+            place.target().execution(),
+        ),
+    };
+    ScriptOutcome {
+        steps: vec![Step {
+            piece,
+            outcome: Some(outcome),
+        }],
+        search_path: None,
+        execution,
+    }
+}
+
 /// `run`, with relative file paths looked up in `search_path` as well — a
 /// notebook's folder, as `query::run_searching` does for a dashboard. The
 /// connection is shared, so its own setting is put back before the lock is
@@ -332,7 +364,33 @@ pub fn summary(text: &str, max_chars: usize) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{dot_command_sql, run_of, run_searching_of, split, summary, PieceKind};
+
+    #[test]
+    fn a_script_run_elsewhere_reports_that_run() {
+        use crate::compute::execution::{Place, Target};
+        let ran = run_on(&Place::Mock, "SELECT * FROM people");
+        assert_eq!(ran.steps.len(), 1);
+        match ran.steps[0].outcome.as_ref().unwrap() {
+            Ok(QueryOutcome::Rows(result)) => assert_eq!(result.row_count(), 2),
+            other => panic!("expected rows, got {:?}", other.as_ref().err()),
+        }
+        assert_eq!(ran.execution.target, Target::Mock);
+        let described = ran.execution.describe();
+        assert_eq!(described["execution_id"], "mock-1", "{described}");
+        assert!(ran.search_path.is_none());
+
+        // A failure there is the step's error, still reported as run there.
+        let failed = run_on(&Place::Mock, "SELECT fail");
+        assert!(failed.steps[0].outcome.as_ref().unwrap().is_err());
+        assert_eq!(failed.execution.target, Target::Mock);
+
+        // Two statements to a target that takes one are refused, whole.
+        let two = run_on(&Place::Mock, "SELECT 1; SELECT 2");
+        let error = two.steps[0].outcome.as_ref().unwrap().as_ref().unwrap_err();
+        assert!(error.to_string().contains("one statement"), "{error}");
+        assert_eq!(two.steps[0].piece.range, 0.."SELECT 1; SELECT 2".len());
+    }
+    use super::{dot_command_sql, run_of, run_on, run_searching_of, split, summary, PieceKind};
     use crate::compute::query::QueryOutcome;
 
     /// A notebook's relative paths are found beside it, and the shared

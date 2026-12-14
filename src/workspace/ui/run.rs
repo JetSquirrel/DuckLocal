@@ -47,6 +47,21 @@ pub(crate) fn execute_searching(search_path: Option<&str>, sql: &str) -> Execute
     if crate::compute::extensions::may_load(sql) {
         let _ = crate::compute::extensions::remember_loaded();
     }
+    finish(sql, script, reload_catalog)
+}
+
+/// `execute` at `place`: the window's connection when it is this machine,
+/// else an engine on the target the person picked. A run elsewhere leaves
+/// the window's catalog and extensions as they were, so neither is reloaded.
+pub(crate) fn execute_on(place: &crate::compute::execution::Place, sql: &str) -> Executed {
+    if place.is_local() {
+        return execute(sql);
+    }
+    finish(sql, Ok(crate::compute::script::run_on(place, sql)), false)
+}
+
+/// Record a run in the history and gather what the window shows after it.
+fn finish(sql: &str, script: anyhow::Result<ScriptOutcome>, reload_catalog: bool) -> Executed {
     // A script is one history entry: its total time, the row count of the
     // result it shows, and its first error.
     let (duration_ms, row_count, ok, error) = match &script {
@@ -338,5 +353,25 @@ mod placement_tests {
             placement_of(&json!({"reach": "unknown", "remote_sources": []})),
             None
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn a_run_elsewhere_reports_it_and_leaves_the_catalog_alone() {
+        use crate::compute::execution::{Place, Target};
+        // The history is shared: held as the other tests that swap it hold it.
+        let _guard = crate::compute::db::connection_guard();
+        crate::storage::history::with_test_history(|| {
+            let executed = super::execute_on(&Place::Mock, "CREATE TABLE t (a INT)");
+            assert_eq!(executed.script.execution.target, Target::Mock);
+            // The window's catalog is not where that table went.
+            assert!(executed.catalog.is_none());
+            assert_eq!(
+                executed.history.first().unwrap().sql,
+                "CREATE TABLE t (a INT)"
+            );
+        });
     }
 }

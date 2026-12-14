@@ -183,6 +183,28 @@ impl Engine {
         }
     }
 
+    /// [`Self::run`], with how this run is reported: a provider's names its
+    /// execution and what the run used, which the window shows beside the
+    /// result.
+    pub(crate) fn run_reported(&self, sql: &str) -> Result<(QueryOutcome, Execution)> {
+        match &self.backend {
+            Backend::Local(conn) => {
+                Ok((crate::compute::query::run_of(conn, sql)?, self.execution()))
+            }
+            Backend::Provider(provider) => {
+                let started = Instant::now();
+                let ran = self.send(provider.as_ref(), sql)?;
+                let mut outcome = ran.outcome()?;
+                let elapsed = started.elapsed().as_millis();
+                match &mut outcome {
+                    QueryOutcome::Rows(result) => result.elapsed_ms = elapsed,
+                    QueryOutcome::Affected { elapsed_ms, .. } => *elapsed_ms = elapsed,
+                }
+                Ok((outcome, ran.execution(self.execution())))
+            }
+        }
+    }
+
     /// Run `sql`, which returns nothing.
     pub(crate) fn execute(&self, sql: &str) -> Result<()> {
         match &self.backend {
