@@ -1461,6 +1461,12 @@ impl ResultsPanel {
                                 trf("results.placement", &[&data, tr("results.compute.local")]),
                                 trf("results.placement.tooltip", &[&data]),
                             ),
+                            // The window opens no provider, a test's least of all.
+                            #[cfg(test)]
+                            Some(Target::Mock) => (
+                                trf("results.placement.data", &[&data]),
+                                trf("results.placement.tooltip.cached", &[&data]),
+                            ),
                             // Not run here: say where its data is, and no more.
                             None => (
                                 trf("results.placement.data", &[&data]),

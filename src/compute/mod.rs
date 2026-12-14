@@ -16,6 +16,7 @@ pub(crate) mod overview;
 pub(crate) mod overview_cache;
 pub(crate) mod parse;
 pub(crate) mod profile;
+pub(crate) mod provider;
 pub(crate) mod query;
 pub(crate) mod restricted;
 pub(crate) mod script;
