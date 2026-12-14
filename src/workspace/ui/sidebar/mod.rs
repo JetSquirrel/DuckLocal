@@ -78,7 +78,9 @@ enum SidebarTab {
 /// out of sight.
 const METRICS_SHOWN: bool = cfg!(test);
 
-const INDENT_PER_DEPTH: Pixels = px(16.);
+/// A child's indent, in rems: an xsmall icon and the gap after it, so a
+/// child's icon stands under its parent's name and the levels read at once.
+const INDENT_PER_DEPTH: f32 = 1.25;
 
 pub struct Sidebar {
     state: Entity<AppState>,
@@ -575,11 +577,11 @@ impl Sidebar {
             workspace: workspace.clone(),
             state: state.clone(),
         };
-        let rows = tree(&self.tree_state, move |ix, entry, selected, _window, cx| {
+        let rows = tree(&self.tree_state, move |ix, entry, selected, window, cx| {
             let item = entry.item();
             let node_meta = meta.get(&item.id);
             let icon: Option<gpui_kit::assets::IconName> = node_meta.and_then(|m| match m.kind {
-                SchemaNodeKind::Database => Some(IconName::HardDrive.into()),
+                SchemaNodeKind::Database => Some(gpui_kit::assets::IconName::Database),
                 // A group wears what it holds, as a database does: the
                 // labels above them now say which part of the tree it is.
                 SchemaNodeKind::LocalFilesGroup => Some(if entry.is_expanded() {
@@ -590,9 +592,9 @@ impl Sidebar {
                 SchemaNodeKind::DashboardsGroup => Some(if item.id.as_ref() == "group:notebooks" {
                     TabKind::Notebook.glyph()
                 } else {
-                    TabKind::Dashboard.glyph()
+                    gpui_kit::assets::IconName::LayoutDashboard
                 }),
-                SchemaNodeKind::MetricsGroup => Some(IconName::BookOpen.into()),
+                SchemaNodeKind::MetricsGroup => Some(gpui_kit::assets::IconName::Layers),
                 SchemaNodeKind::S3Status => Some(gpui_kit::assets::IconName::Inbox),
                 SchemaNodeKind::SectionLabel => None,
                 SchemaNodeKind::Schema => Some(if entry.is_expanded() {
@@ -626,8 +628,20 @@ impl Sidebar {
             // alike under them, so a database no longer reads as a different
             // sort of thing from the files beside it.
             let is_label = node_meta.is_some_and(|m| m.kind == SchemaNodeKind::SectionLabel);
-            let is_container = node_meta
-                .is_some_and(|m| m.kind.is_section() || m.kind == SchemaNodeKind::Database);
+            let is_data_label = is_label && item.id.as_ref() == "label:data";
+            // The rows that hold rows wear their part's colour: what can be
+            // queried in one, what was made from it in another, the
+            // semantic models in a third. Everything inside stays muted.
+            let icon_color = match node_meta.map(|m| m.kind) {
+                Some(
+                    SchemaNodeKind::LocalFilesGroup
+                    | SchemaNodeKind::S3Status
+                    | SchemaNodeKind::Database,
+                ) => crate::workspace::ui::palette::color(0, cx),
+                Some(SchemaNodeKind::DashboardsGroup) => crate::workspace::ui::palette::color(1, cx),
+                Some(SchemaNodeKind::MetricsGroup) => crate::workspace::ui::palette::color(6, cx),
+                _ => cx.theme().muted_foreground,
+            };
             let hint = node_meta.and_then(|m| m.hint.clone());
             let tooltip: Option<SharedString> = match node_meta.map(|m| m.kind) {
                 Some(SchemaNodeKind::S3Status) => s3_endpoint.clone().map(Into::into),
@@ -647,6 +661,7 @@ impl Sidebar {
             let is_s3_root = node_meta.map(|m| m.kind) == Some(SchemaNodeKind::S3Status);
             let editable_column = column.clone().filter(|column| !column.table.is_view);
             let has_actions = is_s3_root
+                || is_data_label
                 || metric.is_some()
                 || semantic_model.is_some()
                 || table.is_some()
@@ -691,17 +706,26 @@ impl Sidebar {
                         }
                     }
                 })
-                .pl(INDENT_PER_DEPTH * entry.depth() + px(12.))
+                .pl(window.rem_size() * (INDENT_PER_DEPTH * entry.depth() as f32) + px(12.))
+                // A part after the first is set off by a rule above its label.
+                .when(is_label && ix > 0, |this| {
+                    this.border_t_1().border_color(cx.theme().border)
+                })
                 .child(
                     h_flex()
                         .w_full()
                         .gap_2()
                         .items_center()
                         .group(group_name.clone())
+                        // A label starts where the icons do: it heads them.
+                        // No gap after its empty icon slot, or it starts a
+                        // gap's width to the right of them.
+                        .when(is_label, |this| this.gap_0().items_end().pb_0p5())
                         .child(match (icon, &column) {
+                            _ if is_label => div().into_any_element(),
                             (Some(icon), _) => Icon::new(icon)
                                 .xsmall()
-                                .text_color(cx.theme().muted_foreground)
+                                .text_color(icon_color)
                                 .into_any_element(),
                             // A column's tick puts it in the editor's SELECT.
                             (None, Some(column)) => {
@@ -734,7 +758,8 @@ impl Sidebar {
                                         this.text_xs()
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .text_color(cx.theme().muted_foreground)
-                                    } else if is_container {
+                                    } else if entry.depth() == 0 {
+                                        // A top-level row heads the rows below it.
                                         this.text_sm().font_weight(FontWeight::MEDIUM)
                                     } else {
                                         this.text_sm()
@@ -890,6 +915,24 @@ impl Sidebar {
                                             cx.stop_propagation()
                                         })
                                         .on_click(|_, _, cx: &mut App| cx.stop_propagation())
+                                        // Reading the data again belongs to the data.
+                                        .when(is_data_label, |this| {
+                                            let sidebar = sidebar.clone();
+                                            this.child(
+                                                Button::new("refresh-schema")
+                                                    .ghost()
+                                                    .xsmall()
+                                                    .icon(IconName::RotateCw)
+                                                    .tooltip(tr("sidebar.refresh_schema"))
+                                                    .on_click(move |event, window, cx| {
+                                                        if let Some(sidebar) = sidebar.upgrade() {
+                                                            sidebar.update(cx, |this, cx| {
+                                                                this.refresh_schema(event, window, cx);
+                                                            });
+                                                        }
+                                                    }),
+                                            )
+                                        })
                                         .when(is_s3_root, |this| {
                                             let sidebar = sidebar.clone();
                                             this.child(
@@ -1359,36 +1402,29 @@ impl Sidebar {
                 )
                 .into_any_element()
         };
+        // The open page's own action, before the page buttons so those
+        // never move. The tree's refresh is on its Data label instead.
         let action = match current {
-            SidebarTab::Schema => Button::new("refresh-schema")
-                .ghost()
-                .xsmall()
-                .icon(IconName::RotateCw)
-                .tooltip(tr("sidebar.refresh_schema"))
-                .loading(self.refreshing_schema)
-                .disabled(self.refreshing_schema)
-                .on_click(cx.listener(Self::refresh_schema))
-                .into_any_element(),
-            SidebarTab::Extensions => Button::new("refresh-extensions")
-                .ghost()
-                .xsmall()
-                .icon(IconName::RotateCw)
-                .tooltip(tr("sidebar.extensions.refresh"))
-                .loading(matches!(self.extensions, ExtensionList::Loading))
-                .on_click(cx.listener(|this, _, _, cx| this.reload_extensions(cx)))
-                .into_any_element(),
-            SidebarTab::Metrics => Button::new("reload-metrics-model")
-                .ghost()
-                .xsmall()
-                .icon(IconName::RotateCw)
-                .tooltip(tr("sidebar.builder.reload"))
-                .loading(self.metrics.is_loading())
-                .disabled(!self.metrics.has_source() || self.metrics.is_loading())
-                .on_click(cx.listener(|this, _, _, cx| this.load_metrics_model(cx)))
-                .into_any_element(),
-            // Nothing to reload: the list is kept as queries run. The slot
-            // stays, empty, so the buttons beside it do not move.
-            SidebarTab::History => div().size_5().flex_none().into_any_element(),
+            SidebarTab::Extensions => Some(
+                Button::new("refresh-extensions")
+                    .ghost()
+                    .xsmall()
+                    .icon(IconName::RotateCw)
+                    .tooltip(tr("sidebar.extensions.refresh"))
+                    .loading(matches!(self.extensions, ExtensionList::Loading))
+                    .on_click(cx.listener(|this, _, _, cx| this.reload_extensions(cx))),
+            ),
+            SidebarTab::Metrics => Some(
+                Button::new("reload-metrics-model")
+                    .ghost()
+                    .xsmall()
+                    .icon(IconName::RotateCw)
+                    .tooltip(tr("sidebar.builder.reload"))
+                    .loading(self.metrics.is_loading())
+                    .disabled(!self.metrics.has_source() || self.metrics.is_loading())
+                    .on_click(cx.listener(|this, _, _, cx| this.load_metrics_model(cx))),
+            ),
+            SidebarTab::Schema | SidebarTab::History => None,
         };
         h_flex()
             .h(px(44.))
@@ -1397,6 +1433,7 @@ impl Sidebar {
             .gap_1()
             .items_center()
             .child(leading)
+            .children(action)
             .when(current == SidebarTab::Metrics, |this| {
                 this.child(
                     Button::new("pick-metrics-model")
@@ -1429,7 +1466,6 @@ impl Sidebar {
                 "sidebar.tab.extensions",
                 SidebarTab::Extensions,
             ))
-            .child(action)
     }
 
     /// Show `tab`'s page in the sidebar, loading what it lists.

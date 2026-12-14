@@ -206,7 +206,8 @@ fn sections(
             id.clone(),
             SchemaNodeMeta::new(SchemaNodeKind::SectionLabel, None),
         );
-        out.push(TreeItem::new(id, label));
+        // A heading, not a row: no hover, no selection, skipped by the keys.
+        out.push(TreeItem::new(id, label).disabled(true));
         out.extend(part);
     }
     out

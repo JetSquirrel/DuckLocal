@@ -117,18 +117,3 @@ impl SchemaNodeMeta {
         }
     }
 }
-
-impl SchemaNodeKind {
-    /// The tree's top-level groupings, which are headings rather than things:
-    /// drawn as a small muted title with a disclosure arrow, so they never
-    /// read as a folder the way a schema does.
-    pub(super) fn is_section(self) -> bool {
-        matches!(
-            self,
-            SchemaNodeKind::LocalFilesGroup
-                | SchemaNodeKind::DashboardsGroup
-                | SchemaNodeKind::MetricsGroup
-                | SchemaNodeKind::S3Status
-        )
-    }
-}

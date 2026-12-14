@@ -45,7 +45,9 @@ icon_assets!(
         FastForward,
         Type,
         Clock,
-        Puzzle
+        Puzzle,
+        Layers,
+        Database
     ]
 );
 
