@@ -263,7 +263,7 @@ impl Cancel {
     }
 }
 
-fn shape_of(data_type: &str) -> Shape {
+pub(crate) fn shape_of(data_type: &str) -> Shape {
     let upper = data_type.to_uppercase();
     if upper.contains('[')
         || ["STRUCT", "MAP", "UNION", "LIST"]
