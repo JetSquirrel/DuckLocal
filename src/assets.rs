@@ -47,7 +47,8 @@ icon_assets!(
         Clock,
         Puzzle,
         Layers,
-        Database
+        Database,
+        Cloud
     ]
 );
 

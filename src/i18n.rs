@@ -499,7 +499,8 @@ static STRINGS: &[(&str, &str, &str)] = &[
     ("title_bar.open.attach_database", "附加数据库…", "Attach database…"),
     ("title_bar.open.s3", "连接 S3", "Connect S3"),
     ("title_bar.open.athena", "连接 Athena 工作组…", "Connect an Athena workgroup…"),
-    ("title_bar.open.memory", "新建内存数据库", "New in-memory database"),
+    ("title_bar.open.memory", "回到内存数据库", "Back to an in-memory database"),
+    ("title_bar.open.cloud", "云端", "Cloud"),
     ("menu.save_database", "保存为数据库…", "Save as database…"),
     (
         "notify.save_database.saved",

@@ -478,9 +478,15 @@ impl TitleBarView {
             .dropdown_caret(true)
             .loading(opening)
             .disabled(opening)
-            .dropdown_menu(move |menu, _, _| {
+            .dropdown_menu(move |menu, _, cx| {
                 let (files_state, folder_state, memory_state, save_state) =
                     (state.clone(), state.clone(), state.clone(), state.clone());
+                // Back to memory means something only from a database file:
+                // in memory already, it would reopen what is open.
+                let on_file = matches!(
+                    state.read(cx).target,
+                    Some(crate::compute::db::DatabaseTarget::File(_))
+                );
                 let (path_view, s3_view, attach_view) = (view.clone(), view.clone(), view.clone());
                 menu.item(
                     PopupMenuItem::new(tr("title_bar.open.files"))
@@ -545,22 +551,24 @@ impl TitleBarView {
                                 .dispatch_action(Box::new(crate::workspace::ui::OpenDashboard), cx);
                         }),
                 )
+                // The cloud, apart from what is on this machine: where data
+                // can come from (S3), and where queries can run (Athena).
                 .separator()
+                .item(PopupMenuItem::label(tr("title_bar.open.cloud")))
                 .item(
                     PopupMenuItem::new(tr("title_bar.open.s3"))
-                        .icon(IconName::Globe)
+                        .icon(IconName::Inbox)
                         .on_click(move |_, window, cx| {
                             if let Some(view) = s3_view.upgrade() {
                                 view.update(cx, |this, cx| this.open_s3(window, cx));
                             }
                         }),
                 )
-                // Where queries run, beside where data comes from: offered
-                // only in a build that can run them elsewhere.
+                // Offered only in a build that can run queries elsewhere.
                 .when(crate::compute::execution::Place::remote_offered(), |menu| {
                     menu.item(
                         PopupMenuItem::new(tr("title_bar.open.athena"))
-                            .icon(IconName::Globe)
+                            .icon(gpui_kit::assets::IconName::Cloud)
                             .on_click(|_, window, cx| {
                                 window.dispatch_action(
                                     Box::new(crate::workspace::ui::ConnectAthena),
@@ -569,14 +577,16 @@ impl TitleBarView {
                             }),
                     )
                 })
-                .item(
-                    PopupMenuItem::new(tr("title_bar.open.memory"))
-                        .icon(IconName::HardDrive)
-                        .on_click(move |_, window, cx| {
-                            crate::workspace::ui::open_memory(memory_state.clone(), window, cx);
-                        }),
-                )
                 .separator()
+                .when(on_file, |menu| {
+                    menu.item(
+                        PopupMenuItem::new(tr("title_bar.open.memory"))
+                            .icon(IconName::HardDrive)
+                            .on_click(move |_, window, cx| {
+                                crate::workspace::ui::open_memory(memory_state.clone(), window, cx);
+                            }),
+                    )
+                })
                 .item(
                     PopupMenuItem::new(tr("menu.save_database"))
                         .icon(gpui_kit::assets::IconName::Download)
