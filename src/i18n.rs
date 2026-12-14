@@ -392,7 +392,7 @@ static STRINGS: &[(&str, &str, &str)] = &[
         "Only the result of a query (SELECT, WITH, FROM…) can be summarized: the overview runs it again.",
     ),
     ("results.overview.nulls", "空值 {}", "{} null"),
-    ("results.overview.distinct", "约 {} 个不同值", "~{} distinct"),
+    ("results.overview.distinct", "≈{} 个值", "≈{} values"),
     ("results.overview.estimated", "高频值（估算）", "Common values (estimated)"),
     ("results.summary", "{} 行，{} 列", "{} rows, {} columns"),
     ("results.export", "导出", "Export"),

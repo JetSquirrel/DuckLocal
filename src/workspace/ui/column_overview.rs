@@ -21,9 +21,12 @@ use gpui_kit::component::{h_flex, v_flex, ActiveTheme, Icon, IconName, Sizable, 
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 
-use crate::compute::overview::{Cancel, Cancelled, ColumnOverview, Distribution, Shell};
+use crate::compute::overview::{
+    shape_of, Cancel, Cancelled, ColumnOverview, Distribution, Shape, Shell,
+};
 use crate::compute::overview_cache::Stamp;
 use crate::i18n::{tr, trf};
+use crate::workspace::ui::palette;
 use crate::workspace::ui::results::group_digits;
 
 /// Height of one row of the list. Every row is this tall, profiled or not,
@@ -644,13 +647,7 @@ impl ColumnOverviewPanel {
                     .truncate()
                     .child(name.clone()),
             )
-            .child(
-                div()
-                    .font_family(mono.clone())
-                    .text_color(muted)
-                    .truncate()
-                    .child(data_type.clone()),
-            );
+            .child(type_line(data_type, cx));
 
         let body: AnyElement = match &lazy.plan.slots[ix] {
             Slot::Ready(column) => h_flex()
@@ -665,10 +662,6 @@ impl ColumnOverviewPanel {
                         .min_w_0()
                         .gap_1()
                         .text_color(muted)
-                        .child(div().truncate().child(trf(
-                            "results.overview.distinct",
-                            &[&group_digits(column.approx_unique.max(0) as u64)],
-                        )))
                         .when_some(range_of(column), |this, range| {
                             this.child(
                                 div()
@@ -677,7 +670,11 @@ impl ColumnOverviewPanel {
                                     .truncate()
                                     .child(range),
                             )
-                        }),
+                        })
+                        .child(div().truncate().child(trf(
+                            "results.overview.distinct",
+                            &[&group_digits(column.approx_unique.max(0) as u64)],
+                        ))),
                 )
                 .child(mini_distribution(column, rows, cx))
                 .into_any_element(),
@@ -728,14 +725,7 @@ impl ColumnOverviewPanel {
                     .flex_1()
                     .min_w_0()
                     .child(div().font_semibold().truncate().child(name.clone()))
-                    .child(
-                        div()
-                            .text_xs()
-                            .font_family(mono.clone())
-                            .text_color(muted)
-                            .truncate()
-                            .child(data_type.clone()),
-                    ),
+                    .child(div().text_xs().child(type_line(data_type, cx))),
             )
             .child(
                 Button::new("overview-detail-close")
@@ -922,6 +912,42 @@ impl Render for ColumnOverviewPanel {
 }
 
 /// How long ago, coarsely: the cache's age is a hint, not a measurement.
+/// The colour a column's kind is drawn in: its type's dot, its histogram and
+/// its common values' bars, so a glance down the list tells numbers, times
+/// and text apart. Nested columns are counted, not charted, and stay muted.
+fn hue(shape: &Shape, cx: &App) -> Hsla {
+    match shape {
+        Shape::Numeric => palette::color(0, cx),
+        Shape::Text => palette::color(1, cx),
+        Shape::Temporal => palette::color(2, cx),
+        Shape::Boolean => palette::color(6, cx),
+        Shape::Nested => cx.theme().muted_foreground,
+    }
+}
+
+/// A column's type, after a dot in its kind's colour.
+fn type_line(data_type: &str, cx: &App) -> Div {
+    h_flex()
+        .gap_1p5()
+        .items_center()
+        .min_w_0()
+        .child(
+            div()
+                .flex_none()
+                .size(px(6.))
+                .rounded_full()
+                .bg(hue(&shape_of(data_type), cx)),
+        )
+        .child(
+            div()
+                .min_w_0()
+                .font_family(cx.theme().mono_font_family.clone())
+                .text_color(cx.theme().muted_foreground)
+                .truncate()
+                .child(data_type.to_string()),
+        )
+}
+
 fn format_age(ms: u64) -> String {
     let seconds = ms / 1000;
     match seconds {
@@ -984,12 +1010,7 @@ fn nulls(column: &ColumnOverview, cx: &mut Context<ColumnOverviewPanel>) -> impl
 }
 
 /// Bars of `bins`, `width` by `height`.
-fn histogram(
-    bins: &[(String, u64)],
-    width: f32,
-    height: f32,
-    cx: &mut Context<ColumnOverviewPanel>,
-) -> Div {
+fn histogram(bins: &[(String, u64)], width: f32, height: f32, hue: Hsla) -> Div {
     let peak = bins.iter().map(|(_, n)| *n).max().unwrap_or(0).max(1) as f32;
     let bar = (width / bins.len().max(1) as f32 - 1.).max(1.);
     h_flex()
@@ -1007,7 +1028,7 @@ fn histogram(
                 } else {
                     (height * *n as f32 / peak).max(2.)
                 }))
-                .bg(cx.theme().primary.opacity(0.7))
+                .bg(hue.opacity(0.85))
         }))
 }
 
@@ -1020,7 +1041,7 @@ fn mini_distribution(
 ) -> AnyElement {
     match &column.distribution {
         Distribution::Bins(bins) => {
-            histogram(bins, CHART_WIDTH, CHART_HEIGHT, cx).into_any_element()
+            histogram(bins, CHART_WIDTH, CHART_HEIGHT, hue(&column.shape, cx)).into_any_element()
         }
         Distribution::Top(values) => {
             let names = values
@@ -1029,6 +1050,7 @@ fn mini_distribution(
                 .collect::<Vec<_>>()
                 .join(" · ");
             let counted = values.iter().any(|(_, n)| n.is_some());
+            let top_hue = hue(&column.shape, cx);
             v_flex()
                 .w(px(CHART_WIDTH))
                 .flex_none()
@@ -1047,7 +1069,7 @@ fn mini_distribution(
                                     div()
                                         .h_full()
                                         .w(relative(share))
-                                        .bg(cx.theme().primary.opacity(0.8 - 0.12 * rank as f32)),
+                                        .bg(top_hue.opacity(0.9 - 0.15 * rank as f32)),
                                 )
                             })),
                     )
@@ -1082,7 +1104,12 @@ fn detail_distribution(
                     .text_color(muted)
                     .child(tr("results.overview.detail.distribution")),
             )
-            .child(histogram(bins, width, DETAIL_CHART_HEIGHT, cx))
+            .child(histogram(
+                bins,
+                width,
+                DETAIL_CHART_HEIGHT,
+                hue(&column.shape, cx),
+            ))
             .child(
                 h_flex()
                     .w(px(width))
@@ -1120,7 +1147,7 @@ fn detail_distribution(
                                         .bottom_0()
                                         .left_0()
                                         .w(relative(share))
-                                        .bg(cx.theme().primary.opacity(0.15)),
+                                        .bg(hue(&column.shape, cx).opacity(0.18)),
                                 )
                                 .child(div().px_1().truncate().child(value.clone())),
                         )
