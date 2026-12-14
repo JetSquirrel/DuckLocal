@@ -2279,6 +2279,38 @@ impl Workspace {
                     .text_color(cx.theme().muted_foreground)
                     .child(path),
             )
+            .child({
+                let host = host.downgrade();
+                let at = tab.path.clone();
+                Button::new("notebook-export")
+                    .ghost()
+                    .small()
+                    .icon(gpui_kit::assets::IconName::Share)
+                    .label(tr("notebook.export"))
+                    .dropdown_caret(true)
+                    .disabled(broken)
+                    .dropdown_menu(move |menu, _, _| {
+                        use crate::workspace::notebook::export::Format;
+                        [
+                            (Format::Html, "notebook.export.html"),
+                            (Format::Report, "notebook.export.report"),
+                            (Format::Ipynb, "notebook.export.ipynb"),
+                            (Format::Markdown, "notebook.export.markdown"),
+                        ]
+                        .into_iter()
+                        .fold(menu, |menu, (format, label)| {
+                            let host = host.clone();
+                            let at = at.clone();
+                            menu.item(PopupMenuItem::new(tr(label)).on_click(
+                                move |_, window, cx| {
+                                    if let Some(host) = host.upgrade() {
+                                        export_notebook(&host, at.as_deref(), format, window, cx);
+                                    }
+                                },
+                            ))
+                        })
+                    })
+            })
             .child(
                 Button::new("notebook-save")
                     .outline()
@@ -2822,6 +2854,45 @@ fn export_dashboard_html(
         .file_stem()
         .map(|stem| format!("{}.html", stem.to_string_lossy()))
         .unwrap_or_else(|| "dashboard.html".to_string());
+    save_export(page, directory, name, window, cx);
+}
+
+/// The notebook toolbar's Export: the notebook as `format`, to a file the
+/// system picker names, beside the notebook by default.
+fn export_notebook(
+    host: &Entity<Notebook>,
+    notebook_path: Option<&std::path::Path>,
+    format: crate::workspace::notebook::export::Format,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let contents = host.read(cx).export(format, cx);
+    let directory = notebook_path
+        .and_then(std::path::Path::parent)
+        .map(std::path::Path::to_path_buf)
+        .unwrap_or_else(crate::workspace::ui::save_database::start_directory);
+    let stem = notebook_path
+        .and_then(std::path::Path::file_stem)
+        .map(|stem| stem.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "notebook".to_string());
+    let suffix = match format {
+        crate::workspace::notebook::export::Format::Report => "-report",
+        _ => "",
+    };
+    let name = format!("{stem}{suffix}.{}", format.extension());
+    save_export(contents, directory, name, window, cx);
+}
+
+/// Write `contents` where the system picker says, starting in `directory`
+/// with `name`, and say how it went.
+fn save_export(
+    contents: String,
+    directory: std::path::PathBuf,
+    name: String,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let page = contents;
     let rx = cx.prompt_for_new_path(&directory, Some(&name));
     window
         .spawn(cx, async move |cx| {

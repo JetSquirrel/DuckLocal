@@ -1390,6 +1390,16 @@ static STRINGS: &[(&str, &str, &str)] = &[
         "加一个 source（数据从哪来）、一个 query（查什么）和一个 plot（怎么画），看板就有了第一块。",
         "Add a source (where the data is), a query (what to ask) and a plot (how to draw it) for the dashboard's first panel.",
     ),
+    ("notebook.export", "导出", "Export"),
+    ("notebook.export.html", "HTML（代码和结果）", "HTML (code and results)"),
+    ("notebook.export.report", "HTML 报告（只要结果）", "HTML report (results only)"),
+    ("notebook.export.ipynb", "Jupyter 笔记本（.ipynb）", "Jupyter notebook (.ipynb)"),
+    ("notebook.export.markdown", "Markdown（.md）", "Markdown (.md)"),
+    ("notebook.export.affected", "{} 行受影响", "{} rows affected"),
+    ("notebook.export.rows", "{} 行", "{} rows"),
+    ("notebook.export.rows_more", "前 {} 行", "First {} rows"),
+    ("notebook.export.chart", "图表：{}（见 HTML 导出）", "Chart: {} (see the HTML export)"),
+    ("notebook.export.dashboard", "看板（见 HTML 导出）", "Dashboard (see the HTML export)"),
     ("workspace.open_notebook", "打开笔记本…", "Open notebook…"),
 
     // ── src/workspace/ui/notebook.rs ────────────────────────────────────────────────
