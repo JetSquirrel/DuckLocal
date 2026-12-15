@@ -408,7 +408,7 @@ pub fn remove_attached_database_of(conn: &Connection, alias: &str) -> Result<()>
 
 /// Language to use at startup: the one a person chose, when the history
 /// store is reachable, otherwise the system's. Never persists anything:
-/// only an explicit switch ([`save_language`]) does.
+/// only an explicit switch ([`save_current_language`]) does.
 pub(crate) fn initial_language() -> crate::i18n::Language {
     match get_setting("language") {
         Ok(Some(code)) => crate::i18n::Language::from_code(&code),
@@ -416,12 +416,15 @@ pub(crate) fn initial_language() -> crate::i18n::Language {
     }
 }
 
-/// Switch the UI language and remember the choice. Blocking (writes to the
-/// history store); callers on the UI thread follow with
-/// `cx.refresh_windows()` to repaint every view in the new language.
-pub(crate) fn save_language(lang: crate::i18n::Language) {
-    crate::i18n::set_current(lang);
-    if let Err(e) = set_setting("language", lang.code()) {
+/// Remember the UI language in use. Blocking (writes to the history store),
+/// so the UI thread switches with [`crate::i18n::set_current`] and leaves this
+/// to the background. It never sets the language itself: run late, it would
+/// undo a newer switch. The language is read under the lock, so of two saves
+/// that overlap, the last to write has the newest choice.
+pub(crate) fn save_current_language() {
+    static SAVING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _saving = SAVING.lock().unwrap_or_else(|e| e.into_inner());
+    if let Err(e) = set_setting("language", crate::i18n::current().code()) {
         tracing::warn!("Failed to persist language setting: {e}");
     }
 }

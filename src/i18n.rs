@@ -11,10 +11,10 @@
 //! templates (extra `{}` placeholders are left untouched).
 //!
 //! Language switching (for the title_bar language-toggle UI):
-//! call `storage::history::save_language(Language::En)` — it updates the
-//! global and persists the choice to the history store (blocking write,
-//! fine from a click handler) — then call `cx.refresh_windows()` so every
-//! view re-renders in the new language without per-view subscriptions.
+//! call [`set_current`], then `cx.refresh_windows()` so every view re-renders
+//! in the new language without per-view subscriptions, and run
+//! `storage::history::save_current_language()` in the background to persist
+//! the choice (a blocking write to the history store).
 //! This module keeps no store of its own: it is shared, below every layer.
 
 use std::collections::HashMap;
