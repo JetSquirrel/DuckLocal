@@ -185,6 +185,7 @@ ducklocal project check                                   # 这个分析文件�
 - 地图图表的 OpenStreetMap 底图（「视图 → 在线底图」，默认关闭）
 - 检查更新：有新版本时从 dl.ducklocal.app 下载，重启后安装（点击状态栏里的版本号，或打开「DuckLocal → 启动时检查更新」，默认关闭）
 - 你主动配置的 S3
+- Amazon Athena（实验性）：连接工作组并在上面运行查询时，SQL 会发给 AWS，由 AWS 计费
 - 你安装的扩展
 - SQL 里写明的远程地址
 
