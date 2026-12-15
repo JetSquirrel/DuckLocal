@@ -34,9 +34,9 @@
 
 | 平台 | 安装包 | 大小 | 打开前须知 |
 | --- | --- | --- | --- |
-| macOS 12+（Apple 芯片） | [ducklocal-macos-arm64.dmg](https://github.com/JetSquirrel/DuckLocal/releases/latest/download/ducklocal-macos-arm64.dmg) | 33 MB | 已经过 Apple 签名和公证，打开时不会弹出警告。包含 Quick Look 预览 |
-| Windows 10+（x86_64） | [ducklocal-windows-x86_64.zip](https://github.com/JetSquirrel/DuckLocal/releases/latest/download/ducklocal-windows-x86_64.zip) | 28 MB | 暂未进行代码签名：首次运行时 SmartScreen 可能提示“Windows 已保护你的电脑”，点击**更多信息**，再点**仍要运行** |
-| Linux（x86_64） | [ducklocal-linux-x86_64.tar.gz](https://github.com/JetSquirrel/DuckLocal/releases/latest/download/ducklocal-linux-x86_64.tar.gz) | 38 MB | 需要 glibc 2.35 或更新（Ubuntu 22.04、Debian 12、Fedora 36 及以上），以及支持 Vulkan 的显卡驱动 |
+| macOS 12+（Apple 芯片） | [ducklocal-macos-arm64.dmg](https://github.com/JetSquirrel/DuckLocal/releases/latest/download/ducklocal-macos-arm64.dmg) | 35 MB | 已经过 Apple 签名和公证，打开时不会弹出警告。包含 Quick Look 预览 |
+| Windows 10+（x86_64） | [ducklocal-windows-x86_64.zip](https://github.com/JetSquirrel/DuckLocal/releases/latest/download/ducklocal-windows-x86_64.zip) | 30 MB | 暂未进行代码签名：首次运行时 SmartScreen 可能提示“Windows 已保护你的电脑”，点击**更多信息**，再点**仍要运行** |
+| Linux（x86_64） | [ducklocal-linux-x86_64.tar.gz](https://github.com/JetSquirrel/DuckLocal/releases/latest/download/ducklocal-linux-x86_64.tar.gz) | 41 MB | 需要 glibc 2.35 或更新（Ubuntu 22.04、Debian 12、Fedora 36 及以上），以及支持 Vulkan 的显卡驱动 |
 
 每个文件的 SHA-256 都显示在 [Release 页面](https://github.com/JetSquirrel/DuckLocal/releases/latest)上，那里的发布说明也写明了改动。只有在你要求时，DuckLocal 才会检查新版本，并在安装前核对下载包的大小和 SHA-256。
 

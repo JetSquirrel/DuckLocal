@@ -34,9 +34,9 @@ How it differs from the DuckDB UI and DBeaver, and when to pick them instead: [d
 
 | Platform | Package | Size | Before you open it |
 | --- | --- | --- | --- |
-| macOS 12+ (Apple silicon) | [ducklocal-macos-arm64.dmg](https://github.com/JetSquirrel/DuckLocal/releases/latest/download/ducklocal-macos-arm64.dmg) | 33 MB | Signed and notarized by Apple, so it opens without a warning. Includes the Quick Look previews |
-| Windows 10+ (x86_64) | [ducklocal-windows-x86_64.zip](https://github.com/JetSquirrel/DuckLocal/releases/latest/download/ducklocal-windows-x86_64.zip) | 28 MB | Not code-signed yet: on first launch SmartScreen may say *Windows protected your PC*. Choose **More info**, then **Run anyway** |
-| Linux (x86_64) | [ducklocal-linux-x86_64.tar.gz](https://github.com/JetSquirrel/DuckLocal/releases/latest/download/ducklocal-linux-x86_64.tar.gz) | 38 MB | Needs glibc 2.35 or newer (Ubuntu 22.04, Debian 12, Fedora 36 or later) and graphics drivers with Vulkan support |
+| macOS 12+ (Apple silicon) | [ducklocal-macos-arm64.dmg](https://github.com/JetSquirrel/DuckLocal/releases/latest/download/ducklocal-macos-arm64.dmg) | 35 MB | Signed and notarized by Apple, so it opens without a warning. Includes the Quick Look previews |
+| Windows 10+ (x86_64) | [ducklocal-windows-x86_64.zip](https://github.com/JetSquirrel/DuckLocal/releases/latest/download/ducklocal-windows-x86_64.zip) | 30 MB | Not code-signed yet: on first launch SmartScreen may say *Windows protected your PC*. Choose **More info**, then **Run anyway** |
+| Linux (x86_64) | [ducklocal-linux-x86_64.tar.gz](https://github.com/JetSquirrel/DuckLocal/releases/latest/download/ducklocal-linux-x86_64.tar.gz) | 41 MB | Needs glibc 2.35 or newer (Ubuntu 22.04, Debian 12, Fedora 36 or later) and graphics drivers with Vulkan support |
 
 Each file's SHA-256 is shown on the [release page](https://github.com/JetSquirrel/DuckLocal/releases/latest), and the release notes there say what changed. DuckLocal checks for a newer version only when you ask, and checks the download's size and SHA-256 before installing it.
 
