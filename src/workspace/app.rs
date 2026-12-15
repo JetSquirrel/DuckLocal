@@ -78,8 +78,8 @@ use crate::workspace::ui::title_bar::TitleBarView;
 use crate::workspace::ui::tour::{NeedsEditor, Tour};
 use crate::workspace::ui::workspace::Workspace;
 use crate::workspace::ui::{
-    apply_open_outcome, open_paths, ActivateTab, CloseTab, NewQuery, NextTab, OpenDashboard,
-    OpenData, OpenNotebook, OpenSetup, PreviousTab, ToggleSidebar,
+    apply_open_outcome, open_paths, ActivateTab, CloseTab, ConnectAthena, NewQuery, NextTab,
+    OpenDashboard, OpenData, OpenNotebook, OpenSetup, PreviousTab, ToggleSidebar,
 };
 
 pub struct DuckLocalApp {
@@ -656,6 +656,10 @@ impl Render for DuckLocalApp {
                 this.workspace
                     .update(cx, |ws, cx| ws.pick_dashboard_file(window, cx));
             }))
+            .on_action(cx.listener(|this, _: &ConnectAthena, window, cx| {
+                this.workspace
+                    .update(cx, |ws, cx| ws.connect_athena(window, cx));
+            }))
             .on_action(cx.listener(|this, _: &OpenData, window, cx| {
                 this.title_bar
                     .update(cx, |title_bar, cx| title_bar.open_data(window, cx));
@@ -733,6 +737,7 @@ mod tests {
         use crate::workspace::ui::tour::Tour;
         use crate::workspace::ui::workspace::Workspace;
         use gpui_kit::component::{Theme, ThemeMode};
+        use gpui_kit::test::TestWindowExt as _;
         use gpui_kit::{
             px, size, AnyWindowHandle, AppContext, Bounds, Entity, Point, TestAppContext,
             WindowBounds, WindowOptions,
@@ -819,6 +824,100 @@ mod tests {
                 request_id: Some(id.into()),
                 ..Request::default()
             }
+        }
+
+        /// Press and release the left button over the element `id` names, then
+        /// let what it started finish.
+        fn click(
+            cx: &mut TestAppContext,
+            window: AnyWindowHandle,
+            id: impl Into<gpui_kit::ElementId>,
+        ) {
+            // gpui's platform-event trait, for `to_platform_input`.
+            use gpui_kit::{InputEvent as _, Modifiers, MouseButton};
+            let id = id.into();
+            cx.update_window(window, |_, window, cx| {
+                window.render_frame(cx);
+                let position = window.find(id).bounds().center();
+                let (button, modifiers) = (MouseButton::Left, Modifiers::default());
+                let down = gpui_kit::MouseDownEvent {
+                    button,
+                    position,
+                    modifiers,
+                    click_count: 1,
+                    first_mouse: false,
+                };
+                let up = gpui_kit::MouseUpEvent {
+                    button,
+                    position,
+                    modifiers,
+                    click_count: 1,
+                };
+                window.dispatch_event(down.to_platform_input(), cx);
+                window.dispatch_event(up.to_platform_input(), cx);
+            })
+            .unwrap();
+            cx.run_until_parked();
+        }
+
+        /// Clicked as a person does it. While its item is clicked the menu
+        /// holds the focus, and the menu is in the title bar: an action only
+        /// the workspace handled did nothing at all.
+        #[gpui_kit::test]
+        fn the_open_menu_connects_an_athena_workgroup(cx: &mut TestAppContext) {
+            cx.executor().allow_parking();
+            let _guard = crate::compute::db::connection_guard();
+            crate::storage::history::with_test_history(|| {
+                crate::compute::db::open_memory().unwrap();
+                let (window, _app) = open_app(cx);
+                click(cx, window, "open-data");
+                // Its place in the menu, separators and the label counted.
+                click(cx, window, 10usize);
+                let asked = cx
+                    .update_window(window, |_, window, cx| {
+                        window.render_frame(cx);
+                        window.try_find("run-target-add").is_some()
+                    })
+                    .unwrap();
+                assert!(asked, "the dialog that asks for the workgroup did not open");
+            });
+        }
+
+        /// With no data open the window is the first-run page, which has no
+        /// toolbar. Connecting leaves it, so the target just connected shows
+        /// beside Run; and a second connection adds no second tab.
+        #[gpui_kit::test]
+        fn a_connected_target_shows_beside_run(cx: &mut TestAppContext) {
+            cx.executor().allow_parking();
+            let _guard = crate::compute::db::connection_guard();
+            crate::storage::history::with_test_history(|| {
+                crate::compute::db::open_memory().unwrap();
+                let (window, app) = open_app(cx);
+                let shown = |cx: &mut TestAppContext| {
+                    cx.run_until_parked();
+                    cx.update_window(window, |_, window, cx| {
+                        window.render_frame(cx);
+                        window.try_find("run-target").is_some()
+                    })
+                    .unwrap()
+                };
+                assert!(!shown(cx), "no target is connected yet");
+
+                let tabs =
+                    |cx: &mut TestAppContext| state(cx, &app)["tabs"].as_array().map(Vec::len);
+                let before = tabs(cx);
+                for _ in 0..2 {
+                    cx.update_window(window, |_, window, cx| {
+                        let workspace = app.read(cx).workspace.clone();
+                        workspace.update(cx, |workspace, cx| {
+                            workspace.use_target(crate::compute::execution::Place::Mock, window, cx)
+                        });
+                    })
+                    .unwrap();
+                    assert!(shown(cx), "the target button is not in the window");
+                }
+                assert_eq!(tabs(cx), before);
+            });
         }
 
         /// The window as an agent reads it, S3 configured and a key in a tab:

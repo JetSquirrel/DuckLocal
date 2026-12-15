@@ -688,7 +688,6 @@ impl Render for Workspace {
             .min_w_0()
             .key_context(WORKSPACE_KEY_CONTEXT)
             .on_action(cx.listener(Self::run_query_action))
-            .on_action(cx.listener(Self::connect_athena))
             .on_action(cx.listener(Self::save_spec_action))
             .when(first_run, |this| this.child(self.render_first_run(cx)))
             .when(!first_run, |this| {

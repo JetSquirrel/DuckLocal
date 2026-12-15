@@ -114,27 +114,44 @@ impl Workspace {
 
     /// The Open menu's "Connect Athena…": ask for a workgroup, then keep
     /// it and pick it, which puts the target button beside Run.
-    pub(super) fn connect_athena(
-        &mut self,
-        _: &crate::workspace::ui::ConnectAthena,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    ///
+    /// The window's root handles the action, not this view: the menu is in
+    /// the title bar, and an action only reaches what holds the focus.
+    pub(crate) fn connect_athena(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !crate::compute::execution::Place::remote_offered() {
             return;
         }
         let view = cx.entity().downgrade();
         crate::workspace::ui::run_target::open_add_dialog(
-            move |place, _, cx| {
-                view.update(cx, |this, cx| {
-                    this.run_targets.add(place, cx);
-                    cx.notify();
-                })
-                .ok();
+            move |place, window, cx| {
+                view.update(cx, |this, cx| this.use_target(place, window, cx))
+                    .ok();
             },
             window,
             cx,
         );
+    }
+
+    /// Keep a target just connected, pick it, and show it: the button that
+    /// names it is beside a query tab's Run, which the first-run page and
+    /// the other documents do not have.
+    pub(crate) fn use_target(
+        &mut self,
+        place: crate::compute::execution::Place,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.run_targets.add(place, cx);
+        if self
+            .active_tab()
+            .is_some_and(|tab| tab.as_query().is_some())
+        {
+            self.editor_shown = true;
+            self.focus_active_editor(window, cx);
+        } else {
+            self.add_query_tab(window, cx);
+        }
+        cx.notify();
     }
 
     pub(super) fn render_toolbar(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
