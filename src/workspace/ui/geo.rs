@@ -940,6 +940,11 @@ impl Plot for GeoPlot {
             .map(|slot| self.data.category_color(slot, cx))
             .collect();
         let uncategorized = cx.theme().blue;
+        let clip_pad = DOT_SIZE / 2.;
+        let clip_left = view.area.origin.x - clip_pad;
+        let clip_right = view.area.origin.x + view.area.size.width + clip_pad;
+        let clip_top = view.area.origin.y - clip_pad;
+        let clip_bottom = view.area.origin.y + view.area.size.height + clip_pad;
         // One layer for every point: the scene then orders them as a group,
         // in paint order, instead of searching its bounds tree once a point
         // for what each overlaps — most of what a dense map's frame cost.
@@ -947,6 +952,15 @@ impl Plot for GeoPlot {
             window.paint_layer(|window| {
                 for p in self.data.points.iter() {
                     let (x, y) = view.project(p.x, p.y);
+                    let d = p.diameter;
+                    let r = d / 2.;
+                    if x + r < clip_left
+                        || x - r > clip_right
+                        || y + r < clip_top
+                        || y - r > clip_bottom
+                    {
+                        continue;
+                    }
                     let color = match p.category {
                         Some(slot) => colors
                             .get(slot)
@@ -954,11 +968,10 @@ impl Plot for GeoPlot {
                             .unwrap_or_else(|| self.data.category_color(slot, cx)),
                         None => uncategorized,
                     };
-                    let d = p.diameter;
-                    let origin = bounds.origin + point(px(x - d / 2.), px(y - d / 2.));
+                    let origin = bounds.origin + point(px(x - r), px(y - r));
                     window.paint_quad(quad(
                         Bounds::new(origin, size(px(d), px(d))),
-                        px(d / 2.),
+                        px(r),
                         Background::from(color),
                         px(1.),
                         ring,

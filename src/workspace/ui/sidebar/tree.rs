@@ -2,7 +2,7 @@
 //! tree into the `TreeItem`s the sidebar renders, plus the metadata map each
 //! row's actions read back.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use gpui_kit::component::tree::TreeItem;
 use gpui_kit::SharedString;
@@ -27,6 +27,20 @@ pub(super) fn build_tree_items(
     let mut meta = HashMap::new();
     let mut items = Vec::new();
 
+    let main_tables: HashMap<String, &TableInfo> = if attached_files.is_empty() {
+        HashMap::new()
+    } else {
+        let mut map = HashMap::new();
+        if let Some(db) = catalog.first() {
+            for table in &db.tables {
+                if table.schema == "main" {
+                    map.entry(table.name.to_ascii_lowercase()).or_insert(table);
+                }
+            }
+        }
+        map
+    };
+
     if !attached_files.is_empty() {
         let group_id: SharedString = "group:local-files".into();
         meta.insert(
@@ -43,7 +57,7 @@ pub(super) fn build_tree_items(
             .iter()
             .map(|file| {
                 let duplicate = duplicated.contains(&file.view_name.as_str());
-                file_tree_item(file, duplicate, catalog, &mut meta)
+                file_tree_item(file, duplicate, &main_tables, &mut meta)
             })
             .collect();
         items.push(
@@ -97,6 +111,11 @@ pub(super) fn build_tree_items(
         );
     }
 
+    let file_view_names: HashSet<&str> = attached_files
+        .iter()
+        .map(|file| file.view_name.as_str())
+        .collect();
+
     for (ix, db) in catalog.iter().enumerate() {
         // The catalog lists the open database first. Empty, it is the
         // first-run state, which the sidebar shows as such rather than as an
@@ -109,7 +128,7 @@ pub(super) fn build_tree_items(
         // Local files: a second list of the same names. Shown again once it
         // holds a table of its own, or beside another database, where it is
         // one to tell apart and to `USE`.
-        if is_main && catalog.len() == 1 && only_file_views(db, attached_files) {
+        if is_main && catalog.len() == 1 && only_file_views(db, &file_view_names) {
             continue;
         }
         let db_id: SharedString = format!("db:{}", db.name).into();
@@ -169,13 +188,11 @@ pub(super) fn build_tree_items(
 }
 
 /// Whether every relation of `db` is the view a listed file was opened as.
-fn only_file_views(db: &DatabaseInfo, attached_files: &[AttachedFileView]) -> bool {
+fn only_file_views(db: &DatabaseInfo, file_view_names: &HashSet<&str>) -> bool {
     db.tables.iter().all(|table| {
         table.kind == NodeKind::View
             && table.schema == "main"
-            && attached_files
-                .iter()
-                .any(|file| file.view_name == table.name)
+            && file_view_names.contains(table.name.as_str())
     })
 }
 
@@ -403,18 +420,16 @@ fn metrics_group(
 fn file_tree_item(
     file: &AttachedFileView,
     duplicate: bool,
-    catalog: &[DatabaseInfo],
+    main_tables: &HashMap<String, &TableInfo>,
     meta: &mut HashMap<SharedString, SchemaNodeMeta>,
 ) -> TreeItem {
     let file_id: SharedString = format!("file:{}", file.id).into();
     // An unknown count shows nothing: a dash in the count column reads as a
     // value, and says less than leaving the space empty.
     let detail: Option<SharedString> = file.row_count.map(|n| format_rows(n).into());
-    let table = catalog
-        .first()
-        .into_iter()
-        .flat_map(|db| db.tables.iter())
-        .find(|table| table.schema == "main" && table.name.eq_ignore_ascii_case(&file.view_name));
+    let table = main_tables
+        .get(&file.view_name.to_ascii_lowercase())
+        .copied();
     meta.insert(
         file_id.clone(),
         SchemaNodeMeta {
@@ -564,12 +579,7 @@ pub(super) fn filter_tree(items: Vec<TreeItem>, query: &str) -> Vec<TreeItem> {
 /// The sidebar's order for recent documents: by title, case-insensitively,
 /// then by path, so same-titled documents keep their places too.
 fn sort_documents(documents: &mut [&RecentDocument]) {
-    documents.sort_by(|a, b| {
-        a.title
-            .to_lowercase()
-            .cmp(&b.title.to_lowercase())
-            .then_with(|| a.path.cmp(&b.path))
-    });
+    documents.sort_by_cached_key(|doc| (doc.title.to_lowercase(), doc.path.as_str()));
 }
 
 /// The muted text after a file row's view name: the file name when its stem is

@@ -3,7 +3,7 @@
 
 use std::rc::Rc;
 
-use gpui_kit::{Context, EventEmitter};
+use gpui_kit::{AppContext, Context, EventEmitter};
 
 use crate::compute::catalog::DatabaseInfo;
 use crate::compute::db::{DatabaseTarget, ServerInfo};
@@ -139,9 +139,12 @@ impl AppState {
         } else {
             "false"
         };
-        if let Err(e) = crate::storage::history::set_setting(SIDEBAR_COLLAPSED, value) {
-            tracing::warn!("Failed to persist the sidebar state: {e}");
-        }
+        cx.background_spawn(async move {
+            if let Err(e) = crate::storage::history::set_setting(SIDEBAR_COLLAPSED, value) {
+                tracing::warn!("Failed to persist the sidebar state: {e}");
+            }
+        })
+        .detach();
         cx.emit(SidebarToggled);
         cx.notify();
     }
@@ -405,6 +408,21 @@ pub struct RequestReport {
 /// every open.
 pub fn attach_data_files(paths: &[String]) -> RequestReport {
     let registered = crate::storage::history::attached_files().unwrap_or_default();
+    let mut registered_by_canonical: std::collections::HashMap<
+        String,
+        Vec<&crate::storage::history::AttachedFile>,
+    > = std::collections::HashMap::with_capacity(registered.len());
+    for file in &registered {
+        if let Some(canonical) = crate::compute::databases::registered_path(&file.path)
+            .ok()
+            .and_then(|p| crate::storage::sources::canonical_file_path(&p).ok())
+        {
+            registered_by_canonical
+                .entry(canonical)
+                .or_default()
+                .push(file);
+        }
+    }
     let mut report = RequestReport::default();
     let mut seen = std::collections::BTreeSet::new();
 
@@ -421,18 +439,7 @@ pub fn attach_data_files(paths: &[String]) -> RequestReport {
         if !seen.insert(path.clone()) {
             continue;
         }
-        let known: Vec<_> = registered
-            .iter()
-            .filter(|file| {
-                crate::compute::databases::registered_path(&file.path)
-                    .ok()
-                    .and_then(|path| crate::storage::sources::canonical_file_path(&path).ok())
-                    .as_ref()
-                    == Some(&path)
-            })
-            .collect();
-
-        if known.is_empty() {
+        let Some(known) = registered_by_canonical.get(&path) else {
             match crate::compute::db::attach_data_file(&path) {
                 Ok(pairs) => {
                     if let Some(kind) = crate::storage::files::data_file_kind(&path) {
@@ -447,9 +454,9 @@ pub fn attach_data_files(paths: &[String]) -> RequestReport {
                     .push(trf("notify.attach.failed", &[&e.to_string()])),
             }
             continue;
-        }
+        };
 
-        for file in &known {
+        for file in known {
             let attached = attach_registered_file(&path, file);
             match attached {
                 Ok(()) => report.created.push(file.view_name.clone()),
@@ -670,13 +677,14 @@ pub fn save_memory_as(path: &str) -> anyhow::Result<OpenOutcome> {
     // Left by a save that was cut short.
     discard_staging();
     crate::compute::databases::copy_memory_to(&staging, &target)?;
-    // The log of the database being replaced must not be replayed into the
-    // new one.
-    std::fs::remove_file(format!("{target}.wal")).ok();
     if let Err(error) = std::fs::rename(&staging, &target) {
         discard_staging();
         return Err(error.into());
     }
+    // The log of the database being replaced must not be replayed into the
+    // new one; removed only once the replacement is in place, so a failed
+    // rename leaves the existing database and its WAL intact.
+    std::fs::remove_file(format!("{target}.wal")).ok();
     open_sources(
         crate::storage::sources::Sources {
             database: Some(target),

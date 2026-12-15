@@ -25,6 +25,7 @@ pub(crate) fn queue_finder_open(url: &str) {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .push(path);
+        crate::workspace::remote::wake();
     }
 }
 
@@ -172,6 +173,9 @@ impl DuckLocalApp {
 
             this.update_in(cx, |this, window, cx| {
                 this.started = true;
+                // Wake the drain loop in case Finder opens or `ducklocal open`
+                // requests arrived while startup was still running.
+                crate::workspace::remote::wake();
                 // Before the dashboards, so a dashboard named on the command
                 // line still comes up in front.
                 let query_in_front = this
@@ -284,51 +288,54 @@ impl DuckLocalApp {
         // Finder opens queue from the moment the platform callback is
         // registered — possibly before this view exists — and `ducklocal
         // open` requests from the moment the listener starts, so drain both
-        // on a slow poll, once startup's own open has landed, and open them
-        // like a drop on the window. The task ends with
-        // the window: `update_in` fails once the view is gone.
+        // once on startup (if already started) and whenever `remote::wake()`
+        // signals new work, opening them like a drop on the window. The task
+        // ends with the window: `read_with`/`update_in` fail once the view is
+        // gone.
         cx.spawn_in(window, async move |this, cx| {
             loop {
-                smol::Timer::after(Duration::from_millis(200)).await;
                 match this.read_with(cx, |this, _| this.started) {
-                    Ok(true) => {}
-                    Ok(false) => continue,
+                    Ok(true) => {
+                        let paths: Vec<String> = std::mem::take(
+                            &mut *FINDER_OPENS.lock().unwrap_or_else(PoisonError::into_inner),
+                        );
+                        let requests = crate::workspace::remote::take_pending();
+                        let state_wanted = crate::workspace::remote::state_wanted();
+                        let presence = crate::workspace::remote::take_presence();
+                        if (!paths.is_empty()
+                            || !requests.is_empty()
+                            || state_wanted
+                            || !presence.is_empty())
+                            && this
+                                .update_in(cx, |this, window, cx| {
+                                    if !paths.is_empty() {
+                                        this.open_external(paths, window, cx);
+                                    }
+                                    for request in requests {
+                                        this.open_remote(request, window, cx);
+                                    }
+                                    if !presence.is_empty() {
+                                        this.workspace.update(cx, |workspace, cx| {
+                                            for update in &presence {
+                                                workspace.apply_presence(update, cx);
+                                            }
+                                        });
+                                    }
+                                    // After the opens, so an `open` then a `state` sees
+                                    // the tab the open made.
+                                    if state_wanted {
+                                        crate::workspace::remote::answer_state(this.snapshot(cx));
+                                    }
+                                })
+                                .is_err()
+                        {
+                            break;
+                        }
+                    }
+                    Ok(false) => {}
                     Err(_) => break,
                 }
-                let paths: Vec<String> = std::mem::take(
-                    &mut *FINDER_OPENS.lock().unwrap_or_else(PoisonError::into_inner),
-                );
-                let requests = crate::workspace::remote::take_pending();
-                let state_wanted = crate::workspace::remote::state_wanted();
-                let presence = crate::workspace::remote::take_presence();
-                if paths.is_empty() && requests.is_empty() && !state_wanted && presence.is_empty() {
-                    continue;
-                }
-                if this
-                    .update_in(cx, |this, window, cx| {
-                        if !paths.is_empty() {
-                            this.open_external(paths, window, cx);
-                        }
-                        for request in requests {
-                            this.open_remote(request, window, cx);
-                        }
-                        if !presence.is_empty() {
-                            this.workspace.update(cx, |workspace, cx| {
-                                for update in &presence {
-                                    workspace.apply_presence(update, cx);
-                                }
-                            });
-                        }
-                        // After the opens, so an `open` then a `state` sees
-                        // the tab the open made.
-                        if state_wanted {
-                            crate::workspace::remote::answer_state(this.snapshot(cx));
-                        }
-                    })
-                    .is_err()
-                {
-                    break;
-                }
+                crate::workspace::remote::next_wakeup().await;
             }
         })
         .detach();

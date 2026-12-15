@@ -17,7 +17,54 @@
 
 mod actions;
 mod extensions;
+#[cfg(test)]
 mod metrics;
+#[cfg(not(test))]
+mod metrics {
+    use std::path::PathBuf;
+
+    use gpui_kit::{div, AnyElement, Context, IntoElement, Window};
+
+    use super::Sidebar;
+
+    /// Where the model and the definitions of its datasets come from.
+    #[allow(dead_code)]
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub(super) struct ModelSource {
+        pub(super) model: PathBuf,
+        pub(super) views: Option<PathBuf>,
+    }
+
+    /// Placeholder when the Metrics tab is hidden (`!METRICS_SHOWN`): holds no
+    /// `InputState` or `InputEvent` subscription.
+    pub(super) struct MetricsPage;
+
+    impl MetricsPage {
+        pub(super) fn is_loading(&self) -> bool {
+            false
+        }
+
+        pub(super) fn has_source(&self) -> bool {
+            false
+        }
+    }
+
+    impl Sidebar {
+        pub(super) fn ensure_metrics_model(&mut self, _cx: &mut Context<Self>) {}
+        pub(super) fn select_metrics_model(
+            &mut self,
+            _source: ModelSource,
+            _cx: &mut Context<Self>,
+        ) {
+        }
+        pub(super) fn pick_metrics_model(&mut self, _window: &mut Window, _cx: &mut Context<Self>) {
+        }
+        pub(super) fn load_metrics_model(&mut self, _cx: &mut Context<Self>) {}
+        pub(super) fn render_metrics(&mut self, _cx: &mut Context<Self>) -> AnyElement {
+            div().into_any_element()
+        }
+    }
+}
 mod model;
 mod s3;
 mod selection;
@@ -33,7 +80,7 @@ use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::list::ListItem;
 use gpui_kit::component::menu::{PopupMenu, PopupMenuItem};
 use gpui_kit::component::tooltip::Tooltip;
-use gpui_kit::component::tree::{tree, TreeEvent, TreeState};
+use gpui_kit::component::tree::{tree, TreeEvent, TreeItem, TreeState};
 use gpui_kit::component::{
     h_flex, v_flex, ActiveTheme, Disableable, Icon, IconName, Selectable, Sizable, WindowExt,
 };
@@ -87,6 +134,11 @@ pub struct Sidebar {
     workspace: Entity<Workspace>,
     tab: SidebarTab,
     tree_state: Entity<TreeState>,
+    /// Unfiltered tree items cached between data updates so typing in the
+    /// search box only re-filters without rebuilding from the catalog.
+    unfiltered_items: Vec<TreeItem>,
+    /// Set when a deferred tree rebuild is already queued for this cycle.
+    tree_dirty: bool,
     node_meta: Rc<HashMap<SharedString, SchemaNodeMeta>>,
     /// S3 browse tree, present while S3 is configured.
     s3_browse: Option<S3Browse>,
@@ -148,15 +200,12 @@ impl Sidebar {
         let community_name = cx.new(|cx| {
             InputState::new(window, cx).placeholder(tr("sidebar.extensions.community_placeholder"))
         });
+        #[cfg(test)]
         let metrics_filter = cx.new(|cx| {
             InputState::new(window, cx).placeholder(tr("sidebar.builder.where.placeholder"))
         });
-        let subscriptions = vec![
-            cx.subscribe(&metrics_filter, |this, _, event: &InputEvent, cx| {
-                if matches!(event, InputEvent::Change) {
-                    this.recompile_metrics(cx);
-                }
-            }),
+        #[cfg_attr(not(test), allow(unused_mut))]
+        let mut subscriptions = vec![
             cx.subscribe_in(
                 &community_name,
                 window,
@@ -168,7 +217,7 @@ impl Sidebar {
             ),
             cx.subscribe(&search, |this, _, event: &InputEvent, cx| {
                 if matches!(event, InputEvent::Change) {
-                    this.rebuild_tree(cx);
+                    this.apply_tree_filter(cx);
                     cx.notify();
                 }
             }),
@@ -178,8 +227,7 @@ impl Sidebar {
                 if this.state.read(cx).s3_config.is_none() {
                     this.s3_browse = None;
                 }
-                this.rebuild_tree(cx);
-                cx.notify();
+                this.schedule_tree_rebuild(cx);
             }),
             cx.subscribe(&state, |_, _, _: &HistoryChanged, cx| cx.notify()),
             // Another database is another engine instance, with its own
@@ -192,14 +240,12 @@ impl Sidebar {
             }),
             cx.subscribe(&state, |this, _, _: &AttachedFilesChanged, cx| {
                 this.reload_models(cx);
-                this.rebuild_tree(cx);
-                cx.notify();
+                this.schedule_tree_rebuild(cx);
             }),
             cx.subscribe(&state, |this, _, _: &RecentsChanged, cx| {
                 this.recents = Rc::new(crate::workspace::recents::list());
                 this.reload_models(cx);
-                this.rebuild_tree(cx);
-                cx.notify();
+                this.schedule_tree_rebuild(cx);
             }),
             cx.subscribe(&state, |this, _, _: &S3ConfigChanged, cx| {
                 this.s3_browse = this
@@ -208,13 +254,24 @@ impl Sidebar {
                     .s3_config
                     .as_ref()
                     .map(|_| S3Browse::default());
-                this.rebuild_tree(cx);
-                cx.notify();
+                this.schedule_tree_rebuild(cx);
             }),
             cx.subscribe(&tree_state, |this, _, event: &TreeEvent, cx| {
                 this.on_tree_event(event, cx);
             }),
         ];
+        #[cfg(test)]
+        subscriptions.push(
+            cx.subscribe(&metrics_filter, |this, _, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Change) {
+                    this.recompile_metrics(cx);
+                }
+            }),
+        );
+        #[cfg(test)]
+        let metrics = MetricsPage::new(metrics_filter);
+        #[cfg(not(test))]
+        let metrics = MetricsPage;
         let s3_browse = state
             .read(cx)
             .s3_config
@@ -225,6 +282,8 @@ impl Sidebar {
             workspace,
             tab: SidebarTab::Schema,
             tree_state,
+            unfiltered_items: Vec::new(),
+            tree_dirty: false,
             node_meta: Rc::new(HashMap::new()),
             s3_browse,
             recents: Rc::new(crate::workspace::recents::list()),
@@ -238,7 +297,7 @@ impl Sidebar {
             extensions_at_launch: Default::default(),
             extension_busy: None,
             community_name,
-            metrics: MetricsPage::new(metrics_filter),
+            metrics,
             tree_language: crate::i18n::current(),
             _subscriptions: subscriptions,
         };
@@ -336,28 +395,53 @@ impl Sidebar {
         .detach();
     }
 
+    /// Coalesce back-to-back catalog/file/recents events emitted in the same
+    /// update cycle into a single `rebuild_tree`.
+    fn schedule_tree_rebuild(&mut self, cx: &mut Context<Self>) {
+        if self.tree_dirty {
+            return;
+        }
+        self.tree_dirty = true;
+        let weak = cx.entity().downgrade();
+        cx.defer(move |cx| {
+            let _ = weak.update(cx, |this, cx| {
+                if this.tree_dirty {
+                    this.rebuild_tree(cx);
+                    cx.notify();
+                }
+            });
+        });
+    }
+
     fn rebuild_tree(&mut self, cx: &mut Context<Self>) {
-        let (catalog, attached_files) = {
+        self.tree_dirty = false;
+        let (items, meta, order) = {
             let state = self.state.read(cx);
-            (state.catalog.clone(), state.attached_files.clone())
+            let (items, meta) = build_tree_items(
+                &state.catalog,
+                &state.attached_files,
+                &self.recents,
+                &self.models,
+                self.s3_browse.as_ref(),
+            );
+            let order: Vec<i64> = state.attached_files.iter().map(|file| file.id).collect();
+            (items, meta, order)
         };
-        let (items, meta) = build_tree_items(
-            &catalog,
-            &attached_files,
-            &self.recents,
-            &self.models,
-            self.s3_browse.as_ref(),
-        );
         self.column_pick.retain(|table, name| {
             meta.values()
                 .filter_map(|meta| meta.column.as_ref())
                 .any(|column| column.table == *table && column.name == name)
         });
-        let items = filter_tree(items, &self.search.read(cx).value());
+        self.unfiltered_items = items;
         self.node_meta = Rc::new(meta);
-        let order: Vec<i64> = attached_files.iter().map(|file| file.id).collect();
         self.file_selection.retain(&order);
         self.tree_language = crate::i18n::current();
+        self.apply_tree_filter(cx);
+    }
+
+    fn apply_tree_filter(&mut self, cx: &mut Context<Self>) {
+        let query = self.search.read(cx).value();
+        let items = filter_tree(self.unfiltered_items.clone(), &query);
         self.tree_state.update(cx, |state, cx| {
             state.set_items(items, cx);
         });
@@ -475,12 +559,12 @@ impl Sidebar {
     fn render_history_item(
         &self,
         entry: &HistoryEntry,
+        today: &str,
         is_last: bool,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let first_line = entry.sql.lines().next().unwrap_or("").trim().to_string();
-        let today = chrono::Local::now().format("%Y-%m-%d").to_string();
-        let time = history_time(&entry.started_at, &today);
+        let time = history_time(&entry.started_at, today);
         let duration = crate::workspace::state::format_duration(entry.duration_ms);
         let rows = entry
             .row_count
@@ -579,6 +663,7 @@ impl Sidebar {
                 .collect(),
         );
         let ticked = Rc::new(self.column_pick.clone());
+        let refreshing_schema = self.refreshing_schema;
         let no_match = !self.search.read(cx).value().trim().is_empty()
             && self.tree_state.read(cx).entry(0).is_none();
         let menu = RowMenu {
@@ -947,6 +1032,8 @@ impl Sidebar {
                                                     .xsmall()
                                                     .icon(IconName::RotateCw)
                                                     .tooltip(tr("sidebar.refresh_schema"))
+                                                    .loading(refreshing_schema)
+                                                    .disabled(refreshing_schema)
                                                     .on_click(move |event, window, cx| {
                                                         if let Some(sidebar) = sidebar.upgrade() {
                                                             sidebar.update(cx, |this, cx| {
@@ -1509,6 +1596,9 @@ impl Render for Sidebar {
             self.search.update(cx, |input, cx| {
                 input.set_placeholder(tr("sidebar.search.placeholder"), window, cx);
             });
+            self.community_name.update(cx, |input, cx| {
+                input.set_placeholder(tr("sidebar.extensions.community_placeholder"), window, cx);
+            });
             self.rebuild_tree(cx);
         }
         // An `Rc` handle: the list is read while `cx` is borrowed mutably for
@@ -1570,12 +1660,13 @@ impl Sidebar {
                             )
                             .into_any_element()
                     } else {
+                        let today = chrono::Local::now().format("%Y-%m-%d").to_string();
                         v_flex()
                             .id("history-list")
                             .size_full()
                             .overflow_y_scroll()
                             .children(history.iter().enumerate().map(|(ix, entry)| {
-                                self.render_history_item(entry, ix + 1 == history.len(), cx)
+                                self.render_history_item(entry, &today, ix + 1 == history.len(), cx)
                             }))
                             .into_any_element()
                     }

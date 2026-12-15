@@ -18,6 +18,7 @@
 //! loses nothing but the time to run the cells again.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde_json::{json, Value};
 
@@ -26,8 +27,16 @@ use crate::context::catalog::lineage;
 
 /// The most the cache holds before the oldest results go.
 const MAX_CACHE_BYTES: u64 = 512 * 1024 * 1024;
+/// Run a full directory-tree eviction check after this many bytes written
+/// or this many stores since the last check, so single-cell runs do not
+/// re-stat the whole cache on every write.
+const EVICT_BYTE_THRESHOLD: u64 = 32 * 1024 * 1024;
+const EVICT_STORE_INTERVAL: u64 = 32;
 /// The format of a result's JSON file.
 const VERSION: u32 = 1;
+
+static BYTES_SINCE_EVICT: AtomicU64 = AtomicU64::new(0);
+static STORES_SINCE_EVICT: AtomicU64 = AtomicU64::new(0);
 
 /// The cache's folder: `<app cache>/notebook-results`.
 #[cfg(not(test))]
@@ -62,8 +71,14 @@ fn stem(root: &Path, notebook: &Path, sql: &str) -> Option<PathBuf> {
 /// Keep `result`, which `sql` returned in the notebook at `notebook`.
 pub(crate) fn store(notebook: &Path, sql: &str, result: &QueryResult) -> Result<(), String> {
     let root = root().ok_or("no cache folder")?;
-    store_in(&root, notebook, sql, result)?;
-    evict(&root, MAX_CACHE_BYTES);
+    let written = store_in(&root, notebook, sql, result)?;
+    let bytes = BYTES_SINCE_EVICT.fetch_add(written, Ordering::Relaxed) + written;
+    let stores = STORES_SINCE_EVICT.fetch_add(1, Ordering::Relaxed) + 1;
+    if bytes >= EVICT_BYTE_THRESHOLD || stores >= EVICT_STORE_INTERVAL {
+        BYTES_SINCE_EVICT.store(0, Ordering::Relaxed);
+        STORES_SINCE_EVICT.store(0, Ordering::Relaxed);
+        evict(&root, MAX_CACHE_BYTES);
+    }
     Ok(())
 }
 
@@ -92,7 +107,7 @@ fn kind_of(name: &str) -> ColumnKind {
     }
 }
 
-fn store_in(root: &Path, notebook: &Path, sql: &str, result: &QueryResult) -> Result<(), String> {
+fn store_in(root: &Path, notebook: &Path, sql: &str, result: &QueryResult) -> Result<u64, String> {
     let stem = stem(root, notebook, sql).ok_or("its SQL may hold credentials")?;
     let dir = stem.parent().unwrap_or(root);
     std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
@@ -100,6 +115,7 @@ fn store_in(root: &Path, notebook: &Path, sql: &str, result: &QueryResult) -> Re
     let partial = stem.with_extension("parquet.partial");
     crate::compute::query::save_text_parquet(&partial, result).map_err(|e| e.to_string())?;
     std::fs::rename(&partial, &parquet).map_err(|e| format!("{}: {e}", parquet.display()))?;
+    let parquet_bytes = std::fs::metadata(&parquet).map(|m| m.len()).unwrap_or(0);
     let meta = json!({
         "version": VERSION,
         "columns": result
@@ -112,9 +128,11 @@ fn store_in(root: &Path, notebook: &Path, sql: &str, result: &QueryResult) -> Re
         "elapsed_ms": result.elapsed_ms as u64,
         "saved_at": lineage::now(),
     });
+    let json_text = meta.to_string();
+    let json_bytes = json_text.len() as u64;
     let json_path = stem.with_extension("json");
-    std::fs::write(&json_path, meta.to_string())
-        .map_err(|e| format!("{}: {e}", json_path.display()))
+    std::fs::write(&json_path, json_text).map_err(|e| format!("{}: {e}", json_path.display()))?;
+    Ok(parquet_bytes + json_bytes)
 }
 
 fn load_in(root: &Path, notebook: &Path, sql: &str) -> Option<QueryResult> {

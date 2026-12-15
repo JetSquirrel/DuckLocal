@@ -18,12 +18,14 @@
 //! This module keeps no store of its own: it is shared, below every layer.
 
 use std::collections::HashMap;
-use std::sync::{LazyLock, RwLock};
+use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::LazyLock;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[repr(u8)]
 pub enum Language {
-    Zh,
-    En,
+    Zh = 0,
+    En = 1,
 }
 
 impl Language {
@@ -43,7 +45,7 @@ impl Language {
     }
 }
 
-static CURRENT: RwLock<Language> = RwLock::new(Language::Zh);
+static CURRENT: AtomicU8 = AtomicU8::new(Language::Zh as u8);
 
 /// What joins the parts of a list in running text: `, ` in English, the
 /// full-width `，` in Chinese. The interface writes lists as text, never
@@ -79,46 +81,68 @@ pub fn join_all<S: AsRef<str>>(parts: &[S]) -> Option<String> {
 }
 
 pub fn current() -> Language {
-    *CURRENT.read().unwrap_or_else(|e| e.into_inner())
+    match CURRENT.load(Ordering::Relaxed) {
+        1 => Language::En,
+        _ => Language::Zh,
+    }
 }
 
 pub fn set_current(lang: Language) {
-    *CURRENT.write().unwrap_or_else(|e| e.into_inner()) = lang;
+    CURRENT.store(lang as u8, Ordering::Relaxed);
 }
 
 /// Best-effort system locale detection: LC_ALL / LANG containing "zh"
 /// (`zh_CN.UTF-8`, `zh-Hans`, …) means Chinese, anything else English.
+/// On Windows, when neither variable is set, falls back to the user's UI
+/// language via `GetUserDefaultUILanguage`.
 pub fn detect_system_language() -> Language {
-    let locale = std::env::var("LC_ALL")
+    if let Some(locale) = std::env::var("LC_ALL")
         .ok()
         .filter(|value| !value.is_empty())
-        .or_else(|| std::env::var("LANG").ok())
-        .unwrap_or_default()
-        .to_lowercase();
-    if locale.contains("zh") {
-        Language::Zh
-    } else {
-        Language::En
+        .or_else(|| std::env::var("LANG").ok().filter(|value| !value.is_empty()))
+    {
+        return if locale.to_lowercase().contains("zh") {
+            Language::Zh
+        } else {
+            Language::En
+        };
     }
+    #[cfg(windows)]
+    {
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GetUserDefaultUILanguage() -> u16;
+        }
+        // Primary language identifier (low 10 bits); 0x04 is LANG_CHINESE.
+        let lang_id = unsafe { GetUserDefaultUILanguage() };
+        if (lang_id & 0x3ff) == 0x04 {
+            return Language::Zh;
+        }
+    }
+    Language::En
 }
 
-static ZH: LazyLock<HashMap<&'static str, &'static str>> =
-    LazyLock::new(|| STRINGS.iter().map(|(key, zh, _)| (*key, *zh)).collect());
-static EN: LazyLock<HashMap<&'static str, &'static str>> =
-    LazyLock::new(|| STRINGS.iter().map(|(key, _, en)| (*key, *en)).collect());
+static TABLE: LazyLock<HashMap<&'static str, (&'static str, &'static str)>> = LazyLock::new(|| {
+    STRINGS
+        .iter()
+        .map(|&(key, zh, en)| (key, (zh, en)))
+        .collect()
+});
 
-/// Translate `key` in the current language, falling back to the zh value,
-/// then to the key itself. Never panics on a missing key.
+/// Translate `key` in the current language, falling back to the key itself.
+/// Never panics on a missing key.
 pub fn tr(key: &'static str) -> &'static str {
     translate(current(), key)
 }
 
 fn translate(lang: Language, key: &'static str) -> &'static str {
-    let map = match lang {
-        Language::Zh => &*ZH,
-        Language::En => &*EN,
-    };
-    map.get(key).or_else(|| ZH.get(key)).copied().unwrap_or(key)
+    TABLE
+        .get(key)
+        .map(|&(zh, en)| match lang {
+            Language::Zh => zh,
+            Language::En => en,
+        })
+        .unwrap_or(key)
 }
 
 /// Translate `key` and substitute sequential `{}` placeholders with `args`
@@ -134,7 +158,8 @@ pub fn trf_in(lang: Language, key: &'static str, args: &[&str]) -> String {
 }
 
 fn format_template(template: &str, args: &[&str]) -> String {
-    let mut out = String::with_capacity(template.len());
+    let extra: usize = args.iter().map(|arg| arg.len()).sum();
+    let mut out = String::with_capacity(template.len() + extra);
     let mut rest = template;
     for arg in args {
         match rest.split_once("{}") {

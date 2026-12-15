@@ -128,7 +128,10 @@ thread_local! {
 
 /// An empty, absolutely placed canvas over its parent that notes the parent's
 /// bounds for the guide. The parent must be `relative`.
-pub fn anchor(target: Target) -> impl IntoElement {
+pub fn anchor(target: Target) -> AnyElement {
+    if !OPEN.load(Ordering::Relaxed) {
+        return Empty.into_any_element();
+    }
     canvas(
         move |bounds, _, _| {
             if OPEN.load(Ordering::Relaxed) {
@@ -141,6 +144,7 @@ pub fn anchor(target: Target) -> impl IntoElement {
     .top_0()
     .left_0()
     .size_full()
+    .into_any_element()
 }
 
 /// Whether to open the guide at this launch: never finished or skipped, and

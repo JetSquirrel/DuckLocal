@@ -12,6 +12,7 @@ use std::path::PathBuf;
 /// filter value each; `spec::chosen` refuses what may not repeat.
 const REPEATABLE: &[&str] = &[
     "--allow-read",
+    "--cell",
     "--metric",
     "--by",
     "--where",
@@ -233,6 +234,10 @@ mod tests {
             name: "--database",
             takes_value: true,
         },
+        FlagSpec {
+            name: "--cell",
+            takes_value: true,
+        },
     ];
 
     #[test]
@@ -242,5 +247,23 @@ mod tests {
         assert_eq!(closest_flag("--databse", SPEC), Some("--database"));
         assert_eq!(closest_flag("--lmiit", SPEC), Some("--limit"));
         assert_eq!(closest_flag("--everything", SPEC), None);
+    }
+
+    #[test]
+    fn repeatable_cell_flag_may_be_given_multiple_times() {
+        let args: Vec<OsString> = ["--cell", "1", "--cell", "2"]
+            .into_iter()
+            .map(OsString::from)
+            .collect();
+        let parsed = parse_args("notebook run", &args, SPEC, &[]).unwrap();
+        assert_eq!(parsed.len(), 2);
+        assert!(matches!(&parsed[0], Arg::Flag("--cell", Some(v)) if v == "1"));
+        assert!(matches!(&parsed[1], Arg::Flag("--cell", Some(v)) if v == "2"));
+
+        let dup: Vec<OsString> = ["--limit", "1", "--limit", "2"]
+            .into_iter()
+            .map(OsString::from)
+            .collect();
+        assert!(parse_args("notebook run", &dup, SPEC, &[]).is_err());
     }
 }

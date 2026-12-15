@@ -22,3 +22,4 @@ pub(crate) mod setup;
 pub(crate) mod spec;
 pub(crate) mod state;
 pub(crate) mod ui;
+pub mod update;

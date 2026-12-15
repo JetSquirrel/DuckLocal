@@ -13,8 +13,7 @@ use duckdb::{Connection, OptionalExt};
 
 use crate::i18n::trf;
 
-static CONNECTION: LazyLock<Arc<Mutex<Option<Connection>>>> =
-    LazyLock::new(|| Arc::new(Mutex::new(None)));
+static CONNECTION: LazyLock<Mutex<Option<Connection>>> = LazyLock::new(|| Mutex::new(None));
 
 /// The window connection's interrupt handle, kept apart from [`CONNECTION`]:
 /// a running query holds that lock for as long as it runs, so a Stop button
@@ -59,14 +58,16 @@ pub fn open_file(path: &str) -> Result<()> {
             std::fs::create_dir_all(parent)?;
         }
     }
-    let connection = open_without_a_second_instance(&expanded).map_err(|e| {
+    let mut guard = lock()?;
+    let connection = open_without_a_second_instance(guard.as_ref(), &expanded).map_err(|e| {
         anyhow!(crate::storage::duckdb_file::explain_error(
             &expanded,
             e,
             crate::i18n::current()
         ))
     })?;
-    replace(Some(connection))
+    replace_locked(&mut guard, Some(connection));
+    Ok(())
 }
 
 /// Open `path` without a second DuckDB instance on a file our own database
@@ -78,9 +79,8 @@ pub fn open_file(path: &str) -> Result<()> {
 /// open, and that is worse: file locks there belong to the process, so
 /// dropping the old instance afterwards released the lock the new one relied
 /// on, and a read-write attachment could be checkpointed by both.
-fn open_without_a_second_instance(path: &str) -> Result<Connection> {
-    let guard = lock()?;
-    let Some(conn) = guard.as_ref() else {
+fn open_without_a_second_instance(current: Option<&Connection>, path: &str) -> Result<Connection> {
+    let Some(conn) = current else {
         return Ok(Connection::open_with_flags(
             path,
             crate::storage::duckdb_file::config()?,
@@ -227,18 +227,24 @@ pub(crate) fn preload_extensions(conn: &Connection) {
     let _ = conn.execute_batch("LOAD icu");
 }
 
-/// Put the process on `connection`, releasing whatever it was on.
-fn replace(connection: Option<Connection>) -> Result<()> {
+/// Swap `connection` into an already-locked `CONNECTION` slot, releasing
+/// whatever it held.
+fn replace_locked(guard: &mut Option<Connection>, connection: Option<Connection>) {
     crate::compute::overview_cache::data_changed();
     if let Some(conn) = &connection {
         preload_extensions(conn);
     }
     let handle = connection.as_ref().map(Connection::interrupt_handle);
-    let mut guard = lock()?;
     *guard = connection;
     if let Ok(mut interrupt) = INTERRUPT.lock() {
         *interrupt = handle;
     }
+}
+
+/// Put the process on `connection`, releasing whatever it was on.
+fn replace(connection: Option<Connection>) -> Result<()> {
+    let mut guard = lock()?;
+    replace_locked(&mut guard, connection);
     Ok(())
 }
 
@@ -346,15 +352,18 @@ pub fn attach_data_file_of(conn: &Connection, path: &str) -> Result<Vec<(Option<
             return Err(anyhow!(trf("error.file_not_found", &[&expanded])));
         }
         let stem = view_name_for(&expanded)?;
+        let mut workbook = crate::compute::excel::OpenedWorkbook::open(&expanded)?;
+        let mut taken = relation_names_of(conn).unwrap_or_default();
         let mut created = Vec::new();
-        for (ix, sheet) in crate::compute::excel::sheets(&expanded)?.iter().enumerate() {
+        for (ix, sheet) in workbook.sheet_names().iter().enumerate() {
             let base = if ix == 0 {
                 stem.clone()
             } else {
                 format!("{stem}_{sheet}")
             };
-            let name = available_view_name_of(conn, &base);
-            if crate::compute::excel::attach_sheet(conn, &expanded, sheet, &name)? {
+            let name = next_available_name(&taken, &base);
+            if workbook.attach_sheet(conn, sheet, &name)? {
+                taken.insert(name.to_lowercase());
                 created.push((Some(sheet.clone()), name));
             }
         }
@@ -540,14 +549,16 @@ pub fn attach_excel_sheet_as_of(
     if !std::path::Path::new(&expanded).exists() {
         return Err(anyhow!(trf("error.file_not_found", &[&expanded])));
     }
+    let mut workbook = crate::compute::excel::OpenedWorkbook::open(&expanded)?;
     let sheet = match sheet {
         Some(sheet) => sheet.to_string(),
-        None => crate::compute::excel::sheets(&expanded)?
+        None => workbook
+            .sheet_names()
             .into_iter()
             .next()
             .ok_or_else(|| anyhow!(trf("error.excel_empty", &[&expanded])))?,
     };
-    crate::compute::excel::attach_sheet(conn, &expanded, &sheet, view_name)?;
+    workbook.attach_sheet(conn, &sheet, view_name)?;
     Ok(())
 }
 
@@ -572,11 +583,8 @@ pub fn view_name_for(path: &str) -> Result<String> {
         .ok_or_else(|| anyhow!(trf("error.view_name_derivation", &[&expanded])))
 }
 
-/// `stem`, or `stem_2`, `stem_3`… when the connection already has a relation by
-/// that name. Two directories can hold files with the same stem, and the second
-/// one must not silently replace the first.
-pub fn available_view_name_of(conn: &Connection, stem: &str) -> String {
-    let taken = relation_names_of(conn).unwrap_or_default();
+/// Pick `stem`, or `stem_2`, `stem_3`… not present in `taken` (lowercased).
+pub(crate) fn next_available_name(taken: &HashSet<String>, stem: &str) -> String {
     if !taken.contains(&stem.to_lowercase()) {
         return stem.to_string();
     }
@@ -586,11 +594,19 @@ pub fn available_view_name_of(conn: &Connection, stem: &str) -> String {
         .unwrap_or_else(|| stem.to_string())
 }
 
+/// `stem`, or `stem_2`, `stem_3`… when the connection already has a relation by
+/// that name. Two directories can hold files with the same stem, and the second
+/// one must not silently replace the first.
+pub fn available_view_name_of(conn: &Connection, stem: &str) -> String {
+    let taken = relation_names_of(conn).unwrap_or_default();
+    next_available_name(&taken, stem)
+}
+
 /// Lower-cased names of every table and view in the current database. DuckDB
 /// resolves identifiers case-insensitively and keeps both in one namespace, so
 /// a view cannot take a table's name either — and the views it reports as
 /// `system` or under a catalog schema are not the user's to collide with.
-fn relation_names_of(conn: &Connection) -> Result<HashSet<String>> {
+pub(crate) fn relation_names_of(conn: &Connection) -> Result<HashSet<String>> {
     let mut names = HashSet::new();
     for (function, column) in [
         ("duckdb_tables()", "table_name"),

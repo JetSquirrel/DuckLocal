@@ -25,8 +25,30 @@ impl FileStamp {
     /// Stamp one file. A missing or unreadable file stamps as `len` zero and
     /// no mtime, so it appearing later is a change like any other.
     pub fn capture(path: &Path) -> Self {
+        Self::refresh(path, None)
+    }
+
+    /// Stamp one file, reusing `prev`'s content digest when its size and
+    /// modification time are unchanged so polling does not re-read idle files.
+    pub fn refresh(path: &Path, prev: Option<&Self>) -> Self {
         use sha2::{Digest, Sha256};
         let meta = std::fs::metadata(path).ok();
+        let len = meta.as_ref().map_or(0, |d| d.len());
+        let modified = meta.as_ref().and_then(|d| d.modified().ok());
+        if let (Some(prev), Some(mtime)) = (prev, modified) {
+            if prev.path == path
+                && prev.len == len
+                && prev.modified == Some(mtime)
+                && prev.digest.is_some()
+            {
+                return Self {
+                    path: path.to_path_buf(),
+                    len,
+                    modified,
+                    digest: prev.digest,
+                };
+            }
+        }
         let file = meta
             .as_ref()
             .filter(|m| m.is_file())
@@ -39,8 +61,8 @@ impl FileStamp {
         Self {
             path: path.to_path_buf(),
             digest,
-            len: meta.as_ref().map_or(0, |d| d.len()),
-            modified: meta.and_then(|d| d.modified().ok()),
+            len,
+            modified,
         }
     }
 }
@@ -127,6 +149,15 @@ mod tests {
         let after = FileStamp::capture(&path);
         assert_eq!(after.modified, before.modified);
         assert_ne!(before, after);
+
+        // `refresh` takes the (len, modified) fast-path without re-reading the file.
+        let cached = FileStamp::refresh(&path, Some(&before));
+        assert_eq!(cached, before);
+
+        // Once metadata changes, `refresh` re-hashes and detects the edit.
+        dir.write("q.dash", "xyzw");
+        let changed = FileStamp::refresh(&path, Some(&before));
+        assert_ne!(changed, before);
     }
 
     #[test]

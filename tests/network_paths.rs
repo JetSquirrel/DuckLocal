@@ -25,7 +25,7 @@ const NETWORK_APIS: &[&str] = &[
 /// `(file, API)`, each one a row of `docs/network-and-privacy.md`.
 const KNOWN: &[(&str, &str)] = &[
     // The update check.
-    ("src/workspace/ui/update.rs", "ureq::"),
+    ("src/workspace/update.rs", "ureq::"),
     // Map base tiles.
     ("src/workspace/ui/tiles.rs", "ureq::"),
     // S3 browsing, and the httpfs download that enabling S3 starts.
@@ -156,7 +156,7 @@ fn the_page_names_what_the_code_reaches() {
         );
     }
     let code = |file: &str| std::fs::read_to_string(root().join(file)).unwrap();
-    assert!(code("src/workspace/ui/update.rs").contains("dl.ducklocal.app"));
+    assert!(code("src/workspace/update.rs").contains("dl.ducklocal.app"));
     assert!(code("src/workspace/ui/tiles.rs").contains("tile.openstreetmap.org"));
 }
 

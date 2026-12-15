@@ -13,7 +13,24 @@ use crate::compute::query::{is_numeric_arrow, plain_text, CliResult};
 
 /// The whole page for `result`, which `sql` produced.
 pub fn format_html(result: &CliResult, sql: &str) -> String {
-    let mut body = String::from("<h1>Query result</h1><div class=\"meta\">");
+    let estimate = STYLE.len()
+        + SCRIPT.len()
+        + 1024
+        + result
+            .rows
+            .len()
+            .saturating_mul(result.columns.len().max(1))
+            .saturating_mul(16);
+    let mut out = String::with_capacity(estimate);
+    let _ = write!(
+        out,
+        "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">\
+         <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\
+         <meta name=\"generator\" content=\"DuckLocal {}\">\
+         <title>Query result</title><style>{STYLE}</style></head><body>\
+         <h1>Query result</h1><div class=\"meta\">",
+        env!("CARGO_PKG_VERSION")
+    );
     let rows = match (result.truncated, result.total_rows_exact) {
         (false, _) => count(result.row_count, "row"),
         (true, true) => format!(
@@ -32,21 +49,20 @@ pub fn format_html(result: &CliResult, sql: &str) -> String {
         count(result.columns.len(), "column"),
         format!("{} ms", result.elapsed_ms),
     ] {
-        let _ = write!(body, "<span>{}</span>", escape(&fact));
+        out.push_str("<span>");
+        write_escaped(&mut out, &fact);
+        out.push_str("</span>");
     }
-    body.push_str("</div>");
-    let _ = write!(
-        body,
-        "<details><summary>SQL</summary><pre>{}</pre></details>",
-        escape(sql.trim())
-    );
+    out.push_str("</div><details><summary>SQL</summary><pre>");
+    write_escaped(&mut out, sql.trim());
+    out.push_str("</pre></details>");
 
     if result.columns.is_empty() {
-        body.push_str("<p class=\"note\">No columns were returned.</p>");
-        return page(&body);
+        out.push_str("<p class=\"note\">No columns were returned.</p></body></html>");
+        return out;
     }
 
-    body.push_str(
+    out.push_str(
         "<input id=\"filter\" type=\"search\" placeholder=\"Filter rows\" \
          aria-label=\"Filter rows\"><span id=\"shown\" class=\"note\"></span>\
          <div class=\"scroll\"><table><thead><tr>",
@@ -57,38 +73,36 @@ pub fn format_html(result: &CliResult, sql: &str) -> String {
         .map(|c| is_numeric_arrow(&c.arrow_type))
         .collect();
     for (ix, column) in result.columns.iter().enumerate() {
-        let class = if numeric[ix] { " class=\"num\"" } else { "" };
-        let _ = write!(
-            body,
-            "<th{class} aria-sort=\"none\"><button type=\"button\">{}<small>{}</small></button></th>",
-            escape(&column.name),
-            escape(&column.arrow_type)
-        );
-    }
-    body.push_str("</tr></thead><tbody>");
-    for row in &result.rows {
-        body.push_str("<tr>");
-        for (ix, cell) in row.iter().enumerate() {
-            let mut classes = Vec::new();
-            if numeric.get(ix).copied().unwrap_or(false) {
-                classes.push("num");
-            }
-            if cell.is_null() {
-                classes.push("null");
-            }
-            if classes.is_empty() {
-                body.push_str("<td>");
-            } else {
-                let _ = write!(body, "<td class=\"{}\">", classes.join(" "));
-            }
-            body.push_str(&escape(&plain_text(cell)));
-            body.push_str("</td>");
+        if numeric[ix] {
+            out.push_str("<th class=\"num\" aria-sort=\"none\"><button type=\"button\">");
+        } else {
+            out.push_str("<th aria-sort=\"none\"><button type=\"button\">");
         }
-        body.push_str("</tr>");
+        write_escaped(&mut out, &column.name);
+        out.push_str("<small>");
+        write_escaped(&mut out, &column.arrow_type);
+        out.push_str("</small></button></th>");
     }
-    body.push_str("</tbody></table></div>");
+    out.push_str("</tr></thead><tbody>");
+    for row in &result.rows {
+        out.push_str("<tr>");
+        for (ix, cell) in row.iter().enumerate() {
+            let is_num = numeric.get(ix).copied().unwrap_or(false);
+            let is_null = cell.is_null();
+            out.push_str(match (is_num, is_null) {
+                (false, false) => "<td>",
+                (true, false) => "<td class=\"num\">",
+                (false, true) => "<td class=\"null\">",
+                (true, true) => "<td class=\"num null\">",
+            });
+            write_escaped(&mut out, &plain_text(cell));
+            out.push_str("</td>");
+        }
+        out.push_str("</tr>");
+    }
+    out.push_str("</tbody></table></div>");
     if result.rows.is_empty() {
-        body.push_str("<p class=\"note\">0 rows.</p>");
+        out.push_str("<p class=\"note\">0 rows.</p>");
     }
     if result.truncated {
         let at_least = if result.total_rows_exact {
@@ -97,41 +111,41 @@ pub fn format_html(result: &CliResult, sql: &str) -> String {
             "at least "
         };
         let _ = write!(
-            body,
+            out,
             "<p class=\"note warn\">Truncated at {} of {at_least}{} rows, so this is not \
              the whole answer.</p>",
             group_digits(result.row_count),
             group_digits(result.total_rows)
         );
     }
-    body.push_str("<script>");
-    body.push_str(SCRIPT);
-    body.push_str("</script>");
-    page(&body)
+    out.push_str("<script>");
+    out.push_str(SCRIPT);
+    out.push_str("</script></body></html>");
+    out
 }
 
-fn page(body: &str) -> String {
-    format!(
-        "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">\
-         <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\
-         <meta name=\"generator\" content=\"DuckLocal {}\">\
-         <title>Query result</title><style>{STYLE}</style></head><body>{body}</body></html>",
-        env!("CARGO_PKG_VERSION")
-    )
+/// Write `text` escaped for an HTML element or double-quoted attribute into `out`.
+fn write_escaped(out: &mut String, text: &str) {
+    let mut last = 0;
+    for (ix, byte) in text.bytes().enumerate() {
+        let replacement = match byte {
+            b'&' => "&amp;",
+            b'<' => "&lt;",
+            b'>' => "&gt;",
+            b'"' => "&quot;",
+            _ => continue,
+        };
+        out.push_str(&text[last..ix]);
+        out.push_str(replacement);
+        last = ix + 1;
+    }
+    out.push_str(&text[last..]);
 }
 
 /// Text for an element or a double-quoted attribute.
 pub(crate) fn escape(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
-    for ch in text.chars() {
-        match ch {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            '"' => out.push_str("&quot;"),
-            _ => out.push(ch),
-        }
-    }
+    write_escaped(&mut out, text);
     out
 }
 

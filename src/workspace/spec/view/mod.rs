@@ -33,6 +33,23 @@
 //! a dirty dot, and an external change to the file is a conflict banner
 //! rather than a silent overwrite; with a clean buffer it just reloads.
 
+mod chart;
+mod presence;
+mod review;
+mod table;
+
+pub(crate) use chart::{standalone_plot, standalone_plot_height};
+pub(crate) use table::{completion_response, is_spec_completion_trigger, SpecCompletionProvider};
+
+#[cfg(test)]
+use chart::CARD_VALUE_MIN;
+use chart::{
+    card_value_size, chart_element, empty_chart, info_mark, render_card, render_text, CARD_INSET,
+    CARD_PADDING, CARD_VALUE_MAX, PIE_RADIUS,
+};
+use review::Review;
+use table::SpecTableDelegate;
+
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -40,66 +57,43 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Instant;
 
-use super::presence::{self, Presence};
-use super::proposal::{self, ApplyError, Change, DiffLine, Proposal, Verdict};
+use super::format::short_text;
+use super::presence::Presence;
+use super::proposal::{self, Proposal};
+use super::wheel::WheelLatch;
 use gpui_kit::assets::IconName as AssetIcon;
 use gpui_kit::base::{
     InteractiveElementExt as _, ResizeHandleContext, ResizeHandleState, ScrollBounce,
 };
 use gpui_kit::component::alert::Alert;
 use gpui_kit::component::button::{Button, ButtonVariants};
-use gpui_kit::component::chart::AreaChart;
-use gpui_kit::component::input::{
-    CompletionProvider, Editor, EditorState, Input, InputEvent, InputState, Rope, RopeExt, TabSize,
-};
-use gpui_kit::component::label::Label;
-use gpui_kit::component::menu::{DropdownMenu, PopupMenu, PopupMenuItem};
-use gpui_kit::component::notification::Notification;
+use gpui_kit::component::input::{Editor, EditorState, Input, InputEvent, InputState, TabSize};
+use gpui_kit::component::menu::DropdownMenu;
 use gpui_kit::component::popover::Popover;
 use gpui_kit::component::resizable::{resizable_panel, resize_handle_appearance, v_resizable};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::spinner::Spinner;
-use gpui_kit::component::table::{
-    Column, ColumnSort, DataTable, TableDelegate, TableEvent, TableState,
-};
-use gpui_kit::component::{
-    h_flex, v_flex, ActiveTheme, Disableable, Icon, IconName, Sizable, StyledExt, WindowExt,
-};
+use gpui_kit::component::table::{DataTable, TableEvent, TableState};
+use gpui_kit::component::{h_flex, v_flex, ActiveTheme, Icon, IconName, Sizable};
 use gpui_kit::prelude::FluentBuilder;
-
-use super::wheel::WheelLatch;
 use gpui_kit::*;
 
-use lsp_types::{
-    CompletionContext, CompletionItem, CompletionItemKind, CompletionResponse, CompletionTextEdit,
-    TextEdit,
-};
-
-use super::format::{full_text, short_text, NumberFormat};
-use crate::compute::query::{ColumnKind, QueryOutcome, QueryResult};
+use crate::compute::query::{QueryOutcome, QueryResult};
 use crate::i18n::{tr, trf};
 use crate::workspace::spec::comment_card::CommentCard;
 use crate::workspace::spec::comments::{self, Author, Comments};
-use crate::workspace::spec::complete::{self, CompletionKind};
 use crate::workspace::spec::filter::Pick;
 use crate::workspace::spec::model::{self, Spec};
-use crate::workspace::spec::plot::{heat_key, x_label_count, GroupedBars, Heatmap, SeriesPlot};
+use crate::workspace::spec::plot::{heat_key, GroupedBars};
 use crate::workspace::spec::prepare::{
-    keep_series_colors, keep_series_order, prepare, sort_series_by_name, Mood, PlotPoint,
-    PreparedPlot,
+    keep_series_colors, keep_series_order, prepare, sort_series_by_name, PreparedPlot,
 };
 use crate::workspace::spec::watch::{Debounce, FileStamp, POLL_INTERVAL};
 use crate::workspace::ui::chart::{legend_row, map_notes, picking_legend_row, pie_parts, PieLook};
-use crate::workspace::ui::completion::starts_with_ignore_case;
-use crate::workspace::ui::geo::GeoPlot;
-use crate::workspace::ui::results::{fit_column_width, sorted_rows};
 
 /// The plot panels' default and drag bounds, in the spirit of the workspace's
 /// own results split.
 const PLOT_DEFAULT: f32 = 300.;
-/// A pie ring's outer radius, as a share of its box's shorter side: room
-/// left for the slice that lifts on hover.
-const PIE_RADIUS: f32 = 0.44;
 const PLOT_MIN: f32 = 160.;
 const PLOT_MAX: f32 = 800.;
 /// A row of nothing but cards holds one number each: it starts short.
@@ -128,9 +122,6 @@ const PAGE_GAP: f32 = 4.;
 const EMBEDDED_MIN_HEIGHT: f32 = 160.;
 /// A plot card's corner radius: a tool's panel, not a page's tile.
 const PANEL_RADIUS: f32 = 4.;
-
-/// What a sortable header's arrow takes beside the column name.
-const SORT_ICON_WIDTH: f32 = 20.;
 
 /// A table plot's chrome around its rows — title, header row, padding — and
 /// one row's height, for sizing a row of tables to its content.
@@ -200,6 +191,8 @@ pub struct Dashboard {
     outcomes: Outcomes,
     /// A pick changed while a run was in flight: run again when it lands.
     refilter_pending: bool,
+    /// A reload was requested while a run was in flight: run again when it lands.
+    reload_pending: bool,
     /// The picks the plots on screen were drawn with, to tell which queries
     /// a new pick will re-run.
     ran_picks: HashMap<String, Pick>,
@@ -284,17 +277,6 @@ pub struct Dashboard {
     review: Option<Review>,
 }
 
-/// What the review view shows.
-struct Review {
-    id: String,
-    diff: Vec<DiffLine>,
-    /// `None` while the checks run. Run by the window on what it will apply,
-    /// not taken from the proposal.
-    verdict: Option<Verdict>,
-    /// Why the last Apply or Reject did not go through.
-    notice: Option<String>,
-}
-
 /// What a dashboard asks of the workspace around it.
 pub enum DashboardEvent {
     /// Open this SQL in a new query tab, under this title.
@@ -370,6 +352,7 @@ impl Dashboard {
             picks: HashMap::new(),
             outcomes: HashMap::new(),
             refilter_pending: false,
+            reload_pending: false,
             ran_picks: HashMap::new(),
             typed: HashMap::new(),
             ran_typed: HashMap::new(),
@@ -488,141 +471,6 @@ impl Dashboard {
         })
     }
 
-    /// Read the proposal beside the spec. Only a pending one concerns the
-    /// window; closing the review when the one on screen has gone is what
-    /// stops a click landing on something the person was not looking at.
-    fn load_proposal(&mut self) {
-        match proposal::load(&self.path) {
-            Ok(found) => {
-                self.proposal = found.filter(Proposal::is_pending);
-                self.proposal_error = None;
-            }
-            Err(error) => {
-                self.proposal = None;
-                self.proposal_error = Some(error);
-            }
-        }
-        self.proposal_stale = self
-            .proposal
-            .as_ref()
-            .is_some_and(|proposal| proposal.is_stale(&self.path));
-        let current = self.proposal.as_ref().map(|proposal| proposal.id.as_str());
-        if self
-            .review
-            .as_ref()
-            .is_some_and(|review| Some(review.id.as_str()) != current)
-        {
-            self.review = None;
-        }
-    }
-
-    /// Show the proposal in place of the plots, and only now run its checks:
-    /// they run the proposed SQL, which should wait for someone to ask.
-    pub fn open_review(&mut self, cx: &mut Context<Self>) {
-        let Some(proposal) = self.proposal.clone() else {
-            return;
-        };
-        let current = std::fs::read_to_string(&self.path).unwrap_or_default();
-        self.review = Some(Review {
-            id: proposal.id.clone(),
-            diff: proposal::diff(&current, &proposal.proposed),
-            verdict: None,
-            notice: None,
-        });
-        cx.notify();
-        let path = self.path.clone();
-        cx.spawn(async move |this, cx| {
-            let id = proposal.id.clone();
-            let verdict = smol::unblock(move || proposal::check(&path, &proposal.proposed)).await;
-            this.update(cx, |this, cx| {
-                if let Some(review) = this.review.as_mut().filter(|review| review.id == id) {
-                    review.verdict = Some(verdict);
-                    cx.notify();
-                }
-            })
-            .ok();
-        })
-        .detach();
-    }
-
-    pub fn close_review(&mut self, cx: &mut Context<Self>) {
-        self.review = None;
-        cx.notify();
-    }
-
-    /// Apply the proposal under review. Answers what to tell the person, or
-    /// leaves the review up with the reason on it.
-    pub fn apply_proposal(
-        &mut self,
-        despite_failed: bool,
-        cx: &mut Context<Self>,
-    ) -> Option<String> {
-        let (id, verdict) = {
-            let review = self.review.as_ref()?;
-            (review.id.clone(), review.verdict.clone()?)
-        };
-        if self.is_dirty(cx) {
-            return self.review_notice(tr("proposal.dirty").to_string(), cx);
-        }
-        match proposal::apply(&self.path, &id, &verdict, despite_failed) {
-            Ok(applied) => {
-                self.review = None;
-                self.load_proposal();
-                // The window's own write: follow it now, and mark the plots
-                // it changed as any edit on disk would.
-                self.known_stamp = FileStamp::capture(&self.path);
-                self.conflict = false;
-                self.read_source();
-                self.external_reload = true;
-                self.reload(cx);
-                let backup = applied.backup.unwrap_or_default();
-                Some(trf("proposal.applied", &[&backup.to_string_lossy()]))
-            }
-            Err(error) => {
-                let notice = self.apply_error_text(error);
-                self.review_notice(notice, cx)
-            }
-        }
-    }
-
-    /// Reject the proposal under review. The spec is not touched.
-    pub fn reject_proposal(&mut self, cx: &mut Context<Self>) -> Option<String> {
-        let id = self.review.as_ref()?.id.clone();
-        match proposal::reject(&self.path, &id) {
-            Ok(_) => {
-                self.review = None;
-                self.load_proposal();
-                cx.notify();
-                Some(tr("proposal.rejected").to_string())
-            }
-            Err(error) => {
-                let notice = self.apply_error_text(error);
-                self.review_notice(notice, cx)
-            }
-        }
-    }
-
-    fn apply_error_text(&self, error: ApplyError) -> String {
-        match error {
-            ApplyError::Replaced => tr("proposal.replaced").to_string(),
-            ApplyError::Stale => tr("proposal.stale").to_string(),
-            ApplyError::ChecksFailed => tr("proposal.check.failed").to_string(),
-            ApplyError::Io(message) => trf("proposal.failed", &[&message]),
-        }
-    }
-
-    fn review_notice(&mut self, notice: String, cx: &mut Context<Self>) -> Option<String> {
-        self.load_proposal();
-        if let Some(review) = self.review.as_mut() {
-            review.notice = Some(notice);
-            cx.notify();
-            return None;
-        }
-        // The proposal it was about has gone: nothing left to show it on.
-        cx.notify();
-        Some(notice)
-    }
-
     /// The dashboard as it stands — the picks in force, each plot as last
     /// run — as one HTML page. `None` while there is nothing drawn to export:
     /// the first run has not landed, or the spec does not parse.
@@ -738,11 +586,14 @@ impl Dashboard {
             loop {
                 smol::Timer::after(POLL_INTERVAL).await;
                 let paths = paths.clone();
+                let prev_proposal = proposal_stamp.clone();
+                let prev_comments = comments_stamp.clone();
+                let prev_spec = stamp.clone();
                 let (next, next_comments, next_spec) = smol::unblock(move || {
                     (
-                        FileStamp::capture(&paths.0),
-                        FileStamp::capture(&paths.1),
-                        FileStamp::capture(&paths.2),
+                        FileStamp::refresh(&paths.0, Some(&prev_proposal)),
+                        FileStamp::refresh(&paths.1, Some(&prev_comments)),
+                        FileStamp::refresh(&paths.2, Some(&prev_spec)),
                     )
                 })
                 .await;
@@ -809,18 +660,6 @@ impl Dashboard {
         self.reload(cx);
     }
 
-    /// An agent's command said what it is doing to this dashboard.
-    pub fn apply_presence(&mut self, update: &presence::Update, cx: &mut Context<Self>) {
-        self.presence.apply(update, Instant::now());
-        self.keep_presence_fresh(cx);
-        cx.notify();
-    }
-
-    /// Whether an agent is at work on this dashboard, for the tab strip.
-    pub fn has_presence(&self) -> bool {
-        self.presence.is_working()
-    }
-
     /// Threads an agent answered that are still open: a question back to the
     /// person, or a request it could not carry out.
     fn waiting_threads(&self) -> usize {
@@ -835,68 +674,6 @@ impl Dashboard {
                         .is_some_and(|comment| comment.author == comments::Author::Agent)
             })
             .count()
-    }
-
-    /// End quiet sessions and count the changed plots' time in view, for as
-    /// long as there is anything to show.
-    fn keep_presence_fresh(&mut self, cx: &mut Context<Self>) {
-        if self.presence_ticking || self.presence.is_empty() {
-            return;
-        }
-        self.presence_ticking = true;
-        self._presence_tick = Some(cx.spawn(async move |this, cx| {
-            loop {
-                smol::Timer::after(PRESENCE_TICK).await;
-                let more = this.update(cx, |this, cx| {
-                    let waiting = this.waiting_threads();
-                    let mut moved = this.presence.tick(Instant::now(), waiting);
-                    if this.presence.has_changes() {
-                        let seen = this.plots_in_view();
-                        moved |= this.presence.viewed(&seen, PRESENCE_TICK);
-                        // A frame each tick while marks wait to be seen: what is
-                        // in view is read off the last one painted.
-                        cx.notify();
-                    }
-                    if moved {
-                        cx.notify();
-                    }
-                    this.presence_ticking = !this.presence.is_empty();
-                    this.presence_ticking
-                });
-                if !matches!(more, Ok(true)) {
-                    break;
-                }
-            }
-        }));
-    }
-
-    /// The changed plots the person can see now: drawn in the last moment,
-    /// in a focused window, and fully inside the scrolled view — or, for a
-    /// plot taller than the view, filling it.
-    fn plots_in_view(&self) -> Vec<String> {
-        let fresh = self
-            .painted
-            .get()
-            .is_some_and(|at| at.elapsed() < PRESENCE_TICK * 2);
-        if !fresh || !self.window_active.get() || self.showing_source {
-            return Vec::new();
-        }
-        let Some(view) = self.wheel.viewport().get() else {
-            return Vec::new();
-        };
-        self.card_bounds
-            .iter()
-            .filter(|(name, _)| self.presence.change(name).is_some())
-            .filter(|(_, cell)| {
-                cell.get().is_some_and(|card| {
-                    let top = card.top().max(view.top());
-                    let bottom = card.bottom().min(view.bottom());
-                    let shown = bottom - top;
-                    shown >= card.size.height.min(view.size.height) * 0.95
-                })
-            })
-            .map(|(name, _)| name.clone())
-            .collect()
     }
 
     /// Re-read the comments file. A file that does not read keeps the threads
@@ -998,10 +775,11 @@ impl Dashboard {
     }
 
     /// Re-read the spec and re-run every query on the window's connection: the
-    /// toolbar's reload, and what a change of database asks for. A run in
-    /// flight wins; a second request while it runs would only redo it.
+    /// toolbar's reload, and what a change of database asks for. If a run is
+    /// already in flight, queue one reload to run as soon as it lands.
     pub fn reload(&mut self, cx: &mut Context<Self>) {
         if self.running {
+            self.reload_pending = true;
             return;
         }
         if self.showing_source && !self.is_dirty(cx) {
@@ -1101,6 +879,18 @@ impl Dashboard {
                         let live_queries: HashSet<_> =
                             plots.iter().map(|p| p.query.as_str()).collect();
                         this.sql_styles.retain(|query| live_queries.contains(query));
+                        let live_plots: HashSet<&str> =
+                            plots.iter().map(|p| p.name.as_str()).collect();
+                        this.plot_bounds
+                            .retain(|name, _| live_plots.contains(name.as_str()));
+                        this.card_bounds
+                            .retain(|name, _| live_plots.contains(name.as_str()));
+                        this.comment_cards
+                            .retain(|name, _| live_plots.contains(name.as_str()));
+                        this.pie_picked
+                            .retain(|name, _| live_plots.contains(name.as_str()));
+                        this.sql_shown
+                            .retain(|name| live_plots.contains(name.as_str()));
                         this.plots = plots;
                         this.results = run.results;
                         this.outcomes = run.outcomes;
@@ -1147,7 +937,10 @@ impl Dashboard {
                         this.typed.retain(|name, _| filter_named(name));
                     }
                 }
-                if std::mem::take(&mut this.refilter_pending) {
+                if std::mem::take(&mut this.reload_pending) {
+                    this.refilter_pending = false;
+                    this.reload(cx);
+                } else if std::mem::take(&mut this.refilter_pending) {
                     this.refilter(cx);
                 }
                 cx.notify();
@@ -2399,301 +2192,6 @@ impl Dashboard {
 
     /// The spec would not read, parse or validate: the whole tab is the error,
     /// the way an app that has never loaded shows its failure.
-    /// An agent's mark on plot `ix`: a ring in the agent colour over the card
-    /// — breathing while it says it is about to edit the plot, steady once
-    /// its edit has changed or added it, until the person has seen it.
-    fn render_plot_presence(&self, ix: usize, cx: &App) -> Option<AnyElement> {
-        let name = &self.plots[ix].name;
-        let color = crate::workspace::ui::palette::presence(cx);
-        let ring = div()
-            .absolute()
-            .inset_0()
-            .rounded(px(PANEL_RADIUS))
-            .border_2()
-            .border_color(color);
-        if self.presence.change(name).is_some() {
-            return Some(ring.bg(color.opacity(0.05)).into_any_element());
-        }
-        self.presence.editing(name)?;
-        Some(
-            ring.with_animation(
-                SharedString::from(format!("presence-ring-{}-{name}", self.id)),
-                pulse(true),
-                |ring, delta| ring.opacity(delta),
-            )
-            .into_any_element(),
-        )
-    }
-
-    /// The name tag of an agent's mark: on the card's top edge, half over the
-    /// gap above it, so it never covers the plot's own title.
-    fn render_presence_tag(&self, ix: usize, cx: &App) -> Option<AnyElement> {
-        let name = &self.plots[ix].name;
-        let (text, ongoing) = match self.presence.change(name) {
-            Some(mark) => {
-                let key = match mark.change {
-                    presence::Change::Changed => "presence.changed",
-                    presence::Change::Added => "presence.added",
-                };
-                (trf(key, &[&mark.agent]), false)
-            }
-            None => (
-                trf("presence.editing", &[self.presence.editing(name)?]),
-                true,
-            ),
-        };
-        Some(
-            presence_tag(crate::workspace::ui::palette::presence(cx))
-                .absolute()
-                .top(px(-PRESENCE_TAG_RISE))
-                .left(px(PAGE_GAP / 2. + 10.))
-                .child(presence_dot(
-                    format!("presence-dot-{}-{name}-{ongoing}", self.id).into(),
-                    ongoing,
-                ))
-                .child(text)
-                .into_any_element(),
-        )
-    }
-
-    /// Records where a marked plot is drawn, for `plots_in_view`.
-    fn record_card_bounds(&mut self, ix: usize) -> Option<AnyElement> {
-        let name = &self.plots[ix].name;
-        self.presence.change(name)?;
-        let cell = self.card_bounds.entry(name.clone()).or_default().clone();
-        Some(
-            canvas(move |bounds, _, _| cell.set(Some(bounds)), |_, _, _, _| {})
-                .absolute()
-                .inset_0()
-                .into_any_element(),
-        )
-    }
-
-    /// The plots an agent said it is about to add, held a place for below
-    /// the last row until its edit lands.
-    fn render_adding(&self, cx: &App) -> Option<AnyElement> {
-        let names: Vec<String> = self.plots.iter().map(|plot| plot.name.clone()).collect();
-        let adding = self.presence.adding(&names);
-        if adding.is_empty() {
-            return None;
-        }
-        let color = crate::workspace::ui::palette::presence(cx);
-        Some(
-            v_flex()
-                .gap(px(PAGE_GAP))
-                .px(px(PAGE_GAP))
-                .pb(px(PAGE_GAP))
-                .children(adding.into_iter().map(|(plot, agent)| {
-                    h_flex()
-                        .h(px(ADDING_HEIGHT))
-                        .justify_center()
-                        .items_center()
-                        .gap_1p5()
-                        .rounded(px(PANEL_RADIUS))
-                        .border_2()
-                        .border_color(color.opacity(0.6))
-                        .bg(color.opacity(0.04))
-                        .text_sm()
-                        .text_color(color)
-                        .child(presence_dot_in(
-                            format!("presence-adding-{}-{plot}", self.id).into(),
-                            color,
-                            true,
-                        ))
-                        .child(trf("presence.adding", &[&agent, &plot]))
-                }))
-                .into_any_element(),
-        )
-    }
-
-    /// Plots an agent's edit took out: one line above the dashboard until the
-    /// person dismisses it.
-    fn render_removed(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let removed = self.presence.removed();
-        if removed.is_empty() {
-            return None;
-        }
-        let color = crate::workspace::ui::palette::presence(cx);
-        let mut lines: Vec<String> = Vec::new();
-        for agent in removed.iter().map(|r| r.agent.as_str()) {
-            if lines.iter().any(|line| line.starts_with(agent)) {
-                continue;
-            }
-            let titles: Vec<String> = removed
-                .iter()
-                .filter(|r| r.agent == agent)
-                .map(|r| format!("\u{201c}{}\u{201d}", r.title))
-                .collect();
-            lines.push(trf(
-                "presence.removed",
-                &[agent, &titles.join(tr("presence.list_separator"))],
-            ));
-        }
-        Some(
-            h_flex()
-                .flex_none()
-                .gap_2()
-                .px_3()
-                .py_1p5()
-                .border_b_1()
-                .border_color(cx.theme().border)
-                .bg(color.opacity(0.06))
-                .text_sm()
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .children(lines.into_iter().map(|line| div().child(line))),
-                )
-                .child(
-                    Button::new(("dashboard-removed-dismiss", self.id as usize))
-                        .xsmall()
-                        .ghost()
-                        .label(tr("presence.dismiss"))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.presence.dismiss_removed();
-                            cx.notify();
-                        })),
-                )
-                .into_any_element(),
-        )
-    }
-
-    /// Who is at work on the dashboard: one name each in the top corner,
-    /// breathing while it works, steady once done, red while the dashboard
-    /// shows an error. A click opens what it did.
-    fn render_presence_names(&self, cx: &App) -> Option<AnyElement> {
-        let sessions = self.presence.sessions();
-        if sessions.is_empty() {
-            return None;
-        }
-        let failing =
-            self.spec_error.is_some() || self.plots.iter().any(|plot| plot.failure.is_some());
-        let waiting = self.waiting_threads();
-        let titles = self.plot_titles();
-        let last = sessions.len() - 1;
-        let pills = sessions.iter().enumerate().map(|(ix, session)| {
-            let working = session.is_working();
-            let color = if failing {
-                cx.theme().danger
-            } else if working {
-                crate::workspace::ui::palette::presence(cx)
-            } else {
-                cx.theme().success
-            };
-            let state = if failing {
-                tr("presence.has_errors")
-            } else if working {
-                tr("presence.working")
-            } else {
-                tr("presence.done")
-            };
-            let lines: Vec<(String, String)> = session
-                .log
-                .iter()
-                .map(|entry| {
-                    (
-                        entry.at.format("%H:%M").to_string(),
-                        log_line(&entry.did, &titles),
-                    )
-                })
-                .collect();
-            let header = trf("presence.session", &[&session.agent]);
-            let shows_waiting = ix == last && waiting > 0;
-            let trigger = Button::new(SharedString::from(format!(
-                "presence-name-{}-{}",
-                self.id, session.agent
-            )))
-            .xsmall()
-            .outline()
-            .child(
-                h_flex()
-                    .gap_1p5()
-                    .items_center()
-                    .child(crate::workspace::ui::agent_avatar::agent_avatar(
-                        &session.agent,
-                        px(16.),
-                        cx,
-                    ))
-                    .child(session.agent.clone())
-                    .child(presence_dot_in(
-                        format!("presence-name-dot-{}-{}-{working}", self.id, session.agent).into(),
-                        color,
-                        working && !failing,
-                    )),
-            );
-            let popover = Popover::new(SharedString::from(format!(
-                "presence-log-{}-{}",
-                self.id, session.agent
-            )))
-            .anchor(Anchor::TopRight)
-            .trigger(trigger)
-            .content(move |_, _, cx| {
-                v_flex()
-                    .w(px(280.))
-                    .gap_1()
-                    .text_sm()
-                    .child(
-                        h_flex()
-                            .justify_between()
-                            .font_weight(FontWeight::MEDIUM)
-                            .child(header.clone())
-                            .child(div().text_color(color).child(state)),
-                    )
-                    .children(lines.iter().map(|(at, text)| {
-                        h_flex()
-                            .gap_2()
-                            .items_start()
-                            .child(
-                                div()
-                                    .flex_none()
-                                    .w(px(40.))
-                                    .text_color(cx.theme().muted_foreground)
-                                    .child(at.clone()),
-                            )
-                            .child(div().min_w_0().child(text.clone()))
-                    }))
-                    .when(shows_waiting, |this| {
-                        this.child(
-                            div()
-                                .pt_1()
-                                .text_color(cx.theme().muted_foreground)
-                                .child(trf("presence.waiting", &[&waiting.to_string()])),
-                        )
-                    })
-            });
-            div().relative().child(popover).when(shows_waiting, |this| {
-                this.child(
-                    div()
-                        .absolute()
-                        .top(px(-5.))
-                        .right(px(-5.))
-                        .min_w(px(15.))
-                        .h(px(15.))
-                        .px(px(3.))
-                        .rounded_full()
-                        .bg(crate::workspace::ui::palette::presence(cx))
-                        .text_color(gpui_kit::white())
-                        .text_size(px(10.))
-                        .font_weight(FontWeight::BOLD)
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .child(waiting.to_string()),
-                )
-            })
-        });
-        Some(
-            h_flex()
-                .absolute()
-                .top_2()
-                .right_3()
-                .gap_2()
-                .children(pills)
-                .into_any_element(),
-        )
-    }
-
     fn render_spec_failure(&self, error: String, cx: &App) -> AnyElement {
         v_flex()
             .size_full()
@@ -2766,216 +2264,6 @@ impl Dashboard {
                 Animation::new(LOADING_FADE)
                     .with_easing(move |t| ((t - delay) / (1. - delay)).clamp(0., 1.)),
                 |this, opacity| this.opacity(opacity),
-            )
-            .into_any_element()
-    }
-
-    /// A proposal is waiting: said above whichever view is up, since it can
-    /// land while the person is looking at either.
-    fn render_proposal_banner(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        if self.review.is_some() {
-            return None;
-        }
-        if let Some(error) = &self.proposal_error {
-            return Some(
-                div()
-                    .flex_none()
-                    .px_3()
-                    .py_2()
-                    .border_b_1()
-                    .border_color(cx.theme().border)
-                    .bg(cx.theme().danger.alpha(0.12))
-                    .text_sm()
-                    .child(trf("proposal.unreadable", &[error]))
-                    .into_any_element(),
-            );
-        }
-        let proposal = self.proposal.as_ref()?;
-        Some(
-            h_flex()
-                .flex_none()
-                .gap_3()
-                .px_3()
-                .py_2()
-                .items_center()
-                .border_b_1()
-                .border_color(cx.theme().border)
-                .bg(cx.theme().primary.alpha(0.08))
-                .child(
-                    v_flex()
-                        .flex_1()
-                        .min_w_0()
-                        .gap_1()
-                        .child(
-                            div()
-                                .text_sm()
-                                .font_weight(FontWeight::MEDIUM)
-                                .child(trf("proposal.banner", &[&proposal.author])),
-                        )
-                        .when_some(proposal.note.clone(), |this, note| {
-                            this.child(
-                                div()
-                                    .text_xs()
-                                    .text_color(cx.theme().muted_foreground)
-                                    .child(note),
-                            )
-                        }),
-                )
-                .child(
-                    Button::new("dashboard-proposal-review")
-                        .primary()
-                        .xsmall()
-                        .label(tr("proposal.review"))
-                        .on_click(cx.listener(|this, _, _, cx| this.open_review(cx))),
-                )
-                .into_any_element(),
-        )
-    }
-
-    /// The proposal against the spec, what the checks say, and the decision.
-    fn render_review(&self, review: &Review, cx: &mut Context<Self>) -> AnyElement {
-        let theme = cx.theme();
-        let (muted, border) = (theme.muted_foreground, theme.border);
-        let mut findings: Vec<(Hsla, String)> = Vec::new();
-        let checked = review.verdict.as_ref();
-        match checked {
-            None => findings.push((muted, tr("proposal.checking").to_string())),
-            Some(verdict) => {
-                match &verdict.failure {
-                    Some(failure) => findings.push((
-                        theme.danger,
-                        format!("{}: {failure}", tr("proposal.check.failed")),
-                    )),
-                    None => findings.push((theme.success, tr("proposal.check.passed").to_string())),
-                }
-                for (key, names) in [
-                    ("proposal.check.unresolved", &verdict.unresolved),
-                    ("proposal.check.empty", &verdict.empty),
-                    ("proposal.check.truncated", &verdict.truncated),
-                ] {
-                    if !names.is_empty() {
-                        findings.push((theme.warning, trf(key, &[&names.join(", ")])));
-                    }
-                }
-            }
-        }
-        if self.proposal_stale {
-            findings.push((theme.danger, tr("proposal.stale").to_string()));
-        }
-        if self.is_dirty(cx) {
-            findings.push((theme.warning, tr("proposal.dirty").to_string()));
-        }
-        if let Some(notice) = &review.notice {
-            findings.push((theme.danger, notice.clone()));
-        }
-        let theme = cx.theme();
-        let (added, removed) = (theme.success.alpha(0.16), theme.danger.alpha(0.16));
-        let mono = theme.mono_font_family.clone();
-
-        let can_decide = checked.is_some() && !self.proposal_stale && !self.is_dirty(cx);
-        let failed = checked.is_some_and(|verdict| !verdict.passed());
-        let notify = |message: Option<String>, window: &mut Window, cx: &mut App| {
-            if let Some(message) = message {
-                window.push_notification(Notification::info(message), cx);
-            }
-        };
-        let apply = if failed {
-            Button::new("dashboard-proposal-apply")
-                .danger()
-                .label(tr("proposal.apply_anyway"))
-        } else {
-            Button::new("dashboard-proposal-apply")
-                .primary()
-                .label(tr("proposal.apply"))
-        }
-        .small()
-        .disabled(!can_decide)
-        .on_click(cx.listener(move |this, _, window, cx| {
-            let message = this.apply_proposal(failed, cx);
-            notify(message, window, cx);
-        }));
-
-        v_flex()
-            .size_full()
-            .min_h_0()
-            .child(
-                h_flex()
-                    .flex_none()
-                    .gap_2()
-                    .px_3()
-                    .py_2()
-                    .items_center()
-                    .border_b_1()
-                    .border_color(border)
-                    .child(
-                        div()
-                            .flex_1()
-                            .text_sm()
-                            .font_weight(FontWeight::MEDIUM)
-                            .child(tr("proposal.title")),
-                    )
-                    .child(
-                        Button::new("dashboard-proposal-back")
-                            .ghost()
-                            .small()
-                            .label(tr("proposal.back"))
-                            .on_click(cx.listener(|this, _, _, cx| this.close_review(cx))),
-                    )
-                    .child(
-                        Button::new("dashboard-proposal-reject")
-                            .outline()
-                            .small()
-                            .label(tr("proposal.reject"))
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                let message = this.reject_proposal(cx);
-                                notify(message, window, cx);
-                            })),
-                    )
-                    .child(apply),
-            )
-            .child(
-                v_flex()
-                    .flex_none()
-                    .gap_1()
-                    .px_3()
-                    .py_2()
-                    .border_b_1()
-                    .border_color(border)
-                    .text_xs()
-                    .when_some(
-                        self.proposal.as_ref().and_then(|p| p.note.clone()),
-                        |this, note| this.child(div().text_color(muted).child(note)),
-                    )
-                    .children(
-                        findings
-                            .into_iter()
-                            .map(|(color, text)| div().text_color(color).child(text)),
-                    ),
-            )
-            .child(
-                v_flex()
-                    .id("dashboard-proposal-diff")
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_y_scrollbar()
-                    .py_1()
-                    .font_family(mono)
-                    .text_xs()
-                    .children(review.diff.iter().map(|line| {
-                        let (mark, background) = match line.change {
-                            Change::Same => (" ", None),
-                            Change::Removed => ("-", Some(removed)),
-                            Change::Added => ("+", Some(added)),
-                        };
-                        h_flex()
-                            .flex_none()
-                            .w_full()
-                            .px_3()
-                            .gap_2()
-                            .when_some(background, |this, background| this.bg(background))
-                            .child(div().flex_none().w_3().text_color(muted).child(mark))
-                            .child(div().flex_1().min_w_0().child(line.text.clone()))
-                    })),
             )
             .into_any_element()
     }
@@ -3571,14 +2859,6 @@ fn plot_prints(spec: &Spec, blocks: &HashMap<String, String>) -> HashMap<String,
         .collect()
 }
 
-/// How far a presence name tag rises above its card's top edge, into the
-/// gap between rows.
-const PRESENCE_TAG_RISE: f32 = 8.;
-
-/// How often presence is brought up to date: quiet sessions ended, and the
-/// changed plots' time in view counted.
-const PRESENCE_TICK: std::time::Duration = std::time::Duration::from_millis(250);
-
 /// How long a run goes before the loading spinner starts to show, and when
 /// it is fully shown.
 const LOADING_DELAY: std::time::Duration = std::time::Duration::from_millis(400);
@@ -3586,90 +2866,6 @@ const LOADING_FADE: std::time::Duration = std::time::Duration::from_millis(600);
 
 /// How often the toolbar's "updated" line is redrawn: it counts in minutes.
 const FRESH_TICK: std::time::Duration = std::time::Duration::from_secs(20);
-
-/// The height of the place held for a plot an agent is about to add.
-const ADDING_HEIGHT: f32 = 56.;
-
-/// A presence name tag's pill, in the agent colour.
-fn presence_tag(color: Hsla) -> Div {
-    h_flex()
-        .gap_1()
-        .items_center()
-        .px_1p5()
-        .rounded(px(4.))
-        .bg(color)
-        .text_color(gpui_kit::white())
-        .text_xs()
-        .font_weight(FontWeight::MEDIUM)
-}
-
-/// One line of a session's log, plots by their titles.
-fn log_line(did: &presence::Did, titles: &HashMap<String, String>) -> String {
-    let named = |plots: &[String]| {
-        plots
-            .iter()
-            .map(|plot| format!("\u{201c}{}\u{201d}", titles.get(plot).unwrap_or(plot)))
-            .collect::<Vec<_>>()
-            .join(tr("presence.list_separator"))
-    };
-    match did {
-        presence::Did::Read(plots) => trf("presence.log.read", &[&named(plots)]),
-        presence::Did::Checked => tr("presence.log.checked").to_string(),
-        presence::Did::Replied(plots) => trf("presence.log.replied", &[&named(plots)]),
-        presence::Did::Edited {
-            changed,
-            added,
-            removed,
-        } => {
-            let parts = [
-                ("presence.log.changed", *changed),
-                ("presence.log.added", *added),
-                ("presence.log.removed", *removed),
-            ]
-            .into_iter()
-            .filter(|(_, count)| *count > 0)
-            .map(|(key, count)| trf(key, &[&count.to_string()]))
-            .collect::<Vec<_>>()
-            .join(tr("presence.list_separator"));
-            // The parts read as one sentence, which starts with a capital.
-            let mut chars = parts.chars();
-            chars
-                .next()
-                .map(|first| first.to_uppercase().chain(chars).collect())
-                .unwrap_or_default()
-        }
-    }
-}
-
-/// A dot in `color`: breathing while an agent is at work, steady after.
-fn presence_dot_in(id: SharedString, color: Hsla, ongoing: bool) -> impl IntoElement {
-    div()
-        .size_2()
-        .rounded_full()
-        .bg(color)
-        .with_animation(id, pulse(ongoing), |dot, delta| dot.opacity(delta))
-}
-
-/// A presence mark's dot: breathing while the work goes on, steady once done.
-fn presence_dot(id: SharedString, ongoing: bool) -> impl IntoElement {
-    div()
-        .size_1p5()
-        .rounded_full()
-        .bg(gpui_kit::white())
-        .with_animation(id, pulse(ongoing), |dot, delta| dot.opacity(delta))
-}
-
-/// Opacity between faint and full and back, a breath every 1.2s; or full,
-/// held, for a mark of work already done.
-fn pulse(ongoing: bool) -> Animation {
-    if ongoing {
-        Animation::new(std::time::Duration::from_millis(1200))
-            .repeat()
-            .with_easing(|t| 0.35 + 0.65 * (0.5 - 0.5 * (t * std::f32::consts::TAU).cos()))
-    } else {
-        Animation::new(std::time::Duration::from_millis(1)).with_easing(|_| 1.)
-    }
-}
 
 /// Everything one run of a dashboard produces, computed off the UI thread.
 struct Run {
@@ -3879,127 +3075,6 @@ fn pick_text(value: &Option<String>) -> String {
     value.clone().unwrap_or_else(|| "NULL".into())
 }
 
-/// An area chart's value axis in the plot's `format`, each tick on its own;
-/// unformatted, the chart's own labels.
-fn with_value_axis<T: 'static>(
-    chart: AreaChart<T, SharedString, f64>,
-    format: Option<NumberFormat>,
-) -> AreaChart<T, SharedString, f64> {
-    match format {
-        Some(format) => chart.y_tick_format(move |v| format.ticks(&[v]).remove(0)),
-        None => chart,
-    }
-}
-
-/// One plot's chart element, built from the prepared data on each frame;
-/// cloning the `Arc`s is a refcount bump, not a copy of the row set.
-fn chart_element(plot_ix: usize, plot: &PreparedPlot, cx: &App) -> AnyElement {
-    let palette = crate::workspace::ui::palette::series(cx);
-    let format = plot.format;
-    let id = ("dashboard-chart", plot_ix);
-    // The hand-built plots key their hover state and path caches on the
-    // plot's name — unique after validation — which survives reordering the
-    // spec's blocks where the panel index would not.
-    let named_id = || (ElementId::from("dashboard-chart"), plot.name.clone());
-    // A label count the axis can fit, not a stride: wide labels (dates) get
-    // few ticks, and the first and last value are always among them.
-    let x_labels = x_label_count(&plot.points);
-    let single = plot.series_names.len() <= 1;
-    let name = plot
-        .series_names
-        .first()
-        .cloned()
-        .unwrap_or_else(|| plot.title.clone());
-
-    match plot.kind.as_str() {
-        "pie" => {
-            pie_parts(
-                &plot.pie,
-                name.into(),
-                plot.format,
-                PieLook::default(),
-                named_id(),
-                cx,
-            )
-            .0
-        }
-        "map" => match &plot.geo {
-            Some(geo) => GeoPlot::new(named_id(), geo.clone()).into_any_element(),
-            None => empty_chart(cx),
-        },
-        "timeline" => match &plot.timeline {
-            Some(timeline) => super::timeline::render(&plot.name, timeline, cx),
-            None => empty_chart(cx),
-        },
-        // Every bar draws on the hand-built chart, one series or several: it
-        // colours by series, and lays a category axis on its side rather than
-        // drop the labels that do not fit.
-        "bar" | "stacked_bar" | "histogram" => {
-            GroupedBars::new(named_id(), plot).into_any_element()
-        }
-        "heatmap" => Heatmap::new(named_id(), plot).into_any_element(),
-        "area" if single => {
-            let color = palette[plot.slot(0) % palette.len()];
-            let chart = AreaChart::new(plot.points.clone())
-                // A tool's chart shows its data at once: the kit's draw-in replays
-                // on every maximize, restore and tab switch, and only delays it.
-                .appear(false)
-                .x(|d: &Arc<PlotPoint>| d.band.clone())
-                .id(id)
-                .y(|d: &Arc<PlotPoint>| d.values[0])
-                .stroke(color)
-                .fill(linear_gradient(
-                    0.,
-                    linear_color_stop(color.opacity(0.4), 1.),
-                    linear_color_stop(color.opacity(0.05), 0.),
-                ))
-                .linear()
-                .name(name)
-                .x_tick_count(x_labels)
-                .tooltip_value(move |_: &Arc<PlotPoint>, _: usize, v: f64| {
-                    full_text(format, v).into()
-                });
-            with_value_axis(chart, format).into_any_element()
-        }
-        // A scatter's points are not connected, and its x is the band axis
-        // `prepare` built — the hand-built plot draws it that way, one series
-        // or many.
-        "scatter" => SeriesPlot::scatter(named_id(), plot).into_any_element(),
-        // The catalog's one multi-series chart fills; filling is what `area`
-        // asks for.
-        "area" => {
-            let mut chart = AreaChart::new(plot.points.clone())
-                // A tool's chart shows its data at once: the kit's draw-in replays
-                // on every maximize, restore and tab switch, and only delays it.
-                .appear(false)
-                .x(|d: &Arc<PlotPoint>| d.band.clone())
-                .linear()
-                .id(id)
-                .x_tick_count(x_labels)
-                .tooltip_value(move |_: &Arc<PlotPoint>, _: usize, v: f64| {
-                    full_text(format, v).into()
-                });
-            chart = with_value_axis(chart, format);
-            for (s, series_name) in plot.series_names.iter().enumerate() {
-                let color = palette[plot.slot(s) % palette.len()];
-                chart = chart
-                    .y(move |d: &Arc<PlotPoint>| d.values[s])
-                    .stroke(color)
-                    .fill(linear_gradient(
-                        0.,
-                        linear_color_stop(color.opacity(0.4), 1.),
-                        linear_color_stop(color.opacity(0.05), 0.),
-                    ))
-                    .name(series_name.clone());
-            }
-            chart.into_any_element()
-        }
-        // A line, one series or several, draws lines and no fill, straight
-        // between points and over a labelled value axis.
-        _ => SeriesPlot::lines(named_id(), plot).into_any_element(),
-    }
-}
-
 /// Plots in rows of the grid: each row takes plots in order until the next
 /// would not fit in the twelve columns, then a new row starts. Indices into
 /// the plot list, every plot in exactly one row.
@@ -4017,664 +3092,17 @@ fn grid_rows(widths: impl IntoIterator<Item = u8>) -> Vec<Vec<usize>> {
     rows
 }
 
-/// A card: its title over its one value, large. What was dropped to get to
-/// one value — the rows past the first — is said under it, small.
-/// A card's inset from its border, each side.
-const CARD_INSET: f32 = 14.;
-/// What a card's share of the width loses before its value: the inset and
-/// border on both sides, and the page gap around the card.
-const CARD_PADDING: f32 = 2. * (CARD_INSET + 1.) + PAGE_GAP;
-/// A card value's font size: as large as this, and never smaller than the
-/// floor — past that, a value that still does not fit is cut off.
-const CARD_VALUE_MAX: f32 = 32.;
-const CARD_VALUE_MIN: f32 = 14.;
-
-/// The font size at which `value` fits across `room` pixels. Digits and
-/// separators are about 0.6em wide in the UI font; a wide (CJK) character
-/// counts double.
-fn card_value_size(value: &str, room: Option<f32>) -> f32 {
-    use unicode_width::UnicodeWidthStr;
-    let Some(room) = room.filter(|room| *room > 0.) else {
-        return CARD_VALUE_MAX;
-    };
-    let ems = value.width().max(1) as f32 * 0.6;
-    (room / ems).clamp(CARD_VALUE_MIN, CARD_VALUE_MAX)
-}
-
-fn render_card(plot: &PreparedPlot, size: f32, cx: &App) -> AnyElement {
-    let value = plot.card.clone().unwrap_or_default();
-    let tone = plot
-        .tone
-        .as_deref()
-        .and_then(|name| crate::workspace::ui::palette::tone(name, cx));
-    v_flex()
-        .size_full()
-        .px(px(CARD_INSET))
-        .py_3()
-        .gap_1()
-        .justify_center()
-        .overflow_hidden()
-        // A toned card says so across its top, the way a status strip does;
-        // the label underneath says what the colour means. The strip bends
-        // with the card's corners — just inside its 1px border — since the
-        // card clips its content to a rectangle, not to its rounded shape.
-        .when_some(tone, |this, (rule, _)| {
-            this.border_t_3()
-                .border_color(rule)
-                .rounded_t(px(PANEL_RADIUS - 1.))
-        })
-        .child(
-            h_flex()
-                .gap_1p5()
-                .min_w_0()
-                .child(
-                    div()
-                        .min_w_0()
-                        .text_sm()
-                        .text_color(cx.theme().muted_foreground)
-                        .text_ellipsis()
-                        .child(plot.title.clone()),
-                )
-                .children(info_mark(plot, cx)),
-        )
-        .child(
-            // A number is never ellipsized while a smaller size fits it:
-            // `11,439,7…` reads as a different number.
-            div()
-                .text_size(px(size))
-                .line_height(px(size * 1.25))
-                // Regular weight: the size already makes it the headline, and
-                // a row of bold numbers shouts over the charts below it.
-                .font_weight(FontWeight::NORMAL)
-                .whitespace_nowrap()
-                .text_ellipsis()
-                .when_some(tone, |this, (_, ink)| this.text_color(ink))
-                .child(value),
-        )
-        // The change leads its line, the note after it says against what:
-        // `▲ 12.3%  vs last week`.
-        .when(plot.delta.is_some() || plot.note.is_some(), |this| {
-            let muted = cx.theme().muted_foreground;
-            let delta = plot.delta.clone().map(|delta| {
-                let color = match delta.mood {
-                    Mood::Good => {
-                        crate::workspace::ui::palette::tone("good", cx).map(|(_, ink)| ink)
-                    }
-                    Mood::Bad => {
-                        crate::workspace::ui::palette::tone("critical", cx).map(|(_, ink)| ink)
-                    }
-                    Mood::Flat => None,
-                };
-                div()
-                    .flex_none()
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(color.unwrap_or(muted))
-                    .child(delta.text)
-            });
-            this.child(
-                h_flex()
-                    .gap_2()
-                    .min_w_0()
-                    .text_xs()
-                    .children(delta)
-                    .when_some(plot.note.clone(), |this, note| {
-                        this.child(
-                            div()
-                                .min_w_0()
-                                .text_color(muted)
-                                .text_ellipsis()
-                                .child(note),
-                        )
-                    }),
-            )
-        })
-        .when_some(plot.notice.clone(), |this, notice| {
-            this.child(
-                div()
-                    .text_xs()
-                    .text_color(cx.theme().muted_foreground)
-                    .text_ellipsis()
-                    .child(notice),
-            )
-        })
-        .into_any_element()
-}
-
-/// The mark beside a plot's title that holds its `description`, shown on
-/// hover the way a Grafana panel's is: the words take no room on the card
-/// until asked for.
-/// How wide a description's tooltip grows before it wraps.
-const INFO_WIDTH: f32 = 320.;
-
-fn info_mark(plot: &PreparedPlot, cx: &App) -> Option<AnyElement> {
-    let description = plot.description.clone()?;
-    Some(
-        div()
-            .id(SharedString::from(format!("plot-info-{}", plot.name)))
-            .flex_none()
-            .text_color(cx.theme().muted_foreground)
-            .hover(|style| style.text_color(cx.theme().foreground))
-            .child(Icon::new(IconName::Info).xsmall())
-            .tooltip(move |window, cx| {
-                let description = description.clone();
-                // A paragraph wraps at a reading width rather than running
-                // the tooltip across the window.
-                gpui_kit::component::tooltip::Tooltip::element(move |_, _| {
-                    div()
-                        .max_w(px(INFO_WIDTH))
-                        .whitespace_normal()
-                        .child(description.clone())
-                })
-                .build(window, cx)
-            })
-            .into_any_element(),
-    )
-}
-
-/// A `text` panel: a heading and the words under it, left-aligned like the
-/// cards' labels so a dashboard's sections read down one edge.
-fn render_text(plot: &PreparedPlot, cx: &App) -> AnyElement {
-    v_flex()
-        .size_full()
-        // Inset to the cards' content, so the heading and the card labels
-        // under it start on one edge.
-        .px(px(CARD_INSET + 1.))
-        .py_3()
-        .gap_1()
-        .justify_center()
-        .overflow_hidden()
-        .when(!plot.title.is_empty(), |this| {
-            this.child(
-                div()
-                    .text_2xl()
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_ellipsis()
-                    .child(plot.title.clone()),
-            )
-        })
-        .when_some(plot.text.clone(), |this, text| {
-            this.child(
-                div()
-                    .text_base()
-                    .text_color(cx.theme().muted_foreground)
-                    .child(text),
-            )
-        })
-        .into_any_element()
-}
-
-/// The plot body when nothing parsed: the same medium-over-muted message the
-/// results chart's empty state uses.
-fn empty_chart(cx: &App) -> AnyElement {
-    v_flex()
-        .size_full()
-        .items_center()
-        .justify_center()
-        .p_4()
-        .gap_2()
-        .child(
-            Icon::new(IconName::ChartPie)
-                .large()
-                .text_color(cx.theme().muted_foreground.alpha(0.5)),
-        )
-        .child(
-            div()
-                .font_weight(FontWeight::MEDIUM)
-                .text_center()
-                .child(tr("chart.empty.no_rows")),
-        )
-        .into_any_element()
-}
-
-/// Compact cell padding shared by header and body cells.
-fn cell_paddings() -> Edges<Pixels> {
-    Edges {
-        top: px(2.),
-        bottom: px(2.),
-        left: px(10.),
-        right: px(10.),
-    }
-}
-
-/// The table a `table` plot draws: the query's own columns, numeric ones
-/// right-aligned, no row numbers or per-cell actions — the results panel's
-/// table minus everything a dashboard does not need.
-struct SpecTableDelegate {
-    columns: Vec<Column>,
-    result: Arc<QueryResult>,
-    /// The result's rows in the order shown: `order[shown]` is the row of
-    /// `result`. The query's own order until a header sorts it.
-    order: Vec<usize>,
-    /// The order before the last sort, until the view has moved the selected
-    /// row along with it: the table keeps a selection by position, and a
-    /// pick is a row, not a position.
-    resorted: Option<Vec<usize>>,
-    /// The column of the cell last right-clicked, for the menu's copies: the
-    /// table tells the menu only the row.
-    menu_col: Option<usize>,
-}
-
-impl SpecTableDelegate {
-    fn new(result: Arc<QueryResult>) -> Self {
-        let columns = result
-            .columns
-            .iter()
-            .enumerate()
-            .map(|(ix, column)| {
-                // The header also holds the sort arrow beside its name.
-                let width = fit_column_width(&column.name, &result.rows, ix, SORT_ICON_WIDTH);
-                let mut spec = Column::new(format!("c{ix}"), column.name.clone())
-                    .width(width)
-                    .sortable();
-                if column.kind == ColumnKind::Numeric {
-                    spec = spec.text_right();
-                }
-                spec.paddings = Some(cell_paddings());
-                spec
-            })
-            .collect();
-        let order = (0..result.rows.len()).collect();
-        Self {
-            columns,
-            result,
-            order,
-            resorted: None,
-            menu_col: None,
-        }
-    }
-
-    /// The cell at `col` of the row shown at `shown`.
-    fn cell(&self, shown: usize, col: usize) -> &str {
-        self.result
-            .rows
-            .get(self.source_row(shown))
-            .and_then(|row| row.get(col))
-            .map_or("", String::as_str)
-    }
-
-    /// The row shown at `shown`, its cells tab-separated, as a spreadsheet
-    /// pastes a row.
-    fn row_text(&self, shown: usize) -> String {
-        (0..self.columns.len())
-            .map(|col| self.cell(shown, col))
-            .collect::<Vec<_>>()
-            .join("	")
-    }
-
-    /// Column `col`'s cells in the order shown, one per line, as a
-    /// spreadsheet pastes a column.
-    fn column_text(&self, col: usize) -> String {
-        (0..self.order.len())
-            .map(|shown| self.cell(shown, col))
-            .collect::<Vec<_>>()
-            .join(
-                "
-",
-            )
-    }
-
-    /// The row of the result shown at `shown`.
-    fn source_row(&self, shown: usize) -> usize {
-        self.order.get(shown).copied().unwrap_or(shown)
-    }
-}
-
-impl TableDelegate for SpecTableDelegate {
-    fn columns_count(&self, _: &App) -> usize {
-        self.columns.len()
-    }
-
-    fn rows_count(&self, _: &App) -> usize {
-        self.result.rows.len()
-    }
-
-    fn column(&self, col_ix: usize, _: &App) -> Column {
-        self.columns[col_ix].clone()
-    }
-
-    fn perform_sort(
-        &mut self,
-        col_ix: usize,
-        sort: ColumnSort,
-        _window: &mut Window,
-        _cx: &mut Context<TableState<Self>>,
-    ) {
-        let order = sorted_rows(&self.result, col_ix, sort);
-        self.resorted = Some(std::mem::replace(&mut self.order, order));
-    }
-
-    fn context_menu(
-        &mut self,
-        row_ix: usize,
-        menu: PopupMenu,
-        _window: &mut Window,
-        _cx: &mut Context<TableState<Self>>,
-    ) -> PopupMenu {
-        let copy = |label: &'static str, text: String| {
-            PopupMenuItem::new(tr(label))
-                .icon(IconName::Copy)
-                .on_click(move |_, _, cx| {
-                    cx.write_to_clipboard(ClipboardItem::new_string(text.clone()))
-                })
-        };
-        let mut menu = menu;
-        if let Some(col) = self.menu_col.filter(|&col| col < self.columns.len()) {
-            menu = menu.item(copy(
-                "dashboard.table.copy_cell",
-                self.cell(row_ix, col).to_string(),
-            ));
-        }
-        menu = menu.item(copy("dashboard.table.copy_row", self.row_text(row_ix)));
-        if let Some(col) = self.menu_col.filter(|&col| col < self.columns.len()) {
-            menu = menu.item(copy("dashboard.table.copy_column", self.column_text(col)));
-        }
-        menu
-    }
-
-    fn render_th(
-        &mut self,
-        col_ix: usize,
-        _window: &mut Window,
-        cx: &mut Context<TableState<Self>>,
-    ) -> impl IntoElement {
-        let column = self.column(col_ix, cx);
-        h_flex()
-            .size_full()
-            .when_some(column.paddings, |this, paddings| this.paddings(paddings))
-            .child(
-                Label::new(column.name.clone())
-                    .text_align(column.align)
-                    .text_sm()
-                    .font_family(cx.theme().mono_font_family.clone())
-                    .font_weight(FontWeight::BOLD)
-                    .flex_1(),
-            )
-    }
-
-    fn render_td(
-        &mut self,
-        row_ix: usize,
-        col_ix: usize,
-        _window: &mut Window,
-        cx: &mut Context<TableState<Self>>,
-    ) -> impl IntoElement {
-        let column = self.column(col_ix, cx);
-        let text = self.cell(row_ix, col_ix).to_string();
-        let is_null = text == "NULL";
-        h_flex()
-            .size_full()
-            // Before the row's own right-click, which opens the menu: the
-            // menu then knows which cell it is for.
-            .on_mouse_down(
-                MouseButton::Right,
-                cx.listener(move |table, _, _, _| table.delegate_mut().menu_col = Some(col_ix)),
-            )
-            .when_some(column.paddings, |this, paddings| this.paddings(paddings))
-            .overflow_hidden()
-            .child(
-                Label::new(text)
-                    .text_align(column.align)
-                    .text_ellipsis()
-                    .font_family(cx.theme().mono_font_family.clone())
-                    .when(is_null, |this| this.text_color(cx.theme().muted_foreground))
-                    .flex_1()
-                    .min_w_0(),
-            )
-    }
-}
-
-/// Spec completion for the source editor: a thin gpui shell over
-/// [`complete::complete`], wired exactly like the SQL provider — the rope
-/// gives the prefix and the replace range, the pure function gives the
-/// candidates.
-pub(crate) struct SpecCompletionProvider;
-
-/// Don't pop the menu up before an identifier character or a `.` exists.
-const MAX_PREFIX_SCAN: usize = 64;
-
-impl CompletionProvider for SpecCompletionProvider {
-    fn completions(
-        &self,
-        text: &Rope,
-        offset: usize,
-        _trigger: CompletionContext,
-        _window: &mut Window,
-        _cx: &mut App,
-    ) -> Task<anyhow::Result<CompletionResponse>> {
-        Task::ready(Ok(completion_response(text, offset, complete::complete)))
-    }
-
-    fn is_completion_trigger(&self, offset: usize, new_text: &str, cx: &mut App) -> bool {
-        is_spec_completion_trigger(offset, new_text, cx)
-    }
-}
-
-/// Whether typing `new_text` opens `.dash` completion: after a word
-/// character, or the `.` of `query.`.
-pub(crate) fn is_spec_completion_trigger(_offset: usize, new_text: &str, _cx: &mut App) -> bool {
-    new_text
-        .chars()
-        .last()
-        .map(|c| c.is_alphanumeric() || c == '_' || c == '.')
-        .unwrap_or(false)
-}
-
-/// The editor's completion menu for `.dash`-shaped text: what `complete`
-/// offers at the cursor (1-based line and column), kept to the word being
-/// typed, each replacing that word.
-pub(crate) fn completion_response(
-    text: &Rope,
-    offset: usize,
-    complete: impl FnOnce(&str, usize, usize) -> Vec<complete::Completion>,
-) -> CompletionResponse {
-    {
-        // Identifier prefix immediately before the cursor, as in the SQL
-        // provider; after `query.` it is empty and every name matches.
-        let mut prefix_len = 0usize;
-        while prefix_len < MAX_PREFIX_SCAN {
-            let pos = offset.saturating_sub(prefix_len + 1);
-            match text.get_char(pos).ok() {
-                Some(c) if c.is_alphanumeric() || c == '_' => prefix_len += 1,
-                _ => break,
-            }
-            if pos == 0 {
-                break;
-            }
-        }
-        let start = offset - prefix_len;
-        let prefix_lower = text.slice(start..offset).to_string().to_lowercase();
-
-        // Columns count characters here and in `complete` alike: the rope's
-        // own position conversion keeps the two sides agreeing.
-        let position = text.offset_to_position(offset);
-        let candidates = complete(
-            &text.to_string(),
-            position.line as usize + 1,
-            position.character as usize + 1,
-        );
-
-        let replace_range = lsp_types::Range {
-            start: text.offset_to_position(start),
-            end: position,
-        };
-        let items: Vec<CompletionItem> = candidates
-            .into_iter()
-            .filter(|candidate| starts_with_ignore_case(&candidate.label, &prefix_lower))
-            .enumerate()
-            .map(|(index, candidate)| {
-                let kind = match candidate.kind {
-                    CompletionKind::Block => CompletionItemKind::KEYWORD,
-                    CompletionKind::Attribute => CompletionItemKind::PROPERTY,
-                    CompletionKind::Value => CompletionItemKind::ENUM_MEMBER,
-                    CompletionKind::Reference => CompletionItemKind::REFERENCE,
-                };
-                CompletionItem {
-                    label: candidate.label,
-                    kind: Some(kind),
-                    detail: candidate.detail,
-                    sort_text: Some(format!("{index:02}")),
-                    text_edit: Some(CompletionTextEdit::Edit(TextEdit {
-                        range: replace_range,
-                        new_text: candidate.insert_text,
-                    })),
-                    ..Default::default()
-                }
-            })
-            .collect();
-
-        CompletionResponse::Array(items)
-    }
-}
-
-/// How tall a plot drawn on its own stands, by type: a card is a number, a
-/// text panel a few lines, everything else a chart.
-pub(crate) fn standalone_plot_height(kind: &str) -> f32 {
-    match kind {
-        "card" => 120.,
-        "text" => 110.,
-        _ => 300.,
-    }
-}
-
-/// One plot drawn on its own, outside a dashboard: a notebook's plot cell.
-/// The dashboard's face — title, the data's own warnings, a key for several
-/// series, then the chart, card or text — without what needs a whole
-/// dashboard: picking bands, sizing cards across a row, or a table grid.
-/// `key` keeps one cell's chart apart from another's.
-pub(crate) fn standalone_plot(key: usize, plot: &PreparedPlot, cx: &App) -> AnyElement {
-    if plot.kind == "card" && plot.failure.is_none() {
-        return render_card(plot, CARD_VALUE_MAX, cx);
-    }
-    if plot.kind == "text" {
-        return render_text(plot, cx);
-    }
-    let is_empty = match plot.kind.as_str() {
-        "map" => plot.geo.as_ref().is_none_or(|geo| geo.point_count() == 0),
-        "timeline" => plot
-            .timeline
-            .as_ref()
-            .is_none_or(|timeline| timeline.events.is_empty()),
-        "pie" => plot.pie.is_empty(),
-        _ => plot.points.is_empty(),
-    };
-    let drawn = plot.failure.is_none() && !is_empty;
-    let mut notice = plot.notice.clone();
-    let mut legend = Vec::new();
-    if drawn {
-        match plot.kind.as_str() {
-            "map" => {
-                if let Some(geo) = &plot.geo {
-                    let (notes, key) = map_notes(geo, cx);
-                    notice = match (notice.take(), notes) {
-                        (Some(a), Some(b)) => Some(crate::i18n::join(&a, &b)),
-                        (a, b) => a.or(b),
-                    };
-                    legend = key;
-                }
-            }
-            "pie" => {
-                legend = pie_parts(
-                    &plot.pie,
-                    plot.series_names.join(", ").into(),
-                    plot.format,
-                    PieLook::default(),
-                    ("notebook-pie-key", key),
-                    cx,
-                )
-                .1;
-            }
-            "heatmap" => legend = heat_key(&plot.points, plot.format, cx),
-            _ if plot.series_names.len() > 1 => {
-                legend = plot
-                    .series_names
-                    .iter()
-                    .enumerate()
-                    .map(|(s, name)| {
-                        (
-                            crate::workspace::ui::palette::color(plot.slot(s), cx),
-                            SharedString::from(name.clone()),
-                        )
-                    })
-                    .collect();
-            }
-            _ => {}
-        }
-    }
-    let body = if let Some(message) = plot.failure.clone() {
-        div()
-            .size_full()
-            .p_3()
-            .child(
-                Alert::error(("notebook-plot-error", key), message)
-                    .title(tr("dashboard.plot_failed")),
-            )
-            .into_any_element()
-    } else if is_empty {
-        empty_chart(cx)
-    } else {
-        div()
-            .size_full()
-            .px_2()
-            .pb_2()
-            .child(chart_element(key, plot, cx))
-            .into_any_element()
-    };
-    let header = !plot.title.is_empty() || notice.is_some() || !legend.is_empty();
-    v_flex()
-        .size_full()
-        .when(header, |this| {
-            this.child(
-                v_flex()
-                    .w_full()
-                    .flex_none()
-                    .px(px(CARD_INSET))
-                    .pt_3()
-                    .pb_2()
-                    .gap_1()
-                    .when(!plot.title.is_empty(), |this| {
-                        this.child(
-                            h_flex()
-                                .gap_1p5()
-                                .min_w_0()
-                                .child(
-                                    div()
-                                        .min_w_0()
-                                        .text_base()
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_ellipsis()
-                                        .child(plot.title.clone()),
-                                )
-                                .children(info_mark(plot, cx)),
-                        )
-                    })
-                    .when_some(notice, |this, notice| {
-                        this.child(
-                            div()
-                                .text_xs()
-                                .text_color(cx.theme().muted_foreground)
-                                .text_ellipsis()
-                                .child(notice),
-                        )
-                    })
-                    .when(!legend.is_empty(), |this| {
-                        this.child(legend_row(legend, cx))
-                    }),
-            )
-        })
-        .child(div().flex_1().min_h_0().child(body))
-        .into_any_element()
-}
-
 #[cfg(test)]
 mod tests {
     // Not `use super::*`: that brings `gpui_kit::*`, whose `test` macro
     // shadows the built-in `#[test]`.
     use super::{
-        card_value_size, grid_rows, load, rerun_set, sorted_rows, Pick, Run, SpecTableDelegate,
-        CARD_VALUE_MAX, CARD_VALUE_MIN,
+        card_value_size, grid_rows, load, rerun_set, Pick, Run, SpecTableDelegate, CARD_VALUE_MAX,
+        CARD_VALUE_MIN,
     };
     use crate::compute::query::{ColumnKind, ColumnMeta, QueryResult};
     use crate::workspace::spec::model;
+    use crate::workspace::ui::results::sorted_rows;
     use gpui_kit::component::table::ColumnSort;
     use std::collections::{HashMap, HashSet};
 
@@ -4862,7 +3290,7 @@ filter "channel" {
     mod proposals {
         use super::super::Dashboard;
         use crate::test_support::Opened as _;
-        use crate::workspace::spec::proposal::{self, Status};
+        use crate::workspace::spec::proposal::{self, Change, Status};
         use gpui_kit::component::{Theme, ThemeMode};
         use gpui_kit::test::TestWindowExt;
         use gpui_kit::{
@@ -4968,8 +3396,8 @@ filter "channel" {
                     assert!(review.verdict.as_ref().unwrap().passed());
                     let changed =
                         |change| review.diff.iter().filter(|l| l.change == change).count();
-                    assert_eq!(changed(super::super::Change::Removed), 1);
-                    assert_eq!(changed(super::super::Change::Added), 1);
+                    assert_eq!(changed(Change::Removed), 1);
+                    assert_eq!(changed(Change::Added), 1);
                     assert_eq!(this.summary()["proposal"]["reviewing"], true);
                 });
                 let said = cx.update(|cx| view.update(cx, |this, cx| this.reject_proposal(cx)));

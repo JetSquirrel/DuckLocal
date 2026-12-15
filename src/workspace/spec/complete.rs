@@ -95,7 +95,7 @@ pub(crate) fn complete(source: &str, line: usize, col: usize) -> Vec<Completion>
     }
 
     if after_query_dot(&before) {
-        return query_names(source)
+        return block_names(source, "query")
             .into_iter()
             .map(|name| Completion {
                 label: name.clone(),
@@ -117,9 +117,11 @@ pub(crate) fn complete(source: &str, line: usize, col: usize) -> Vec<Completion>
             .collect();
     }
 
+    let enclosing = block_at(source, &lines, line, &before);
+
     // The attributes whose value is one of a fixed set of strings. A
     // filter's `type` is what it compares, not a plot's kind.
-    let types = if block_at(source, &lines, line, &before).as_deref() == Some("filter") {
+    let types = if enclosing.as_deref() == Some("filter") {
         (super::expression::KINDS, "filter type")
     } else {
         (model::PLOT_TYPES, "plot type")
@@ -151,18 +153,18 @@ pub(crate) fn complete(source: &str, line: usize, col: usize) -> Vec<Completion>
             .collect();
     }
 
-    match block_at(source, &lines, line, &before) {
-        Some(kind) if kind == "plot" => PLOT_ATTRS
+    match enclosing.as_deref() {
+        Some("plot") => PLOT_ATTRS
             .into_iter()
             .map(|name| attribute(name, "plot"))
             .collect(),
-        Some(kind) if kind == "query" => QUERY_ATTRS
+        Some("query") => QUERY_ATTRS
             .into_iter()
             .map(|name| attribute(name, "query"))
             .collect(),
-        Some(kind) if kind == "source" => vec![attribute("path", "source")],
-        Some(kind) if kind == "view" => vec![attribute("sql", "view")],
-        Some(kind) if kind == "filter" => {
+        Some("source") => vec![attribute("path", "source")],
+        Some("view") => vec![attribute("sql", "view")],
+        Some("filter") => {
             vec![
                 attribute("plot", "filter"),
                 attribute("column", "filter"),
@@ -171,7 +173,7 @@ pub(crate) fn complete(source: &str, line: usize, col: usize) -> Vec<Completion>
                 attribute("default", "filter"),
             ]
         }
-        Some(kind) if kind == "dashboard" => vec![
+        Some("dashboard") => vec![
             attribute("timezone", "dashboard"),
             attribute("model", "dashboard"),
         ],
@@ -446,45 +448,6 @@ fn block_opener(trimmed: &str) -> Option<String> {
         .trim_start()
         .starts_with('"')
         .then(|| trimmed[..ident_len].to_string())
-}
-
-/// The query block names the file defines: from the tree when it parses, from
-/// a scan of `query "name"` openers when it does not — mid-edit is exactly
-/// when the reference is being typed.
-fn query_names(source: &str) -> Vec<String> {
-    if let Ok(file) = model::parse(source) {
-        return file
-            .blocks
-            .iter()
-            .filter(|block| block.kind == "query")
-            .map(|block| block.name.clone())
-            .collect();
-    }
-    let mut names = Vec::new();
-    for line in source.lines() {
-        if let Some(name) = scan_query_name(line.trim_start()) {
-            if !names.contains(&name) {
-                names.push(name);
-            }
-        }
-    }
-    names
-}
-
-/// The name of a `query "name"` opener, with a word boundary after `query` so
-/// an attribute like `query = "..."` is not one.
-fn scan_query_name(trimmed: &str) -> Option<String> {
-    let rest = trimmed.strip_prefix("query")?;
-    if rest
-        .chars()
-        .next()
-        .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_')
-    {
-        return None;
-    }
-    let rest = rest.trim_start().strip_prefix('"')?;
-    let end = rest.find('"')?;
-    Some(rest[..end].to_string())
 }
 
 #[cfg(test)]

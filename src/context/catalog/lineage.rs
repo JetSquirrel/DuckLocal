@@ -23,11 +23,24 @@ const MAX_HASHED_BYTES: u64 = 32 * 1024 * 1024;
 
 pub(crate) const REDACTED: &str = "[not recorded: may hold credentials]";
 
+fn format_digest(digest: &[u8]) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(digest.len() * 2);
+    for b in digest {
+        let _ = write!(out, "{b:02x}");
+    }
+    out
+}
+
 pub(crate) fn hash(bytes: &[u8]) -> String {
-    Sha256::digest(bytes)
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect()
+    format_digest(&Sha256::digest(bytes))
+}
+
+fn hash_file(path: &Path) -> std::io::Result<String> {
+    let mut file = std::fs::File::open(path)?;
+    let mut hasher = Sha256::new();
+    std::io::copy(&mut file, &mut hasher)?;
+    Ok(format_digest(&hasher.finalize()))
 }
 
 pub(crate) fn now() -> String {
@@ -100,8 +113,8 @@ pub(crate) fn fingerprint(path: &Path) -> Value {
                     .map(|time| chrono::DateTime::<chrono::Local>::from(time).to_rfc3339()),
             });
             if metadata.is_file() && metadata.len() <= MAX_HASHED_BYTES {
-                if let Ok(bytes) = std::fs::read(path) {
-                    print["sha256"] = json!(hash(&bytes));
+                if let Ok(digest) = hash_file(path) {
+                    print["sha256"] = json!(digest);
                 }
             }
             print

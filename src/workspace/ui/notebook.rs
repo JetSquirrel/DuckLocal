@@ -151,6 +151,8 @@ struct NotebookCell {
     dash: Option<(Entity<Dashboard>, Subscription)>,
     /// A plot cell's chart as last prepared, and what from.
     plot: Option<PlotView>,
+    /// Editor events for this cell; dropped when the cell is removed.
+    _subscription: Subscription,
 }
 
 /// A plot cell's chart, prepared once per change rather than per frame.
@@ -182,8 +184,10 @@ pub struct Notebook {
     /// `None` until an untitled notebook is first saved.
     path: Option<PathBuf>,
     plain: bool,
-    /// The text as last read from or written to the file, for `is_dirty`.
-    saved: String,
+    /// Whether the notebook holds edits not yet written to its file.
+    dirty: bool,
+    /// Whether any plot cell may need its prepared chart refreshed.
+    plots_dirty: bool,
     cells: Vec<NotebookCell>,
     next_cell_id: u64,
     /// The cell the toolbar's commands and ⌘↵ outside an editor act on.
@@ -206,7 +210,6 @@ pub struct Notebook {
     last_runs: HashMap<u64, LastRunView>,
     _last_runs_task: Option<Task<()>>,
     _worker: Option<Task<()>>,
-    _subscriptions: Vec<Subscription>,
 }
 
 impl Notebook {
@@ -221,7 +224,8 @@ impl Notebook {
             state,
             path: path.clone(),
             plain: false,
-            saved: String::new(),
+            dirty: false,
+            plots_dirty: true,
             cells: Vec::new(),
             next_cell_id: 1,
             selected: None,
@@ -236,18 +240,10 @@ impl Notebook {
             last_runs: HashMap::new(),
             _last_runs_task: None,
             _worker: None,
-            _subscriptions: Vec::new(),
         };
         let doc = match &path {
             Some(path) => match std::fs::read_to_string(path) {
-                Ok(text) => {
-                    let doc = crate::workspace::notebook::parse(&text);
-                    this.saved = crate::workspace::notebook::serialize(&doc);
-                    // A file whose own spelling differs from ours (CRLF line
-                    // ends, spacing) is not dirty on open: compare against
-                    // what saving it unchanged would write.
-                    doc
-                }
+                Ok(text) => crate::workspace::notebook::parse(&text),
                 Err(error) => {
                     this.load_error = Some(trf(
                         "notebook.open_failed",
@@ -259,14 +255,10 @@ impl Notebook {
                     }
                 }
             },
-            None => {
-                let doc = Document {
-                    cells: vec![Cell::sql("")],
-                    plain: false,
-                };
-                this.saved = crate::workspace::notebook::serialize(&doc);
-                doc
-            }
+            None => Document {
+                cells: vec![Cell::sql("")],
+                plain: false,
+            },
         };
         this.plain = doc.plain;
         for cell in doc.cells {
@@ -366,6 +358,7 @@ impl Notebook {
         cell.results = Some(results);
         cell.cached = true;
         cell.result_version += 1;
+        self.plots_dirty = true;
         cx.notify();
     }
 
@@ -394,9 +387,8 @@ impl Notebook {
 
     /// The cells hold edits the file does not. An untitled notebook is dirty
     /// once anything is typed into it.
-    pub fn is_dirty(&self, cx: &App) -> bool {
-        self.load_error.is_none()
-            && crate::workspace::notebook::serialize(&self.document(cx)) != self.saved
+    pub fn is_dirty(&self, _cx: &App) -> bool {
+        self.load_error.is_none() && self.dirty
     }
 
     /// The editor ⌘-shortcuts and focus land in: the selected cell's.
@@ -472,7 +464,13 @@ impl Notebook {
                         this.selected = Some(id);
                         cx.notify();
                     }
-                    InputEvent::Change => cx.notify(),
+                    InputEvent::Change => {
+                        this.dirty = true;
+                        if kind == CellKind::Plot {
+                            this.plots_dirty = true;
+                        }
+                        cx.notify();
+                    }
                     // ⌘↵ runs the cell; ⇧↵ runs it and moves on, as in Jupyter.
                     // Both reach the editor as an Enter that has already put a
                     // newline in, so that comes out first.
@@ -500,7 +498,6 @@ impl Notebook {
                     _ => {}
                 }
             });
-        self._subscriptions.push(subscription);
         let dash = (kind == CellKind::Dash && !source.trim().is_empty())
             .then(|| self.embed_dashboard(source.to_string(), window, cx));
         NotebookCell {
@@ -519,6 +516,7 @@ impl Notebook {
             cached: false,
             result_version: 0,
             plot: None,
+            _subscription: subscription,
         }
     }
 
@@ -649,6 +647,8 @@ impl Notebook {
         let cell = self.new_cell(kind, &source, window, cx);
         let id = cell.id;
         self.cells.insert(at, cell);
+        self.dirty = true;
+        self.plots_dirty = true;
         if matches!(kind, CellKind::Plot | CellKind::Dash) && columns.is_some() {
             self.cells[at].editing = false;
             self.selected = Some(id);
@@ -705,6 +705,8 @@ impl Notebook {
             }
             self.cells.push(view);
         }
+        self.dirty = true;
+        self.plots_dirty = true;
         if let Some(id) = first {
             self.selected = Some(id);
             if let Some(ix) = self.index_of(id) {
@@ -907,6 +909,8 @@ impl Notebook {
         };
         self.queue.retain(|queued| *queued != id);
         self.cells.remove(ix);
+        self.dirty = true;
+        self.plots_dirty = true;
         // The cell that took its place is selected; a SQL one takes the
         // cursor, a Markdown one stays rendered.
         let next = &self.cells[ix.min(self.cells.len() - 1)];
@@ -928,6 +932,8 @@ impl Notebook {
         };
         if let Some(to) = to {
             self.cells.swap(ix, to);
+            self.dirty = true;
+            self.plots_dirty = true;
             cx.notify();
         }
     }
@@ -1210,6 +1216,7 @@ impl Notebook {
         cell.failed = failed;
         cell.cached = false;
         cell.result_version += 1;
+        self.plots_dirty = true;
         if failed && self.stop_on_failure {
             for queued in std::mem::take(&mut self.queue) {
                 if let Some(ix) = self.index_of(queued) {
@@ -1278,7 +1285,7 @@ impl Notebook {
         let text = crate::workspace::notebook::serialize(&self.document(cx));
         match std::fs::write(&path, &text) {
             Ok(()) => {
-                self.saved = text;
+                self.dirty = false;
                 self.path = Some(path);
                 cx.notify();
                 true
@@ -1876,7 +1883,10 @@ pub fn add_cell_menu(
 
 impl Render for Notebook {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        self.refresh_plots(cx);
+        if self.plots_dirty {
+            self.refresh_plots(cx);
+            self.plots_dirty = false;
+        }
         if let Some(error) = &self.load_error {
             return div()
                 .size_full()

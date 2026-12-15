@@ -3,15 +3,14 @@
 //! Blocking functions; call via `smol::unblock` from UI code.
 
 use std::path::PathBuf;
-use std::sync::{Arc, LazyLock, Mutex};
+use std::sync::{LazyLock, Mutex};
 
 use anyhow::{anyhow, Result};
 use duckdb::{Connection, OptionalExt};
 
 const SCHEMA_VERSION: i64 = 5;
 
-static HISTORY_CONNECTION: LazyLock<Arc<Mutex<Option<Connection>>>> =
-    LazyLock::new(|| Arc::new(Mutex::new(None)));
+static HISTORY_CONNECTION: LazyLock<Mutex<Option<Connection>>> = LazyLock::new(|| Mutex::new(None));
 
 #[derive(Clone, Debug)]
 pub struct HistoryEntry {

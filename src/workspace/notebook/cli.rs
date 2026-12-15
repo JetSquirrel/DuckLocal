@@ -960,6 +960,21 @@ SELECT sum(n) AS total FROM t;
     }
 
     #[test]
+    fn multiple_cell_flags_run_each_asked_for() {
+        let (_dir, path) = notebook(
+            "-- %%\nSELECT 1 AS one;\n-- %%\nSELECT * FROM missing;\n-- %%\nSELECT 3 AS three;\n",
+        );
+        let (report, code) = run_json(&path, &["--cell", "1", "--cell", "3"]);
+        assert_eq!(code, 0, "{report}");
+        let cells = report["cells"].as_array().unwrap();
+        assert_eq!(cells.len(), 2);
+        assert_eq!(cells[0]["index"], 1);
+        assert_eq!(cells[0]["result"]["rows"][0][0], 1);
+        assert_eq!(cells[1]["index"], 3);
+        assert_eq!(cells[1]["result"]["rows"][0][0], 3);
+    }
+
+    #[test]
     fn restricted_refuses_a_cell_that_writes() {
         let (_dir, path) =
             notebook("-- %%\nCREATE TABLE t AS SELECT 1;\n-- %%\nSELECT 1 AS one;\n");

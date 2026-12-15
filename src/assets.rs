@@ -20,7 +20,6 @@ icon_assets!(
     ExtraIcons,
     [
         Save,
-        AppWindow,
         WandSparkles,
         ListTree,
         Download,

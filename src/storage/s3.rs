@@ -4,6 +4,8 @@
 //! sidebar talks to the S3 REST API directly (ListBuckets / ListObjectsV2).
 //! All functions here are blocking; UI code must call them via `smol::unblock`.
 
+use std::time::Duration;
+
 use anyhow::{anyhow, Result};
 use hmac::{Hmac, Mac};
 use sha2::{Digest, Sha256};
@@ -253,6 +255,8 @@ fn s3_get_once(
     static HTTP: std::sync::LazyLock<ureq::Agent> = std::sync::LazyLock::new(|| {
         ureq::Agent::config_builder()
             .http_status_as_error(false)
+            .timeout_connect(Some(Duration::from_secs(15)))
+            .timeout_global(Some(Duration::from_secs(120)))
             .build()
             .into()
     });
