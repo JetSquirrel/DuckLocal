@@ -14,7 +14,7 @@
 //! Nothing here has run against AWS; the tests answer from a script.
 
 use std::sync::Mutex;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Result};
 use serde_json::{json, Value};
@@ -25,6 +25,10 @@ use crate::compute::provider::{Capabilities, ExecutionProvider, Ran};
 /// The most result bytes read from one query. The result is held in memory
 /// while it is read (`compute::provider`), so there has to be an end to it.
 const MAX_RESULT_BYTES: u64 = 512 * 1024 * 1024;
+
+/// Maximum wall-clock time to wait for an Athena query to finish before
+/// giving up on polling.
+const MAX_POLL_WAIT: Duration = Duration::from_secs(10 * 60);
 
 /// An Athena workgroup, as `athena://<region>/<workgroup>` names it: the
 /// form AWS's own DuckDB extension attaches one by.
@@ -92,6 +96,8 @@ impl Https {
         static HTTP: std::sync::LazyLock<ureq::Agent> = std::sync::LazyLock::new(|| {
             ureq::Agent::config_builder()
                 .http_status_as_error(false)
+                .timeout_connect(Some(Duration::from_secs(15)))
+                .timeout_global(Some(Duration::from_secs(120)))
                 .build()
                 .into()
         });
@@ -235,6 +241,11 @@ impl Athena {
 
     /// Wait for the query `id` to end, and return what Athena says of it.
     fn finished(&self, id: &str) -> Result<Value> {
+        self.finished_within(id, MAX_POLL_WAIT)
+    }
+
+    fn finished_within(&self, id: &str, timeout: Duration) -> Result<Value> {
+        let deadline = Instant::now() + timeout;
         let mut wait = Duration::from_millis(50);
         loop {
             let described = self.call("GetQueryExecution", &json!({"QueryExecutionId": id}))?;
@@ -255,7 +266,14 @@ impl Athena {
                 "QUEUED" | "RUNNING" => {}
                 other => bail!("Athena reported a query state this does not know: {other:?}"),
             }
-            std::thread::sleep(wait);
+            let now = Instant::now();
+            if now >= deadline {
+                bail!(
+                    "Athena query {id} did not finish within {} seconds",
+                    timeout.as_secs()
+                );
+            }
+            std::thread::sleep(wait.min(deadline - now));
             wait = (wait * 2).min(Duration::from_secs(2));
         }
     }
@@ -682,5 +700,19 @@ mod tests {
         let sent = script.sent.lock().unwrap();
         assert_eq!(sent[1].0, "StopQueryExecution");
         assert_eq!(sent[1].1["QueryExecutionId"], "q-9");
+    }
+
+    #[test]
+    fn polling_gives_up_when_the_timeout_expires() {
+        let (athena, _) = opened(vec![state("RUNNING", true)]);
+        let error = athena
+            .finished_within("q-stuck", Duration::ZERO)
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("Athena query q-stuck did not finish"),
+            "{error}"
+        );
     }
 }

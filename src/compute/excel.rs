@@ -15,6 +15,43 @@ use duckdb::Connection;
 
 use crate::sql::ident;
 
+/// An open workbook handle, reused across sheets so a multi-sheet workbook is
+/// only opened and parsed once instead of once per sheet.
+pub(crate) struct OpenedWorkbook {
+    path: String,
+    workbook: calamine::Sheets<std::io::BufReader<std::fs::File>>,
+}
+
+impl OpenedWorkbook {
+    pub(crate) fn open(path: &str) -> Result<Self> {
+        Ok(Self {
+            path: path.to_string(),
+            workbook: open(path)?,
+        })
+    }
+
+    pub(crate) fn sheet_names(&self) -> Vec<String> {
+        self.workbook.sheet_names().to_vec()
+    }
+
+    pub(crate) fn attach_sheet(
+        &mut self,
+        conn: &Connection,
+        sheet: &str,
+        table_name: &str,
+    ) -> Result<bool> {
+        crate::compute::overview_cache::data_changed();
+        import_from(
+            conn,
+            &mut self.workbook,
+            &self.path,
+            sheet,
+            table_name,
+            false,
+        )
+    }
+}
+
 /// The sheet names of a workbook, in workbook order.
 pub fn sheets(path: &str) -> Result<Vec<String>> {
     let workbook = open(path)?;
@@ -25,6 +62,7 @@ pub fn sheets(path: &str) -> Result<Vec<String>> {
 /// replacing a table of that name. Answers `false` — and creates nothing —
 /// when the sheet has no rows at all, so the caller can skip it rather than
 /// register a name for nothing.
+#[cfg(test)]
 pub fn attach_sheet(conn: &Connection, path: &str, sheet: &str, table_name: &str) -> Result<bool> {
     crate::compute::overview_cache::data_changed();
     import(conn, path, sheet, table_name, false)
@@ -50,6 +88,17 @@ fn import(
     temporary: bool,
 ) -> Result<bool> {
     let mut workbook = open(path)?;
+    import_from(conn, &mut workbook, path, sheet, table_name, temporary)
+}
+
+fn import_from(
+    conn: &Connection,
+    workbook: &mut calamine::Sheets<std::io::BufReader<std::fs::File>>,
+    path: &str,
+    sheet: &str,
+    table_name: &str,
+    temporary: bool,
+) -> Result<bool> {
     let range = workbook.worksheet_range(sheet)?;
     let header = match range.rows().next() {
         Some(header) if !header.is_empty() => header.to_vec(),
@@ -280,7 +329,9 @@ pub(crate) fn attach_new_sheets(path: &str, created: &mut Vec<String>) -> anyhow
     crate::compute::db::with_connection(|conn| {
         let stem = crate::compute::db::view_name_for(path)?;
         let entries = crate::storage::history::attached_files()?;
-        for (index, sheet) in sheets(path)?.into_iter().enumerate() {
+        let mut workbook = OpenedWorkbook::open(path)?;
+        let mut taken = crate::compute::db::relation_names_of(conn).unwrap_or_default();
+        for (index, sheet) in workbook.sheet_names().into_iter().enumerate() {
             if entries.iter().any(|file| {
                 crate::storage::files::same_file(
                     std::path::Path::new(&crate::storage::files::expand_tilde(&file.path)),
@@ -297,14 +348,15 @@ pub(crate) fn attach_new_sheets(path: &str, created: &mut Vec<String>) -> anyhow
             } else {
                 format!("{stem}_{sheet}")
             };
-            let name = crate::compute::db::available_view_name_of(conn, &base);
-            if attach_sheet(conn, path, &sheet, &name)? {
+            let name = crate::compute::db::next_available_name(&taken, &base);
+            if workbook.attach_sheet(conn, &sheet, &name)? {
                 if let Err(error) =
                     crate::storage::history::append_attached_sheet(path, &sheet, &name)
                 {
                     crate::compute::db::drop_registered_relation(conn, &name)?;
                     return Err(error);
                 }
+                taken.insert(name.to_lowercase());
                 created.push(name);
             }
         }

@@ -313,8 +313,11 @@ pub struct ResultTableDelegate {
     filtered: Option<Vec<usize>>,
     /// The data column a header click sorted, and which way.
     sort: Option<(usize, ColumnSort)>,
-    /// The visible rows in sorted order, when a sort is on: `filtered` (or
-    /// every row) reordered. `None` = the query's own order.
+    /// All source rows in the active sort's order, keyed by `(col, sort)`,
+    /// so changing the filter under a sort does not re-sort from scratch.
+    sorted_order: Option<((usize, ColumnSort), Vec<usize>)>,
+    /// The visible rows in sorted order when both a sort and a filter are
+    /// active. `None` when unfiltered (use `sorted_order`) or unsorted.
     sorted: Option<Vec<usize>>,
     /// The (visible row, column) under the pointer: the one cell that gets a
     /// copy button. See `render_td`.
@@ -329,6 +332,7 @@ impl ResultTableDelegate {
             filter: String::new(),
             filtered: None,
             sort: None,
+            sorted_order: None,
             sorted: None,
             hovered: None,
         }
@@ -361,6 +365,7 @@ impl ResultTableDelegate {
         self.result = Some(result);
         // A new result set clears any previous filter and sort.
         self.sort = None;
+        self.sorted_order = None;
         self.set_filter(String::new());
     }
 
@@ -379,25 +384,33 @@ impl ResultTableDelegate {
         self.resort();
     }
 
-    /// Lays the visible rows out in the sort's order. The sort runs over every
-    /// row and the filter then keeps its own, so a filter changed under a
-    /// sort needs no second sort.
+    /// Lays the visible rows out in the sort's order. The sort runs once per
+    /// `(col, sort)` and is cached in `sorted_order`, so changing the filter
+    /// under an active sort filters the cached order without re-sorting.
     fn resort(&mut self) {
         self.sorted = match (&self.result, self.sort) {
             (Some(result), Some((col, sort))) if sort != ColumnSort::Default => {
-                let order = sorted_rows(result, col, sort);
-                Some(match &self.filtered {
-                    Some(kept) => {
-                        let mut keep = vec![false; result.rows.len()];
-                        for &row in kept {
-                            keep[row] = true;
-                        }
-                        order.into_iter().filter(|&row| keep[row]).collect()
+                let needs_sort = self
+                    .sorted_order
+                    .as_ref()
+                    .is_none_or(|(key, _)| *key != (col, sort));
+                if needs_sort {
+                    let order = sorted_rows(result, col, sort);
+                    self.sorted_order = Some(((col, sort), order));
+                }
+                let (_, order) = self.sorted_order.as_ref().unwrap();
+                self.filtered.as_ref().map(|kept| {
+                    let mut keep = vec![false; result.rows.len()];
+                    for &row in kept {
+                        keep[row] = true;
                     }
-                    None => order,
+                    order.iter().copied().filter(|&row| keep[row]).collect()
                 })
             }
-            _ => None,
+            _ => {
+                self.sorted_order = None;
+                None
+            }
         };
     }
 
@@ -410,6 +423,7 @@ impl ResultTableDelegate {
     fn source_row(&self, row_ix: usize) -> usize {
         self.sorted
             .as_ref()
+            .or_else(|| self.sorted_order.as_ref().map(|(_, order)| order))
             .or(self.filtered.as_ref())
             .map(|indices| indices.get(row_ix).copied().unwrap_or(row_ix))
             .unwrap_or(row_ix)
@@ -572,17 +586,20 @@ impl TableDelegate for ResultTableDelegate {
         _window: &mut Window,
         cx: &mut Context<TableState<Self>>,
     ) -> impl IntoElement {
-        let column = self.column(col_ix, cx);
+        let (paddings, align) = {
+            let column = &self.columns[col_ix];
+            (column.paddings, column.align)
+        };
         let base = h_flex()
             .size_full()
-            .when_some(column.paddings, |this, paddings| this.paddings(paddings));
+            .when_some(paddings, |this, paddings| this.paddings(paddings));
 
         // Row-number column: the visible position (1-based), muted.
         if col_ix == 0 {
             return base
                 .child(
                     Label::new((row_ix + 1).to_string())
-                        .text_align(column.align)
+                        .text_align(align)
                         .font_family(cx.theme().mono_font_family.clone())
                         .text_color(cx.theme().muted_foreground)
                         .w_full(),
@@ -592,14 +609,20 @@ impl TableDelegate for ResultTableDelegate {
 
         // One owned copy per cell, shared with the label and the copy handler;
         // `SharedString::clone` is a refcount bump, not another copy.
+        let source_row = self.source_row(row_ix);
+        let data_col = self.data_col(col_ix);
         let text: SharedString = self
             .rows()
-            .get(self.source_row(row_ix))
-            .and_then(|row| row.get(self.data_col(col_ix)))
+            .get(source_row)
+            .and_then(|row| row.get(data_col))
             .cloned()
             .unwrap_or_default()
             .into();
-        let is_null = text == "NULL";
+        let is_null = text == "NULL"
+            && !self
+                .result
+                .as_ref()
+                .is_some_and(|result| result.text_nulls.contains(&(source_row, data_col)));
         let id = cell_index(row_ix, col_ix, self.columns.len());
         let hovered = self.hovered == Some((row_ix, col_ix));
 
@@ -623,7 +646,7 @@ impl TableDelegate for ResultTableDelegate {
             .overflow_hidden()
             .child(
                 Label::new(text.clone())
-                    .text_align(column.align)
+                    .text_align(align)
                     .text_ellipsis()
                     .font_family(cx.theme().mono_font_family.clone())
                     .when(is_null, |this| this.text_color(cx.theme().muted_foreground))
@@ -1426,7 +1449,7 @@ impl ResultsPanel {
         let summary = match &self.view {
             ResultView::Rows(result) => {
                 let delegate = self.table.read(cx).delegate();
-                let total = format_thousands(result.row_count());
+                let total = group_digits(result.row_count() as u64);
                 if !delegate.is_filtered() {
                     Some(trf(
                         "results.summary",
@@ -1435,7 +1458,7 @@ impl ResultsPanel {
                 } else if self.tab == ResultsTab::Table {
                     Some(trf(
                         "results.filter.counts",
-                        &[&format_thousands(delegate.visible_count()), &total],
+                        &[&group_digits(delegate.visible_count() as u64), &total],
                     ))
                 } else {
                     None
@@ -1611,7 +1634,7 @@ impl ResultsPanel {
                                 // cell budget well before the row cap.
                                 trf(
                                     "results.truncated",
-                                    &[&format_thousands(result.row_count())],
+                                    &[&group_digits(result.row_count() as u64)],
                                 ),
                             )
                             .banner()
@@ -2005,8 +2028,8 @@ impl ResultsPanel {
         Some(trf(
             key,
             &[
-                &format_thousands(delegate.visible_count()),
-                &format_thousands(result.row_count()),
+                &group_digits(delegate.visible_count() as u64),
+                &group_digits(result.row_count() as u64),
             ],
         ))
     }
@@ -2537,17 +2560,6 @@ fn empty_state(title: &str, subtitle: Option<&str>, cx: &mut Context<ResultsPane
             )
         })
         .into_any_element()
-}
-
-fn format_thousands(n: usize) -> String {
-    let mut s = n.to_string();
-    let mut out = String::new();
-    while s.len() > 3 {
-        let split = s.len() - 3;
-        out = format!(",{}{}", &s[split..], out);
-        s.truncate(split);
-    }
-    format!("{s}{out}")
 }
 
 #[cfg(test)]

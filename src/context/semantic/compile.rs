@@ -788,8 +788,10 @@ fn table(dataset: &Dataset) -> String {
         .join(".")
 }
 
-/// Every route from `from` to `to` along many-to-one relationships, each
-/// dataset at most once.
+/// Up to two routes from `from` to `to` along many-to-one relationships, each
+/// dataset at most once. Callers only distinguish none, one, or ambiguous
+/// (two or more), so stopping at two avoids exponential traversal on dense
+/// graphs.
 fn paths<'m>(model: &'m Model, from: &str, to: &str) -> Vec<Vec<&'m Relationship>> {
     fn walk<'m>(
         model: &'m Model,
@@ -799,11 +801,17 @@ fn paths<'m>(model: &'m Model, from: &str, to: &str) -> Vec<Vec<&'m Relationship
         path: &mut Vec<&'m Relationship>,
         out: &mut Vec<Vec<&'m Relationship>>,
     ) {
+        if out.len() >= 2 {
+            return;
+        }
         if at.eq_ignore_ascii_case(to) {
             out.push(path.clone());
             return;
         }
         for r in &model.relationships {
+            if out.len() >= 2 {
+                return;
+            }
             if r.many_to_one
                 && r.from.eq_ignore_ascii_case(at)
                 && !seen.iter().any(|s| s.eq_ignore_ascii_case(&r.to))

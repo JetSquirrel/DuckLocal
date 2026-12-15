@@ -51,6 +51,8 @@ enum Kind {
 struct Token {
     range: Range<usize>,
     kind: Kind,
+    /// Precomputed highlight name when inside a parse error (`None` = plain).
+    fallback: Option<&'static str>,
 }
 
 /// Words coloured as keywords where the grammar could not parse. Not the
@@ -158,12 +160,21 @@ const BEFORE_TABLE: &[&str] = &[
     "summarize",
 ];
 
+fn is_keyword(word: &str) -> bool {
+    KEYWORDS.iter().any(|kw| word.eq_ignore_ascii_case(kw))
+}
+
+fn is_before_table(word: &str) -> bool {
+    BEFORE_TABLE.iter().any(|kw| word.eq_ignore_ascii_case(kw))
+}
+
 /// The tokens of `sql` worth colouring, in order. Never fails: an unclosed
 /// string or comment runs to the end, as it does while being typed.
 fn scan(sql: &str) -> Vec<Token> {
     let bytes = sql.as_bytes();
     let mut tokens = Vec::new();
     let mut ix = 0;
+    let mut after_table_word = false;
     // Through the closing `quote`, a doubled one being an escaped quote.
     let quoted_end = |from: usize, quote: u8| {
         let mut at = from + 1;
@@ -220,36 +231,36 @@ fn scan(sql: &str) -> Vec<Token> {
             _ => (ix + 1, None),
         };
         if let Some(kind) = kind {
+            let fallback = match kind {
+                Kind::Comment => Some("comment"),
+                Kind::Str => Some("string"),
+                Kind::Number => Some("number"),
+                Kind::Quoted => after_table_word.then_some("type"),
+                Kind::Word => {
+                    let word = &sql[ix..end];
+                    if is_keyword(word) {
+                        Some("keyword")
+                    } else if after_table_word {
+                        Some("type")
+                    } else {
+                        None
+                    }
+                }
+            };
+            after_table_word = match kind {
+                Kind::Word => is_before_table(&sql[ix..end]),
+                Kind::Comment => after_table_word,
+                _ => false,
+            };
             tokens.push(Token {
                 range: ix..end,
                 kind,
+                fallback,
             });
         }
         ix = end;
     }
     tokens
-}
-
-/// What a token is called for colouring inside a parse error, given the
-/// word before it; `None` leaves it plain.
-fn fallback_name(sql: &str, token: &Token, previous: Option<&str>) -> Option<&'static str> {
-    let after_table_word = previous.is_some_and(|word| BEFORE_TABLE.contains(&word));
-    match token.kind {
-        Kind::Comment => Some("comment"),
-        Kind::Str => Some("string"),
-        Kind::Number => Some("number"),
-        Kind::Quoted => after_table_word.then_some("type"),
-        Kind::Word => {
-            let word = sql[token.range.clone()].to_ascii_lowercase();
-            if KEYWORDS.contains(&word.as_str()) {
-                Some("keyword")
-            } else if after_table_word {
-                Some("type")
-            } else {
-                None
-            }
-        }
-    }
 }
 
 /// The byte ranges the grammar could not parse.
@@ -274,7 +285,6 @@ fn error_ranges(tree: &tree_sitter::Tree) -> Vec<Range<usize>> {
 
 struct SqlHighlighter {
     inner: SyntaxHighlighter,
-    text: String,
     tokens: Vec<Token>,
     errors: Vec<Range<usize>>,
 }
@@ -283,7 +293,6 @@ impl SqlHighlighter {
     fn new() -> Self {
         Self {
             inner: SyntaxHighlighter::new(LANGUAGE),
-            text: String::new(),
             tokens: Vec::new(),
             errors: Vec::new(),
         }
@@ -291,8 +300,8 @@ impl SqlHighlighter {
 
     fn refresh(&mut self, edit: Option<tree_sitter::InputEdit>, text: &Rope) {
         self.inner.update(edit, text, None);
-        self.text = text.to_string();
-        self.tokens = scan(&self.text);
+        let text = text.to_string();
+        self.tokens = scan(&text);
         self.errors = self.inner.tree().map(error_ranges).unwrap_or_default();
     }
 
@@ -303,15 +312,23 @@ impl SqlHighlighter {
         resolver: &dyn HighlightStyleResolver,
     ) -> Vec<(Range<usize>, HighlightStyle)> {
         let string = resolver.style("string");
-        let tokens = self
-            .tokens
-            .iter()
-            .filter(|token| token.range.end > range.start && token.range.start < range.end);
+        let start_ix = self.tokens.partition_point(|t| t.range.end <= range.start);
+        let end_ix =
+            start_ix + self.tokens[start_ix..].partition_point(|t| t.range.start < range.end);
+        let range_tokens = &self.tokens[start_ix..end_ix];
 
         let in_error = |piece: &Range<usize>| {
             self.errors
                 .iter()
                 .any(|error| error.start <= piece.start && piece.end <= error.end)
+        };
+        let is_quoted = |piece: &Range<usize>| {
+            let ix = range_tokens.partition_point(|t| t.range.end <= piece.start);
+            range_tokens.get(ix).is_some_and(|token| {
+                token.kind == Kind::Quoted
+                    && token.range.start <= piece.start
+                    && piece.end <= token.range.end
+            })
         };
         // The grammar's colours, less the string colour on a "name" and
         // anything it guessed inside what it could not parse.
@@ -321,37 +338,19 @@ impl SqlHighlighter {
             .into_iter()
             .filter(|(piece, style)| *style != HighlightStyle::default() && piece.start < piece.end)
             .filter(|(piece, _)| !in_error(piece))
-            .filter(|(piece, style)| {
-                Some(*style) != string
-                    || !tokens.clone().any(|token| {
-                        token.kind == Kind::Quoted
-                            && token.range.start <= piece.start
-                            && piece.end <= token.range.end
-                    })
-            })
+            .filter(|(piece, style)| Some(*style) != string || !is_quoted(piece))
             .collect();
 
-        // Inside a parse error, the scanner's colours instead. The word before a token is looked up over the whole text, so
-        // `FROM` on the line above still marks the table name.
+        // Inside a parse error, the scanner's precomputed colours instead.
+        // `token.fallback` already resolved `FROM` / `JOIN` context over the
+        // whole text during `refresh()`, so `pieces()` only inspects tokens
+        // overlapping `range`.
         if !self.errors.is_empty() {
-            let mut previous: Option<String> = None;
-            for token in &self.tokens {
-                if token.range.start >= range.end {
-                    break;
-                }
-                let name = fallback_name(&self.text, token, previous.as_deref());
-                previous = match token.kind {
-                    Kind::Word => Some(self.text[token.range.clone()].to_ascii_lowercase()),
-                    Kind::Comment => previous,
-                    _ => None,
-                };
-                if token.range.end <= range.start {
-                    continue;
-                }
+            for token in range_tokens {
                 if !in_error(&token.range) {
                     continue;
                 }
-                if let Some(style) = name.and_then(|name| resolver.style(name)) {
+                if let Some(style) = token.fallback.and_then(|name| resolver.style(name)) {
                     let start = token.range.start.max(range.start);
                     let end = token.range.end.min(range.end);
                     pieces.push((start..end, style));

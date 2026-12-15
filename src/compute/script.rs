@@ -278,13 +278,9 @@ pub fn run_searching_of(
     search_path: &str,
     script: &str,
 ) -> Result<ScriptOutcome> {
-    let previous: String =
-        conn.query_row("SELECT current_setting('file_search_path')", [], |row| {
-            row.get(0)
-        })?;
-    conn.execute_batch(&crate::compute::query::set_file_search_path(search_path))?;
+    let guard = crate::compute::query::SearchPathGuard::push(conn, search_path)?;
     let outcome = run_of(conn, script);
-    conn.execute_batch(&crate::compute::query::set_file_search_path(&previous))?;
+    guard.restore()?;
     Ok(outcome)
 }
 

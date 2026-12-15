@@ -23,8 +23,9 @@
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicUsize;
 use std::sync::mpsc;
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -137,6 +138,13 @@ const STATE_TIMEOUT: Duration = Duration::from_secs(5);
 /// with no end should not grow without bound.
 const MAX_REQUEST_BYTES: u64 = 16 * 1024 * 1024;
 
+/// Largest reply line the client reads: state snapshots are bounded (preview
+/// rows and truncated fields), so a misbehaving peer cannot exhaust memory.
+const MAX_RESPONSE_BYTES: u64 = 4 * 1024 * 1024;
+
+/// Maximum number of concurrent IPC connection handler threads.
+const MAX_CONCURRENT_CONNECTIONS: usize = 32;
+
 /// How long a presence update waits on the window: it answers at once, and
 /// an agent's command must never stall on the courtesy.
 /// A listening loopback port accepts in well under a millisecond; Windows
@@ -205,6 +213,22 @@ enum Incoming {
     Presence(crate::workspace::spec::presence::Update),
 }
 
+/// Coalescing wakeup signal for the root view's drain task. Bounded to 1 so
+/// bursts coalesce into a single wakeup without blocking senders.
+static WAKEUP: LazyLock<(smol::channel::Sender<()>, smol::channel::Receiver<()>)> =
+    LazyLock::new(|| smol::channel::bounded(1));
+
+/// Signal the root view to drain queued Finder opens, remote requests,
+/// presence updates, or state queries. Non-blocking and coalescing.
+pub(crate) fn wake() {
+    let _ = WAKEUP.0.try_send(());
+}
+
+/// Wait until [`wake`] signals that new work may be queued.
+pub(crate) async fn next_wakeup() {
+    let _ = WAKEUP.1.recv().await;
+}
+
 /// Requests the listener accepted, for the root view to drain.
 static PENDING: Mutex<Vec<Request>> = Mutex::new(Vec::new());
 
@@ -263,13 +287,14 @@ pub(crate) fn answer_state(state: Value) {
     }
 }
 
-/// Park a state request for the window's poll and wait for its answer.
+/// Park a state request for the window and wait for its answer.
 fn ask_window_for_state() -> Result<Value, String> {
     let (sender, receiver) = mpsc::channel();
     STATE_WAITERS
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .push(sender);
+    wake();
     receiver
         .recv_timeout(STATE_TIMEOUT)
         .map_err(|_| "the window did not answer within 5s".to_string())
@@ -298,6 +323,7 @@ pub(crate) fn serve() {
                                 .lock()
                                 .unwrap_or_else(PoisonError::into_inner)
                                 .push(request);
+                            wake();
                         },
                         ask_window_for_state,
                     )
@@ -406,36 +432,75 @@ fn private_file(path: &Path) -> std::io::Result<std::fs::File> {
     }
 }
 
+struct ActiveConnectionGuard(Arc<AtomicUsize>);
+
+impl Drop for ActiveConnectionGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+    }
+}
+
 fn accept_loop(
     (listener, token): (TcpListener, String),
-    accept: impl Fn(Request),
-    state: impl Fn() -> Result<Value, String>,
+    accept: impl Fn(Request) + Send + 'static,
+    state: impl Fn() -> Result<Value, String> + Send + Sync + 'static,
 ) {
+    let token: Arc<str> = Arc::from(token);
+    let accept = Arc::new(Mutex::new(accept));
+    let state = Arc::new(state);
+    let active = Arc::new(AtomicUsize::new(0));
     for stream in listener.incoming() {
         let Ok(stream) = stream else { continue };
-        // One connection at a time is plenty for a command a person or an
-        // agent runs; the timeouts keep a stalled one from holding the rest.
-        let reply = match receive(&stream, &token) {
-            Ok(Incoming::Open(request)) => {
-                accept(request);
-                json!({"ok": true})
-            }
-            Ok(Incoming::State) => match state() {
-                Ok(state) => json!({"ok": true, "state": state}),
-                Err(message) => json!({"error": message, "kind": "timeout"}),
-            },
-            Ok(Incoming::Presence(update)) => {
-                PRESENCE
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .push(update);
-                json!({"ok": true})
-            }
-            Err(message) => json!({"error": message}),
-        };
-        let mut stream = stream;
-        let _ = writeln!(stream, "{reply}").and_then(|_| stream.flush());
+        let prev = active.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        if prev >= MAX_CONCURRENT_CONNECTIONS {
+            active.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+            let mut stream = stream;
+            let reply = json!({"error": "too many concurrent connections"});
+            let _ = writeln!(stream, "{reply}").and_then(|_| stream.flush());
+            continue;
+        }
+        let guard = ActiveConnectionGuard(Arc::clone(&active));
+        let token = Arc::clone(&token);
+        let accept = Arc::clone(&accept);
+        let state = Arc::clone(&state);
+        // Handle each connection on its own thread (bounded by
+        // `MAX_CONCURRENT_CONNECTIONS`) so a `State` request waiting up to 5s
+        // does not block concurrent `open` or `presence` connections.
+        let _ = std::thread::Builder::new()
+            .name("ducklocal-open-conn".into())
+            .spawn(move || {
+                let _guard = guard;
+                handle_connection(stream, &token, &accept, &*state);
+            });
     }
+}
+
+fn handle_connection(
+    mut stream: TcpStream,
+    token: &str,
+    accept: &Mutex<impl Fn(Request)>,
+    state: &(impl Fn() -> Result<Value, String> + ?Sized),
+) {
+    let reply = match receive(&stream, token) {
+        Ok(Incoming::Open(request)) => {
+            accept.lock().unwrap_or_else(PoisonError::into_inner)(request);
+            json!({"ok": true})
+        }
+        Ok(Incoming::State) => match state() {
+            Ok(state) => json!({"ok": true, "state": state}),
+            Err(message) => json!({"error": message, "kind": "timeout"}),
+        },
+        Ok(Incoming::Presence(update)) => {
+            PRESENCE
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(update);
+            wake();
+            json!({"ok": true})
+        }
+        Err(message) => json!({"error": message}),
+    };
+    let _ = writeln!(stream, "{reply}").and_then(|_| stream.flush());
 }
 
 fn receive(stream: &TcpStream, token: &str) -> Result<Incoming, String> {
@@ -518,7 +583,7 @@ fn exchange_with(
         .and_then(|_| stream.flush())
         .map_err(|e| Unreachable::Refused(e.to_string()))?;
     let mut reply = String::new();
-    BufReader::new(&stream)
+    BufReader::new((&stream).take(MAX_RESPONSE_BYTES))
         .read_line(&mut reply)
         .map_err(|e| Unreachable::Refused(e.to_string()))?;
     let reply: serde_json::Value = serde_json::from_str(&reply).map_err(|_| {
@@ -986,6 +1051,46 @@ mod tests {
             Err(Unreachable::Refused(message)) if message == "wrong token"
         ));
         assert!(rx.recv_timeout(Duration::from_millis(200)).is_err());
+    }
+
+    #[test]
+    fn a_slow_state_request_does_not_block_concurrent_open() {
+        let dir = scratch("concurrent-state-open");
+        let listening = listen(&dir).unwrap();
+        let (tx, rx) = mpsc::channel();
+        let (state_entered_tx, state_entered_rx) = mpsc::channel();
+        let (release_state_tx, release_state_rx) = mpsc::channel();
+        let state_entered_tx = Mutex::new(Some(state_entered_tx));
+        let release_state_rx = Mutex::new(release_state_rx);
+        std::thread::spawn(move || {
+            accept_loop(
+                listening,
+                move |r| tx.send(r).unwrap(),
+                move || {
+                    if let Some(entered) = state_entered_tx.lock().unwrap().take() {
+                        let _ = entered.send(());
+                    }
+                    let _ = release_state_rx
+                        .lock()
+                        .unwrap()
+                        .recv_timeout(Duration::from_secs(5));
+                    Ok(json!({"tabs": []}))
+                },
+            )
+        });
+
+        let state_dir = dir.clone();
+        let state_thread = std::thread::spawn(move || fetch_state(&state_dir));
+        state_entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("state handler should be entered");
+
+        // While the state request is still parked, an open request succeeds immediately.
+        deliver(&dir, &request()).unwrap();
+        assert_eq!(rx.recv_timeout(Duration::from_secs(5)).unwrap(), request());
+
+        let _ = release_state_tx.send(());
+        assert_eq!(state_thread.join().unwrap().unwrap()["tabs"], json!([]));
     }
 
     #[test]

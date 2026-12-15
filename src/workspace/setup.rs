@@ -213,9 +213,10 @@ pub fn command_status() -> CommandStatus {
     };
     let dir = exe.parent().map(Path::to_path_buf).unwrap_or_default();
     match user_path() {
-        Ok(path)
+        Ok(Some(path))
             if path
                 .split(';')
+                .filter(|entry| !entry.is_empty())
                 .any(|entry| same_file(Path::new(entry), &dir)) =>
         {
             CommandStatus::Installed(exe)
@@ -227,11 +228,69 @@ pub fn command_status() -> CommandStatus {
 /// The user-scope `Path`, read from the registry rather than this process's
 /// environment, which does not see a change made after it started.
 #[cfg(windows)]
-fn user_path() -> Result<String> {
-    powershell(
-        "[Environment]::GetEnvironmentVariable('Path', 'User')",
-        None,
-    )
+fn user_path() -> Result<Option<String>> {
+    use windows_sys::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_MORE_DATA, ERROR_SUCCESS};
+    use windows_sys::Win32::System::Registry::{
+        RegGetValueW, HKEY_CURRENT_USER, RRF_NOEXPAND, RRF_RT_REG_EXPAND_SZ, RRF_RT_REG_SZ,
+    };
+
+    let subkey: Vec<u16> = "Environment\0".encode_utf16().collect();
+    let value: Vec<u16> = "Path\0".encode_utf16().collect();
+    let flags = RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ | RRF_NOEXPAND;
+
+    let mut bytes: u32 = 0;
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            subkey.as_ptr(),
+            value.as_ptr(),
+            flags,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &mut bytes,
+        )
+    };
+    if status == ERROR_FILE_NOT_FOUND {
+        return Ok(None);
+    }
+    if status != ERROR_SUCCESS {
+        bail!("RegGetValueW failed with Windows error {status}");
+    }
+    if bytes == 0 {
+        return Ok(Some(String::new()));
+    }
+
+    for _ in 0..3 {
+        let len_u16 = (bytes as usize).div_ceil(2);
+        let mut buf = vec![0u16; len_u16];
+        let mut written = (buf.len() * 2) as u32;
+        let status = unsafe {
+            RegGetValueW(
+                HKEY_CURRENT_USER,
+                subkey.as_ptr(),
+                value.as_ptr(),
+                flags,
+                std::ptr::null_mut(),
+                buf.as_mut_ptr().cast(),
+                &mut written,
+            )
+        };
+        if status == ERROR_MORE_DATA {
+            bytes = written;
+            continue;
+        }
+        if status == ERROR_FILE_NOT_FOUND {
+            return Ok(None);
+        }
+        if status != ERROR_SUCCESS {
+            bail!("RegGetValueW failed with Windows error {status}");
+        }
+        let units = (written as usize) / 2;
+        let slice = &buf[..units.min(buf.len())];
+        let end = slice.iter().position(|&c| c == 0).unwrap_or(slice.len());
+        return Ok(Some(String::from_utf16_lossy(&slice[..end])));
+    }
+    bail!("RegGetValueW kept reporting ERROR_MORE_DATA")
 }
 
 #[cfg(windows)]

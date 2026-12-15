@@ -515,7 +515,7 @@ fn attr_doc(name: &str) -> Option<&'static str> {
         "order_by" => "**order_by**\n\nOptional, in a metric query: output columns to sort by, `:desc` for descending: `order_by = [\"revenue:desc\"]`. Default: the `by` columns.",
         "limit" => "**limit**\n\nOptional, in a metric query: at most this many rows.",
         "model" => "**model**\n\nThe semantic model this dashboard's metric queries ask: a file, or a folder holding `model.ossie.yaml`, relative to this file. Left out, the `model.ossie.yaml` in this file's folder or one above it.",
-        "type" => "**type**\n\nThe plot's kind: one of `line`, `bar`, `area`, `scatter`, `pie`, `map`, `timeline`, `table`, `card`, `text`.",
+        "type" => "**type**\n\nThe plot's kind: one of `line`, `bar`, `stacked_bar`, `area`, `scatter`, `pie`, `heatmap`, `histogram`, `map`, `timeline`, `table`, `card`, `text`.",
         "query" => "**query**\n\nThe query block this plot draws: `query = query.some_name`.",
         "x" => "**x**\n\nA column of the query's result, as a bare identifier or a quoted string; a `pie`'s slices. Not for a `map` or a `card`, and optional for a `table`.",
         "y" => "**y**\n\nThe numeric column the plot draws; a `pie`'s slice sizes. Optional for `table`, not for a `map`.",

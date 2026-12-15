@@ -13,7 +13,9 @@ use super::ast::Sql;
 use super::model::{self, Model};
 use super::{compile, Refusal};
 
-pub(crate) use super::compile::{Order, Request, GRAINS};
+#[cfg(test)]
+pub(crate) use super::compile::GRAINS;
+pub(crate) use super::compile::{Order, Request};
 
 /// What puts the definitions a model's datasets read in front of its
 /// compiled SQL, or says why it cannot.
@@ -21,6 +23,7 @@ pub(crate) type Expand<'a> = &'a dyn Fn(&str) -> Result<String, String>;
 
 /// What can be asked of a model: every metric, and every field to break the
 /// metrics down by.
+#[cfg(test)]
 #[derive(Debug, Clone)]
 pub(crate) struct Vocabulary {
     pub name: String,
@@ -29,6 +32,7 @@ pub(crate) struct Vocabulary {
     pub datasets: Vec<DatasetEntry>,
 }
 
+#[cfg(test)]
 #[derive(Debug, Clone)]
 pub(crate) struct MetricEntry {
     pub name: String,
@@ -38,12 +42,14 @@ pub(crate) struct MetricEntry {
     pub problem: Option<Refusal>,
 }
 
+#[cfg(test)]
 #[derive(Debug, Clone)]
 pub(crate) struct DatasetEntry {
     pub name: String,
     pub fields: Vec<FieldEntry>,
 }
 
+#[cfg(test)]
 #[derive(Debug, Clone)]
 pub(crate) struct FieldEntry {
     pub name: String,
@@ -65,8 +71,10 @@ pub(crate) struct Ready {
     /// the model's datasets are a dashboard's, after a comment naming the
     /// request and the model: what the query tab gets.
     pub runnable: String,
+    #[cfg_attr(not(test), allow(dead_code))]
     pub columns: Vec<String>,
     /// The dataset the metrics count the rows of.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub base: String,
 }
 
@@ -77,6 +85,7 @@ pub(crate) struct Session {
 
 impl Session {
     /// Load the model at `path`, and say what can be asked of it.
+    #[cfg(test)]
     pub(crate) fn open(path: &Path) -> Result<(Self, Vocabulary), Refusal> {
         let session = Self::load(path)?;
         let vocabulary = session.vocabulary();
@@ -90,6 +99,7 @@ impl Session {
         Ok(Self { sql, model })
     }
 
+    #[cfg(test)]
     fn vocabulary(&self) -> Vocabulary {
         let (model, sql) = (&self.model, &self.sql);
         let metrics = model

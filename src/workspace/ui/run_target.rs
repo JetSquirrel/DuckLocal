@@ -78,40 +78,48 @@ impl RunTargets {
         }
     }
 
-    fn save(&self) {
-        let join = |items: Vec<String>| items.join("\n");
-        let _ = crate::storage::history::set_setting(
-            KNOWN_KEY,
-            &join(self.known.iter().map(Place::address).collect()),
-        );
-        let _ = crate::storage::history::set_setting(CURRENT_KEY, &self.current.address());
-        let _ = crate::storage::history::set_setting(CONSENTED_KEY, &join(self.consented.clone()));
+    fn save(&self, cx: &App) {
+        let known = self
+            .known
+            .iter()
+            .map(Place::address)
+            .collect::<Vec<_>>()
+            .join("\n");
+        let current = self.current.address();
+        let consented = self.consented.join("\n");
+        cx.background_executor()
+            .spawn(async move {
+                let _ = crate::storage::history::set_setting(KNOWN_KEY, &known);
+                let _ = crate::storage::history::set_setting(CURRENT_KEY, &current);
+                let _ = crate::storage::history::set_setting(CONSENTED_KEY, &consented);
+            })
+            .detach();
     }
 
     /// Add `place` if it is new, and pick it.
-    pub(crate) fn add(&mut self, place: Place) {
+    pub(crate) fn add(&mut self, place: Place, cx: &App) {
         if !place.is_local() && !self.known.contains(&place) {
             self.known.push(place.clone());
         }
         self.current = place;
-        self.save();
+        self.save(cx);
     }
 
-    pub(crate) fn pick(&mut self, place: Place) {
+    pub(crate) fn pick(&mut self, place: Place, cx: &App) {
         self.current = place;
-        self.save();
+        self.save(cx);
     }
 
     /// Forget a remote target and the consent given to it; Run goes back
     /// to this machine if it was the one picked.
-    pub(crate) fn forget(&mut self, place: &Place) {
+    pub(crate) fn forget(&mut self, place: &Place, cx: &App) {
         self.known.retain(|known| known != place);
         let address = place.address();
         self.consented.retain(|consented| *consented != address);
         if self.current == *place {
             self.current = Place::Local;
         }
-        self.save();
+        self.save(cx);
     }
 
     /// Whether Run may send to the current target without asking first.
@@ -119,12 +127,12 @@ impl RunTargets {
         self.current.is_local() || self.consented.contains(&self.current.address())
     }
 
-    pub(crate) fn consent(&mut self) {
+    pub(crate) fn consent(&mut self, cx: &App) {
         let address = self.current.address();
         if !self.consented.contains(&address) {
             self.consented.push(address);
         }
-        self.save();
+        self.save(cx);
     }
 }
 

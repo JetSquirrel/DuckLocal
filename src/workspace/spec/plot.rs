@@ -103,7 +103,7 @@ fn nice_ticks(min: f64, max: f64, count: usize) -> Vec<f64> {
 /// [`nice_ticks`] over the data alone, zero left out unless the data reach
 /// it: a scatter's axes show where its points are, not how far they sit from
 /// zero.
-fn nice_ticks_over(min: f64, max: f64, count: usize) -> Vec<f64> {
+pub(super) fn nice_ticks_over(min: f64, max: f64, count: usize) -> Vec<f64> {
     if !(min.is_finite() && max.is_finite()) {
         return vec![0.];
     }
@@ -164,10 +164,10 @@ fn one_year(points: &[Arc<PlotPoint>]) -> bool {
     };
     let mut years = points.iter().map(|p| {
         let band: &str = &p.band;
-        is_date(band).then(|| band[..4].to_string())
+        is_date(band).then(|| &band[..4])
     });
     match years.next() {
-        Some(Some(first)) => years.all(|y| y.as_deref() == Some(&first)),
+        Some(Some(first)) => years.all(|y| y == Some(first)),
         _ => false,
     }
 }
@@ -475,8 +475,9 @@ impl GroupedBars {
         bounds: Bounds<Pixels>,
     ) -> Option<SharedString> {
         let (x, y) = (position.x.as_f32(), position.y.as_f32());
-        let (band_scale, _) = self.scales(bounds);
-        let index = match self.layout(bounds) {
+        let layout = self.layout(bounds);
+        let band_scale = self.band_scale(bounds, layout);
+        let index = match layout {
             Layout::Columns => {
                 let baseline = bounds.size.height.as_f32() - axis_gap();
                 if y > baseline || y < 0. {
@@ -494,23 +495,12 @@ impl GroupedBars {
         self.points.get(index).map(|d| d.band.clone())
     }
 
-    /// The band and value scales for `bounds`, shared by `paint` and the
-    /// tooltip so the bars and the hover band stay aligned. The value scale
-    /// spans the data and zero, so a bar always grows from the zero line.
-    fn scales(&self, bounds: Bounds<Pixels>) -> (ScaleBand<SharedString>, ScaleLinear<f64>) {
-        let width = bounds.size.width.as_f32();
-        let height = bounds.size.height.as_f32();
-        let (band_range, value_range) = match self.layout(bounds) {
-            Layout::Columns => {
-                let top = TOP_GAP
-                    + if self.values_shown(width) {
-                        LABEL_HEIGHT
-                    } else {
-                        0.
-                    };
-                ([0., width], [height - axis_gap(), top])
-            }
-            Layout::Rows { gutter, room } => ([0., height], [gutter, (width - room).max(gutter)]),
+    /// The band scale for `bounds` and `layout`, shared by `paint`, hit-testing
+    /// and the tooltip so the bars and hover band stay aligned.
+    fn band_scale(&self, bounds: Bounds<Pixels>, layout: Layout) -> ScaleBand<SharedString> {
+        let band_range = match layout {
+            Layout::Columns => [0., bounds.size.width.as_f32()],
+            Layout::Rows { .. } => [0., bounds.size.height.as_f32()],
         };
         // The paddings are the catalog `BarChart`'s, so a band sits where a
         // single-series chart would put it; the cap keeps each bar of the
@@ -524,21 +514,45 @@ impl GroupedBars {
         } else {
             (0.4, 0.2, MAX_BAR_WIDTH * self.series.len().max(1) as f32)
         };
-        let band = ScaleBand::new(self.points.iter().map(|d| d.band.clone()), band_range)
+        ScaleBand::new(self.points.iter().map(|d| d.band.clone()), band_range)
             .padding_inner(inner)
             .padding_outer(outer)
-            .max_band_width(widest);
+            .max_band_width(widest)
+    }
+
+    /// The value scale for `bounds` and `layout`, spanning the data and zero so
+    /// a bar always grows from the zero line. Reuses precomputed `marks` when
+    /// stacked.
+    fn value_scale(
+        &self,
+        bounds: Bounds<Pixels>,
+        layout: Layout,
+        marks: &[Mark],
+    ) -> ScaleLinear<f64> {
+        let width = bounds.size.width.as_f32();
+        let height = bounds.size.height.as_f32();
+        let value_range = match layout {
+            Layout::Columns => {
+                let top = TOP_GAP
+                    + if self.values_shown(width) {
+                        LABEL_HEIGHT
+                    } else {
+                        0.
+                    };
+                [height - axis_gap(), top]
+            }
+            Layout::Rows { gutter, room } => [gutter, (width - room).max(gutter)],
+        };
         // A stack reaches as far as its parts on one side of zero add up to.
         let ends: Vec<f64> = if self.stacked {
-            self.marks().iter().map(|m| m.hi).collect()
+            marks.iter().map(|m| m.hi).collect()
         } else {
             self.points
                 .iter()
                 .flat_map(|d| d.values.iter().copied())
                 .collect()
         };
-        let value = ScaleLinear::new(ends.into_iter().chain(Some(0.)), value_range);
-        (band, value)
+        ScaleLinear::new(ends.into_iter().chain(Some(0.)), value_range)
     }
 
     /// A histogram's axis: the edges between its ranges, each under the
@@ -600,6 +614,7 @@ impl GroupedBars {
         layout: Layout,
         band_scale: ScaleBand<SharedString>,
         value_scale: ScaleLinear<f64>,
+        marks: Vec<Mark>,
         zero: f32,
         bounds: &Bounds<Pixels>,
         window: &mut Window,
@@ -620,7 +635,6 @@ impl GroupedBars {
         // Square ends, as a tool's bars are: a rounded tip on a short bar
         // drew a blob, not a bar.
         {
-            let marks = self.marks();
             let (band_scale, value_scale) = (band_scale.clone(), value_scale.clone());
             let base_scale = value_scale.clone();
             let selected = self.selected.clone();
@@ -737,7 +751,9 @@ impl IntoElement for GroupedBars {
 impl Plot for GroupedBars {
     fn paint(&mut self, bounds: Bounds<Pixels>, window: &mut Window, cx: &mut App) {
         let layout = self.layout(bounds);
-        let (band_scale, value_scale) = self.scales(bounds);
+        let marks = self.marks();
+        let band_scale = self.band_scale(bounds, layout);
+        let value_scale = self.value_scale(bounds, layout, &marks);
         let band_width = band_scale.band_width();
         let width = bounds.size.width.as_f32();
         let height = bounds.size.height.as_f32();
@@ -807,7 +823,16 @@ impl Plot for GroupedBars {
                     .stroke(cx.theme().chart_grid)
                     .paint(&bounds, window);
 
-                self.paint_bars(layout, band_scale, value_scale, zero, &bounds, window, cx);
+                self.paint_bars(
+                    layout,
+                    band_scale,
+                    value_scale,
+                    marks,
+                    zero,
+                    &bounds,
+                    window,
+                    cx,
+                );
             }
             Layout::Rows { gutter, room } => {
                 PlotAxis::new()
@@ -852,7 +877,16 @@ impl Plot for GroupedBars {
                     .stroke(cx.theme().chart_grid)
                     .paint(&bounds, window);
 
-                self.paint_bars(layout, band_scale, value_scale, zero, &bounds, window, cx);
+                self.paint_bars(
+                    layout,
+                    band_scale,
+                    value_scale,
+                    marks,
+                    zero,
+                    &bounds,
+                    window,
+                    cx,
+                );
             }
         }
     }
@@ -867,8 +901,9 @@ impl Plot for GroupedBars {
         bounds: Bounds<Pixels>,
         _cx: &App,
     ) -> Option<TooltipState> {
-        let (band_scale, _) = self.scales(bounds);
-        match self.layout(bounds) {
+        let layout = self.layout(bounds);
+        let band_scale = self.band_scale(bounds, layout);
+        match layout {
             Layout::Columns => {
                 // The axis labels below the baseline are not a band.
                 let baseline = bounds.size.height.as_f32() - axis_gap();
@@ -906,12 +941,13 @@ impl Plot for GroupedBars {
         cx: &mut App,
     ) -> Option<AnyElement> {
         let d = self.points.get(state.index)?;
-        let (band_scale, _) = self.scales(bounds);
+        let layout = self.layout(bounds);
+        let band_scale = self.band_scale(bounds, layout);
         let palette = palette(cx);
 
         // The hovered band highlights whole, the way the catalog's bar chart
         // highlights its bar; the tooltip lists the series the band has.
-        let cross_line = match self.layout(bounds) {
+        let cross_line = match layout {
             Layout::Columns => {
                 CrossLine::new(state.cross_line).span(0., bounds.size.height.as_f32() - axis_gap())
             }
@@ -1039,14 +1075,14 @@ impl Heatmap {
 }
 
 /// The least and the most value a heatmap's present cells hold.
-fn heat_range(points: &[Arc<PlotPoint>]) -> (f64, f64) {
+pub(super) fn heat_range(points: &[Arc<PlotPoint>]) -> (f64, f64) {
     points
         .iter()
         .flat_map(|d| {
             d.values
                 .iter()
                 .zip(&d.present)
-                .filter(|(_, present)| **present)
+                .filter(|(value, present)| **present && value.is_finite())
                 .map(|(value, _)| *value)
         })
         .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), v| {
@@ -1300,11 +1336,9 @@ impl XScale {
         match self {
             XScale::Bands(scale) => scale.nearest_index(x),
             XScale::Numbers { .. } => (0..self.len())
-                .min_by(|&a, &b| {
-                    let off = |i| self.tick_at(i).map_or(f32::MAX, |t| (t - x).abs());
-                    off(a).total_cmp(&off(b))
-                })
-                .unwrap_or(0),
+                .map(|i| (i, self.tick_at(i).map_or(f32::MAX, |t| (t - x).abs())))
+                .min_by(|a, b| a.1.total_cmp(&b.1))
+                .map_or(0, |(i, _)| i),
         }
     }
 
@@ -1436,13 +1470,23 @@ impl SeriesPlot {
     /// gutter, and y spans the round ticks, so the top gridline is a round
     /// number at or above the largest value.
     fn scales(&self, bounds: Bounds<Pixels>, axis: &ValueAxis) -> (XScale, ScaleLinear<f64>) {
+        let x_ticks = self.x_ticks(bounds.size.width.as_f32());
+        self.scales_with_x_ticks(bounds, axis, &x_ticks)
+    }
+
+    fn scales_with_x_ticks(
+        &self,
+        bounds: Bounds<Pixels>,
+        axis: &ValueAxis,
+        x_ticks: &[f64],
+    ) -> (XScale, ScaleLinear<f64>) {
         let height = bounds.size.height.as_f32() - axis_gap();
         let width = bounds.size.width.as_f32();
         let left = (axis.gutter + X_INSET).min(width);
         let range = [left, (width - X_INSET).max(left)];
         let x = match &self.xs {
             Some(xs) => XScale::Numbers {
-                scale: ScaleLinear::new(xs.iter().copied().chain(self.x_ticks(width)), range),
+                scale: ScaleLinear::new(xs.iter().copied().chain(x_ticks.iter().copied()), range),
                 xs: xs.clone(),
             },
             None => XScale::Bands(ScalePoint::new(
@@ -1476,20 +1520,7 @@ impl SeriesPlot {
     /// The runs of points series `s` draws as one stroke: a NULL ends one, and
     /// a band the query has no row for doesn't.
     fn strokes(&self, s: usize) -> Vec<std::ops::Range<usize>> {
-        let mut strokes = Vec::new();
-        let mut start = 0;
-        for (i, point) in self.points.iter().enumerate() {
-            if point.is_gap(s) {
-                if start < i {
-                    strokes.push(start..i);
-                }
-                start = i + 1;
-            }
-        }
-        if start < self.points.len() {
-            strokes.push(start..self.points.len());
-        }
-        strokes
+        strokes(&self.points, s)
     }
 
     /// Which series the hovered band has, in series order: the dots
@@ -1503,6 +1534,25 @@ impl SeriesPlot {
     }
 }
 
+/// The runs of points series `s` draws as one stroke: a NULL ends one, and
+/// a band the query has no row for doesn't.
+pub(super) fn strokes(points: &[Arc<PlotPoint>], s: usize) -> Vec<std::ops::Range<usize>> {
+    let mut strokes = Vec::new();
+    let mut start = 0;
+    for (i, point) in points.iter().enumerate() {
+        if point.is_gap(s) {
+            if start < i {
+                strokes.push(start..i);
+            }
+            start = i + 1;
+        }
+    }
+    if start < points.len() {
+        strokes.push(start..points.len());
+    }
+    strokes
+}
+
 impl IntoElement for SeriesPlot {
     type Element = PlotElement<Self>;
 
@@ -1513,10 +1563,11 @@ impl IntoElement for SeriesPlot {
 
 impl Plot for SeriesPlot {
     fn paint(&mut self, bounds: Bounds<Pixels>, window: &mut Window, cx: &mut App) {
-        let axis = self.value_axis();
-        let (x, y) = self.scales(bounds, &axis);
         let height = bounds.size.height.as_f32() - axis_gap();
         let width = bounds.size.width.as_f32();
+        let axis = self.value_axis();
+        let x_ticks = self.x_ticks(width);
+        let (x, y) = self.scales_with_x_ticks(bounds, &axis, &x_ticks);
         let palette = palette(cx);
         let muted = cx.theme().muted_foreground;
         // The axis line and the grid run right of the value labels, not
@@ -1561,9 +1612,8 @@ impl Plot for SeriesPlot {
             }
             // Round numbers along a numeric axis, not the points' own values.
             XScale::Numbers { scale, .. } => {
-                let ticks = self.x_ticks(width);
-                let names = format_ticks(&ticks);
-                ticks
+                let names = format_ticks(&x_ticks);
+                x_ticks
                     .iter()
                     .zip(names)
                     .enumerate()
@@ -1572,7 +1622,7 @@ impl Plot for SeriesPlot {
                         Some(
                             AxisText::new(name, px(tick), muted)
                                 .font_size(px(LABEL_SIZE))
-                                .align(point_label_align(i, ticks.len())),
+                                .align(point_label_align(i, x_ticks.len())),
                         )
                     })
                     .collect()
@@ -1734,19 +1784,22 @@ impl Plot for SeriesPlot {
         let (x, y) = self.scales(bounds, &axis);
         let index = match &x {
             // Dots, not columns: the one nearest the pointer, across and up.
-            XScale::Numbers { .. } if !self.time_x => (0..self.points.len()).min_by(|&a, &b| {
-                let off = |i: usize| {
-                    let d = &self.points[i];
-                    let s = d.present.iter().position(|p| *p).unwrap_or(0);
-                    match (x.tick_at(i), y.tick(&d.values[s])) {
-                        (Some(tx), Some(ty)) => {
-                            (tx - position.x.as_f32()).powi(2) + (ty - position.y.as_f32()).powi(2)
-                        }
-                        _ => f32::MAX,
-                    }
-                };
-                off(a).total_cmp(&off(b))
-            })?,
+            XScale::Numbers { .. } if !self.time_x => {
+                let px_x = position.x.as_f32();
+                let px_y = position.y.as_f32();
+                (0..self.points.len())
+                    .map(|i| {
+                        let d = &self.points[i];
+                        let s = d.present.iter().position(|p| *p).unwrap_or(0);
+                        let dist = match (x.tick_at(i), y.tick(&d.values[s])) {
+                            (Some(tx), Some(ty)) => (tx - px_x).powi(2) + (ty - px_y).powi(2),
+                            _ => f32::MAX,
+                        };
+                        (i, dist)
+                    })
+                    .min_by(|a, b| a.1.total_cmp(&b.1))?
+                    .0
+            }
             _ => x.nearest_index(position.x.as_f32()),
         };
         let d = self.points.get(index)?;

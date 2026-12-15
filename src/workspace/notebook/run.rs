@@ -416,10 +416,25 @@ pub(crate) fn last_runs<'a>(
     record: &'a Value,
     base: &Path,
 ) -> Vec<Option<LastRun<'a>>> {
+    #[derive(PartialEq, Eq, Hash)]
+    struct SourceKey<'a> {
+        remote: bool,
+        reference: Option<&'a str>,
+        exists: Option<bool>,
+        sha256: Option<&'a str>,
+        size: Option<u64>,
+        modified: Option<&'a str>,
+        files: Option<u64>,
+    }
+
     let entries = entries_for(doc, record);
     let mut runs: Vec<Option<LastRun<'a>>> = Vec::with_capacity(doc.cells.len());
     // A table name, lower-cased, and the cell (from 1) that last made it.
     let mut makers: HashMap<String, usize> = HashMap::new();
+    // Memoize file/database checks so multi-cell notebooks reading the same
+    // source or database do not re-hash it once per cell.
+    let mut source_statuses: HashMap<SourceKey<'a>, SourceStatus> = HashMap::new();
+    let mut db_prints: HashMap<&'a str, Value> = HashMap::new();
     for (ix, (cell, entry)) in doc.cells.iter().zip(entries).enumerate() {
         let Some(entry) = entry else {
             runs.push(None);
@@ -446,7 +461,20 @@ pub(crate) fn last_runs<'a>(
         }
         for source in entry["sources"].as_array().into_iter().flatten() {
             let name = source["ref"].as_str().unwrap_or("?");
-            match lineage::source_status(source, base) {
+            let seen = &source["seen"];
+            let key = SourceKey {
+                remote: source["remote"] == json!(true),
+                reference: source["ref"].as_str(),
+                exists: seen["exists"].as_bool(),
+                sha256: seen["sha256"].as_str(),
+                size: seen["size"].as_u64(),
+                modified: seen["modified"].as_str(),
+                files: seen["files"].as_u64(),
+            };
+            let status = *source_statuses
+                .entry(key)
+                .or_insert_with(|| lineage::source_status(source, base));
+            match status {
                 SourceStatus::Same => {}
                 SourceStatus::Changed => {
                     changed.push(Reason::new("notebook.since.source_changed", &[name]))
@@ -462,7 +490,10 @@ pub(crate) fn last_runs<'a>(
         let database = entry.get("database").filter(|d| !d.is_null());
         if let Some(database) = database {
             let path = database["path"].as_str().unwrap_or("");
-            if !lineage::same_print(&database["seen"], &lineage::fingerprint(Path::new(path))) {
+            let now = db_prints
+                .entry(path)
+                .or_insert_with(|| lineage::fingerprint(Path::new(path)));
+            if !lineage::same_print(&database["seen"], now) {
                 changed.push(Reason::new("notebook.since.database_changed", &[path]));
             }
         }

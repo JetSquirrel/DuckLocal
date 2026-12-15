@@ -157,6 +157,9 @@ pub(crate) fn visible(
 /// Drop the least recently drawn tiles past `MAX_READY`, never one drawn in
 /// this frame. Returns their images, for the atlas to release.
 fn evict(tiles: &mut Tiles, frame: u64) -> Vec<Arc<RenderImage>> {
+    if tiles.entries.len() <= MAX_READY {
+        return Vec::new();
+    }
     let mut ready: Vec<(u64, TileKey)> = tiles
         .entries
         .iter()

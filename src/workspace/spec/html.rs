@@ -248,9 +248,9 @@ fn table(out: &mut String, result: Option<&QueryResult>) {
     }
 }
 
-/// Swatches for each series, when there is more than one to tell apart.
+/// Swatches for each entry in `names`.
 fn legend(out: &mut String, names: &[(String, Option<usize>)]) {
-    if names.len() < 2 {
+    if names.is_empty() {
         return;
     }
     out.push_str("<ul class=\"legend\">");
@@ -274,31 +274,14 @@ fn color(slot: Option<usize>) -> String {
     }
 }
 
-/// Round axis bounds and the ticks between them, 0 included.
+/// Round axis bounds and the ticks between them.
 fn ticks(lo: f64, hi: f64) -> Vec<f64> {
     let (lo, hi) = if lo == hi {
         (lo.min(0.), hi.max(lo + 1.))
     } else {
         (lo, hi)
     };
-    let raw = (hi - lo) / 4.;
-    let magnitude = 10f64.powf(raw.log10().floor());
-    let step = [1., 2., 2.5, 5., 10.]
-        .iter()
-        .map(|m| m * magnitude)
-        .find(|step| *step >= raw)
-        .unwrap_or(raw);
-    let start = (lo / step).floor() * step;
-    let mut out = Vec::new();
-    let mut t = start;
-    loop {
-        out.push((t * 1e9).round() / 1e9);
-        if t >= hi - step * 1e-9 || out.len() > 20 {
-            break;
-        }
-        t += step;
-    }
-    out
+    super::plot::nice_ticks_over(lo, hi, 4)
 }
 
 fn tick_labels(format: Option<NumberFormat>, ticks: &[f64]) -> Vec<String> {
@@ -480,17 +463,17 @@ fn chart(out: &mut String, plot: &PreparedPlot) {
         for s in 0..series {
             let stroke = color(Some(plot.slot(s)));
             if kind != "scatter" {
-                // A run of present points is one path; a gap breaks it.
-                let mut runs: Vec<Vec<(f64, f64)>> = vec![Vec::new()];
-                for (i, point) in points.iter().enumerate() {
-                    match point.values.get(s) {
-                        Some(v) if present(i, s) && v.is_finite() => {
-                            runs.last_mut().unwrap().push((x(i), y(*v)));
-                        }
-                        _ => runs.push(Vec::new()),
+                // A run of present points is one path; a NULL breaks it.
+                for range in super::plot::strokes(points, s) {
+                    let run: Vec<(f64, f64)> = range
+                        .filter_map(|i| {
+                            let v = points[i].values.get(s)?;
+                            (present(i, s) && v.is_finite()).then(|| (x(i), y(*v)))
+                        })
+                        .collect();
+                    if run.is_empty() {
+                        continue;
                     }
-                }
-                for run in runs.iter().filter(|run| !run.is_empty()) {
                     let line: Vec<String> = run
                         .iter()
                         .map(|(px, py)| format!("{px:.1},{py:.1}"))
@@ -547,7 +530,9 @@ fn chart(out: &mut String, plot: &PreparedPlot) {
         .enumerate()
         .map(|(s, name)| (name.clone(), Some(plot.slot(s))))
         .collect();
-    legend(out, &names);
+    if names.len() >= 2 {
+        legend(out, &names);
+    }
 }
 
 fn pie(out: &mut String, plot: &PreparedPlot) {
@@ -632,29 +617,13 @@ fn pie(out: &mut String, plot: &PreparedPlot) {
             )
         })
         .collect();
-    out.push_str("<ul class=\"legend\">");
-    for (name, slot) in &names {
-        let _ = write!(
-            out,
-            "<li><i style=\"background:{}\"></i>{}</li>",
-            color(*slot),
-            escape(name)
-        );
-    }
-    out.push_str("</ul></div>");
+    legend(out, &names);
+    out.push_str("</div>");
 }
 
 /// x's bands across, the series down, each cell shaded by its value.
 fn heatmap(out: &mut String, plot: &PreparedPlot) {
-    let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
-    for point in &plot.points {
-        for (s, v) in point.values.iter().enumerate() {
-            if point.present.get(s).copied().unwrap_or(true) && v.is_finite() {
-                lo = lo.min(*v);
-                hi = hi.max(*v);
-            }
-        }
-    }
+    let (lo, hi) = super::plot::heat_range(&plot.points);
     if !lo.is_finite() {
         let _ = write!(
             out,
@@ -669,14 +638,15 @@ fn heatmap(out: &mut String, plot: &PreparedPlot) {
     }
     out.push_str("</tr></thead><tbody>");
     for (s, name) in plot.series_names.iter().enumerate() {
-        let _ = write!(out, "<tr><th>{}</th>", escape(name));
+        let escaped_name = escape(name);
+        let _ = write!(out, "<tr><th>{escaped_name}</th>");
         for point in &plot.points {
             match point.values.get(s) {
                 Some(v) if point.present.get(s).copied().unwrap_or(true) && v.is_finite() => {
                     let t = if hi > lo { (v - lo) / (hi - lo) } else { 1. };
                     let _ = write!(
                         out,
-                        "<td style=\"--t:{:.0}%\" title=\"{} · {name}: {}\">{}</td>",
+                        "<td style=\"--t:{:.0}%\" title=\"{} · {escaped_name}: {}\">{}</td>",
                         8. + t * 92.,
                         escape(&point.band),
                         escape(&full_text(plot.format, *v)),

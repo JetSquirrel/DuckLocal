@@ -606,17 +606,27 @@ pub(crate) fn write_result(
     sql: &str,
     extra: Option<(&str, serde_json::Value)>,
 ) -> Result<String, CliError> {
-    if format == Format::Json && (policy.is_some() || extra.is_some()) {
-        let mut output =
-            serde_json::to_value(&result).map_err(|e| CliError::failure("output", e))?;
-        if let Some(policy) = policy {
-            output["restricted"] = policy.report();
+    struct SingleEntry<'a>(&'a str, &'a serde_json::Value);
+
+    impl serde::Serialize for SingleEntry<'_> {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+            use serde::ser::SerializeMap;
+            let mut map = serializer.serialize_map(Some(1))?;
+            map.serialize_entry(self.0, self.1)?;
+            map.end()
         }
-        if let Some((key, value)) = extra {
-            output[key] = value;
-        }
-        return Ok(output.to_string());
     }
+
+    #[derive(serde::Serialize)]
+    struct JsonEnvelope<'a> {
+        #[serde(flatten)]
+        result: &'a crate::compute::query::CliResult,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        restricted: Option<serde_json::Value>,
+        #[serde(flatten)]
+        extra: Option<SingleEntry<'a>>,
+    }
+
     let output = match format {
         // Trailing newline is not part of the document; `dispatch` adds the
         // one line ending every output gets.
@@ -624,10 +634,19 @@ pub(crate) fn write_result(
             .trim_end()
             .to_string()),
         Format::Html => Ok(crate::workspace::html_page::format_html(&result, sql)),
-        Format::Json => {
-            hotpath::measure_block!("cli::serialize_json", serde_json::to_string(&result))
-                .map_err(|e| CliError::failure("output", e))
-        }
+        Format::Json => hotpath::measure_block!("cli::serialize_json", {
+            if policy.is_some() || extra.is_some() {
+                let envelope = JsonEnvelope {
+                    result: &result,
+                    restricted: policy.map(crate::compute::restricted::Policy::report),
+                    extra: extra.as_ref().map(|(key, value)| SingleEntry(key, value)),
+                };
+                serde_json::to_string(&envelope)
+            } else {
+                serde_json::to_string(&result)
+            }
+        })
+        .map_err(|e| CliError::failure("output", e)),
     };
     // The process exits right after printing. Freeing up to 2M cells one by
     // one, each an object for a DECIMAL, DATE or TIMESTAMP, took as long as
@@ -1167,5 +1186,35 @@ mod tests {
         // A kind the hint is not about gets none.
         assert!(hint_for("io", "Table with name x does not exist").is_none());
         assert!(hint_for("sql", "Parser Error: syntax error at or near \"x\"").is_none());
+    }
+
+    #[test]
+    fn write_result_streams_extra_key_at_top_level() {
+        let result = crate::compute::query::CliResult {
+            columns: vec![crate::compute::query::CliColumn {
+                name: "n".into(),
+                arrow_type: "Int64".into(),
+            }],
+            rows: vec![vec![json!(1)]],
+            row_count: 1,
+            truncated: false,
+            total_rows: 1,
+            total_rows_exact: true,
+            elapsed_ms: 2,
+            execution: crate::compute::execution::Execution::local(),
+        };
+        let raw = write_result(
+            result,
+            None,
+            Format::Json,
+            "SELECT 1 AS n",
+            Some(("semantic", json!({"metric": "m"}))),
+        )
+        .unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(parsed["row_count"], 1);
+        assert_eq!(parsed["rows"][0][0], 1);
+        assert_eq!(parsed["semantic"]["metric"], "m");
+        assert!(parsed.get("restricted").is_none());
     }
 }
