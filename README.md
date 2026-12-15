@@ -68,14 +68,16 @@ ducklocal examples/orders_dashboard/dashboard.dash
 - Autocompletion and formatting
 - Multiple tabs; run with `Cmd+Enter` / `Ctrl+Enter`
 - Errors underline the spot DuckDB points at, with a tip for common slips such as a string written in double quotes
-- `EXPLAIN` for the query plan, and a profiler (`EXPLAIN ANALYZE`) that shows where time goes
+- `EXPLAIN` draws the query plan as a tree, and a profiler (`EXPLAIN ANALYZE`) that shows where time goes
 - Notebooks: a `.sql` file of SQL, Markdown, plot and dash cells (`-- %%` markers): each SQL cell with its own results, plot cells that chart them, and dash cells that hold a whole `.dash` dashboard with click-to-filter. Jupyter's keys work too: Esc, then <kbd>A</kbd> or <kbd>B</kbd> adds a cell
+- Export a notebook as HTML, a report without the SQL, a Jupyter notebook or Markdown. A saved one reopens with its last results, and says whether they still hold
+- Amazon Athena (experimental): connect a workgroup and run a query tab there. AWS bills the run
 
 </td>
 <td width="50%" valign="top">
 
 ### 🔍 Data exploration
-- Schema sidebar: browse tables and columns, generate a `SELECT`, change column types
+- One sidebar for your data and your work (dashboards, notebooks, semantic models): browse tables and columns, generate a `SELECT`, change column types
 - Results grid with filtering, copying, CSV/Parquet export and built-in charts
 - An Overview tab with per-column statistics: nulls, distinct values, range and distribution
 - Query history
@@ -88,7 +90,9 @@ ducklocal examples/orders_dashboard/dashboard.dash
 ### 📊 Dashboards
 - Line, bar, stacked bar, area, scatter, pie, heatmap, histogram, map and timeline charts
 - Tables, metric cards with notes and tones, and text panels
-- Interactive cross-filtering
+- Interactive cross-filtering, and filters you type: `last 30 days`, `>= 10 and < 100`
+- Queries that ask a semantic model for metrics by name, and a starter model written from your tables
+- Move a plot between a dashboard and a notebook
 - Number formats for money, percentages and fixed decimal places (`"usd"`, `"pct1"`, `"num2"`)
 
 </td>
@@ -96,7 +100,7 @@ ducklocal examples/orders_dashboard/dashboard.dash
 
 ### 🧩 DuckDB inside
 - Attach other DuckDB or SQLite databases next to the ones you have open
-- Install, load and update extensions from the Extensions tab, including community ones such as `mssql` (SQL Server). One you load is loaded again each time DuckLocal opens a database
+- Install, load and update extensions from the sidebar's Extensions page, including community ones such as `mssql` (SQL Server). One you load is loaded again each time DuckLocal opens a database
 - S3 support through httpfs (credentials last only for the session)
 - When a database file won't open, DuckDB explains why: the file needs a newer version, uses an old format, or is SQLite
 
@@ -156,6 +160,7 @@ The same binary runs headless and returns structured JSON, so an AI agent can ex
 ducklocal schema ./data/                                  # what can be queried, with columns
 ducklocal query --sql "SELECT * FROM 'sales.csv'" --limit 20
 ducklocal check dashboard.dash                            # validate a dashboard spec
+ducklocal check dashboard.dash --pick channel=Online --preview   # check another view, with each query's first rows
 ducklocal notebook run analysis.sql --format md           # run a notebook's cells, print a report
 ducklocal propose dashboard.dash --from new.dash          # suggest a change for a person to review
 ducklocal notebook cells analysis.sql                     # each cell's last run, and what changed since

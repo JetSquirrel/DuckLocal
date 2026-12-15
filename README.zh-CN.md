@@ -68,14 +68,16 @@ ducklocal examples/orders_dashboard/dashboard.dash
 - 自动补全、格式化
 - 多 Tab，`Cmd+Enter` / `Ctrl+Enter` 运行
 - 报错时在 DuckDB 指出的位置画下划线，常见失误（比如用双引号写字符串）会附一条提示
-- 用 `EXPLAIN` 查看执行计划，用“性能分析”（`EXPLAIN ANALYZE`）找出耗时的算子
+- 用 `EXPLAIN` 查看执行计划（画成树状图），用“性能分析”（`EXPLAIN ANALYZE`）找出耗时的算子
 - 笔记本：用 `-- %%` 标记分隔 SQL、Markdown、Plot 和 Dash 单元格的 `.sql` 文件：每个 SQL 单元格有自己的结果，Plot 单元格把结果画成图，Dash 单元格里可以写整段 `.dash` 仪表盘（支持点击联动筛选）。也支持 Jupyter 快捷键：按 Esc 后，<kbd>A</kbd> 或 <kbd>B</kbd> 添加单元格
+- 笔记本可以导出为 HTML、不含 SQL 的报告、Jupyter 笔记本或 Markdown。保存过的笔记本重新打开时，上次的结果还在，并说明是否仍然有效
+- Amazon Athena（实验性）：连接工作组后，可以把查询标签页放到那边运行，费用由 AWS 收取
 
 </td>
 <td width="50%" valign="top">
 
 ### 🔍 数据探索
-- Schema 侧栏：浏览表和列、一键生成 `SELECT`、修改列类型
+- 一个侧栏放下数据和工作（Dashboard、笔记本、语义模型）：浏览表和列、一键生成 `SELECT`、修改列类型
 - 结果表格：筛选、复制、导出 CSV/Parquet、内置图表
 - “概览”标签页：每一列的空值、不同值、范围和分布
 - 查询历史
@@ -88,7 +90,9 @@ ducklocal examples/orders_dashboard/dashboard.dash
 ### 📊 Dashboard
 - 折线、柱状、堆叠柱状、面积、散点、饼图、热力图、直方图、地图、时间线
 - 表格、带注释和色调的指标卡、文字面板
-- 交叉筛选
+- 交叉筛选，也可以直接输入筛选条件：`last 30 days`、`>= 10 and < 100`
+- 查询可以按名称向语义模型要指标，还能根据你的表生成一份初始模型
+- 图表可以在 Dashboard 和笔记本之间移动
 - 数字可按金额、百分比或固定小数位显示（`"usd"`、`"pct1"`、`"num2"`）
 
 </td>
@@ -96,7 +100,7 @@ ducklocal examples/orders_dashboard/dashboard.dash
 
 ### 🧩 内置 DuckDB
 - 在已打开的数据库旁附加更多 DuckDB 或 SQLite 数据库
-- 在扩展标签页安装、加载和更新扩展，包括 `mssql`（SQL Server）等社区扩展。加载过的扩展，之后每次打开数据库都会自动加载
+- 在侧栏的扩展页安装、加载和更新扩展，包括 `mssql`（SQL Server）等社区扩展。加载过的扩展，之后每次打开数据库都会自动加载
 - 通过 httpfs 支持 S3（凭据只在当前会话有效）
 - 数据库文件打不开时会说明原因：需要更新版本的 DuckDB、存储格式过旧，或者文件其实是 SQLite
 
@@ -156,6 +160,7 @@ ducklocal examples/orders_dashboard/dashboard.dash
 ducklocal schema ./data/                                  # 列出可查询的内容及列
 ducklocal query --sql "SELECT * FROM 'sales.csv'" --limit 20
 ducklocal check dashboard.dash                            # 校验 dashboard 文件
+ducklocal check dashboard.dash --pick channel=Online --preview   # 校验另一种筛选下的视图，并显示每个查询的前几行
 ducklocal notebook run analysis.sql --format md           # 运行笔记本的单元格，输出报告
 ducklocal propose dashboard.dash --from new.dash          # 提出修改，交给人审阅
 ducklocal notebook cells analysis.sql                     # 每个单元格上次运行的情况，以及之后变了什么
