@@ -47,14 +47,14 @@ jobs:
       - name: Run tests
         run: cargo test --locked --workspace
 
-      # Release builds leave the experimental Athena target out, so nothing
-      # above compiles it. Its tests answer from a script: no AWS account,
-      # no request.
-      - name: Clippy and tests with the Athena target
+      # The Athena target is a default feature, so everything above tests it;
+      # its tests answer from a script: no AWS account, no request. This
+      # keeps a build without it compiling, and refusing the target by name.
+      - name: Clippy and tests without the Athena target
         run: |
-          cargo clippy --locked --all-targets --features athena -- -D warnings
-          cargo test --locked --features athena --bin ducklocal -- compute:: storage::aws::
-          cargo test --locked --features athena --test cli a_target
+          cargo clippy --locked --all-targets --no-default-features -- -D warnings
+          cargo test --locked --no-default-features --bin ducklocal -- compute::
+          cargo test --locked --no-default-features --test cli a_target
 
       # The test run built the app; a pull request that drops the pinned
       # deployment target fails here rather than on a release tag.

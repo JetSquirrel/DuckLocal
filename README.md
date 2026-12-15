@@ -185,6 +185,7 @@ Your data stays on your machine. DuckLocal goes online only for these optional f
 - The OpenStreetMap base map for map charts (View → Online base map, off by default)
 - The update check, which downloads a newer release from dl.ducklocal.app and installs it on restart (click the version in the status bar, or turn on DuckLocal → Check for Updates at Launch, off by default)
 - S3, when you configure it
+- Amazon Athena (experimental), when you connect a workgroup and run a query there: the SQL goes to AWS, which bills the run
 - Extensions you install
 - SQL that names a remote address
 

@@ -11,7 +11,8 @@
 //! Only Athena-managed query results can be streamed, so a workgroup that
 //! writes results to a bucket of its own is refused once the query says so.
 //!
-//! Nothing here has run against AWS; the tests answer from a script.
+//! It has run against a real DuckDB workgroup on AWS, by hand. The tests
+//! answer from a script, so they need no account and make no request.
 
 use std::sync::Mutex;
 use std::time::{Duration, Instant};

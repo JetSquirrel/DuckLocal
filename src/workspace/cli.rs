@@ -51,8 +51,8 @@ Options:
   --timeout SECONDS  With --restricted: stop after this long, default 60
   --memory-limit SIZE
                      With --restricted: such as 512MB, default 2GB
-  --target TARGET    Where it runs: local (default), or, experimental and
-                     only in a build that has it, athena://REGION/WORKGROUP
+  --target TARGET    Where it runs: local (default), or, experimental,
+                     athena://REGION/WORKGROUP, which sends the SQL to AWS
 
 Output: {columns, rows, row_count, truncated, total_rows, total_rows_exact,
 elapsed_ms, execution}, at most 2,000,000 cells. Past the limit, rows are counted up to

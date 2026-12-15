@@ -72,9 +72,7 @@ impl TitleBarView {
         };
         crate::i18n::set_current(next);
         cx.background_executor()
-            .spawn(async move {
-                crate::storage::history::save_language(next);
-            })
+            .spawn(async { crate::storage::history::save_current_language() })
             .detach();
         crate::workspace::ui::set_menus(cx);
         cx.refresh_windows();

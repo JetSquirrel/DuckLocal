@@ -18,7 +18,7 @@ Everything that does reach the network is either something you turn on, somethin
 | **`httpfs` download** | Enabling S3 runs `INSTALL httpfs` | No | DuckDB's extension server (`extensions.duckdb.org`) | A request for the extension; your IP address | Don't configure S3 |
 | **Extensions** | Install or Update in the Extensions tab (including a community extension listed there or typed by name), or `INSTALL` in your SQL | No | DuckDB's extension server (`extensions.duckdb.org`), its community repository (`community-extensions.duckdb.org`), or the source your SQL names | A request for the extension; your IP address | Don't install them. DuckDB's automatic install is turned off in every DuckLocal connection |
 | **Remote data in SQL** | SQL naming `https://`, `s3://`, a Quack server or another remote database | No, and needs an extension already installed | The address in the SQL | What the SQL asks for, including anything written into the URL | Don't run it, or use `query --restricted` or `check --restricted` from the command line |
-| **A query run on Athena** (experimental; only in a build with the `athena` feature, which release builds are not) | `ducklocal query --target athena://REGION/WORKGROUP`, or picking an Athena workgroup beside a query tab's Run in the window, which asks before the first run on each one | No | `athena.REGION.amazonaws.com` | The SQL, the workgroup's name, and requests for the query's state and its result, signed with AWS credentials found for each request: the environment, the AWS profile's keys, or the command its `credential_process` names, which DuckLocal runs. The secret signs the request and is not itself sent; a session token is. The query runs on Athena, which bills it | Don't pass `--target`, and keep the window on This machine; `--restricted` refuses it |
+| **A query run on Athena** (experimental; in release builds since 0.8.0, and left out of one built with `--no-default-features`) | `ducklocal query --target athena://REGION/WORKGROUP`, or picking an Athena workgroup beside a query tab's Run in the window, which asks before the first run on each one | No | `athena.REGION.amazonaws.com` | The SQL, the workgroup's name, and requests for the query's state and its result, signed with AWS credentials found for each request: the environment, the AWS profile's keys, or the command its `credential_process` names, which DuckLocal runs. The secret signs the request and is not itself sent; a session token is. The query runs on Athena, which bills it | Don't pass `--target`, and keep the window on This machine; `--restricted` refuses it |
 | **A link you click** | The download link the status bar shows when an update can't install itself | No | Your browser opens it | Whatever your browser sends | Don't click it |
 
 Local only, and listed so you can find them: the window listens on `127.0.0.1` on a random port for `ducklocal open`, protected by a token in a file only your user can read. `ducklocal lsp` speaks over stdin and stdout.
@@ -63,7 +63,7 @@ cargo tree --locked -e normal | grep -E " (ureq|reqwest|hyper) "
 
 ```bash
 git clone https://github.com/JetSquirrel/DuckLocal && cd DuckLocal
-git checkout v0.7.0   # the release you want
+git checkout v0.8.0   # the release you want
 cargo build --release --locked
 ```
 

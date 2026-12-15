@@ -103,17 +103,17 @@ Each phase ships on its own and is useful without the ones after it.
   - The record appears in run-record entries, in results in `open --state`, and in `ducklocal query`'s JSON.
   - Where `reach` is `remote`, the results panel says "Data: S3 · Compute: this machine". Its tooltip notes that an attached remote database may run part of the query itself.
   - No new dependencies. This only makes the existing model explicit.
-- **B: Provider interface and an experimental Athena provider.** The interface is done. The Athena provider is written and tested against scripted answers; it has not run against AWS.
+- **B: Provider interface and an experimental Athena provider.** The interface is done. The Athena provider is written, its tests answer from a script, and it has run by hand against a real DuckDB workgroup on AWS (confirmed 2026-12-15).
   - A provider is a new `Target` variant. `Engine::open_on` and `compute::db::target` are where it is reached.
   - `compute::provider::ExecutionProvider` is the interface: how its runs are reported, capabilities, run, cancel. A run returns Arrow, with the provider's execution id and usage figures, which the result's `execution` carries.
   - An `Engine` holds either the embedded connection or a provider. On a provider it runs statements and nothing else: the catalog, profiles, `DESCRIBE` and file globs are refused by name, a script longer than the provider takes is refused before it is sent, and so is any `--restricted` run.
   - A provider's result is read through an in-memory DuckDB (duckdb-rs's `vtab-arrow`), so one encoder serves local and remote results. The whole result is held in memory; a row cap sent to the provider waits for one that streams.
   - A mock provider in tests (`Target::Mock`, compiled into tests only) covers the interface without an AWS account.
-  - Athena (`compute::athena`) is behind the `athena` cargo feature, which release builds leave off for as long as Athena DuckDB is in preview. A run is `StartQueryExecution`, `GetQueryExecution` until the query ends, and `GetQueryResultStream`, whose body is the Arrow IPC stream. Opening the target asks `GetWorkGroup` and refuses a workgroup whose effective engine version is not `DuckDB`, since the SQL is sent as written. Only Athena-managed results can be streamed; a workgroup with a result bucket of its own is refused once the query says so, after it ran.
+  - Athena (`compute::athena`) is behind the `athena` cargo feature. It is on by default, so release builds have it since 0.8.0, marked experimental while Athena DuckDB is in preview; `--no-default-features` leaves it out. A run is `StartQueryExecution`, `GetQueryExecution` until the query ends, and `GetQueryResultStream`, whose body is the Arrow IPC stream. Opening the target asks `GetWorkGroup` and refuses a workgroup whose effective engine version is not `DuckDB`, since the SQL is sent as written. Only Athena-managed results can be streamed; a workgroup with a result bucket of its own is refused once the query says so, after it ran.
   - A run chooses its target by name: `ducklocal query --target athena://REGION/WORKGROUP`, the form AWS's DuckDB extension attaches a workgroup by. `compute::execution::Place` is that name parsed, and `Engine::open_on` takes it. The explicit flag is the consent decision 9 asks for on the command line; there is no project setting yet.
   - The AWS client is the SigV4 signer `storage/s3.rs` already had, with `storage::aws` finding credentials for each request: the environment, the profile's static keys, then its `credential_process`. No AWS SDK. SSO sign-in and role assumption are left to a `credential_process`.
   - The window shows no choice of target until one is connected: in a build that has the `athena` feature, the Open menu's "Connect an Athena workgroup…" takes its address, and only then does a button beside a query tab's Run offer this machine or the workgroups connected, with a way to disconnect the one picked. The window's own connection stays on this machine (`compute::db::target`); a run on another target opens an `Engine` on it (`compute::script::run_on`), sends the script as one request and shows its result, with the engine, region, workgroup and execution id beside it. The first run on each target asks before any SQL leaves (decision 9); only the addresses and that consent are remembered. Explain and Profile ask the window's connection, so they are off while a remote target is picked, and Stop, which interrupts that connection, is not offered during a remote run. Notebooks and dashboards still run here.
-  - Still to do: a run against a real DuckDB workgroup; `--target` on `notebook run` and `check`, and a target for notebook cells and dashboards in the window; stopping the remote query when the command or the window's run is interrupted; and the capabilities nothing reads yet (dialect, streaming).
+  - Still to do: `--target` on `notebook run` and `check`, and a target for notebook cells and dashboards in the window; stopping the remote query when the command or the window's run is interrupted; and the capabilities nothing reads yet (dialect, streaming).
 - **C: Save remote results locally.**
   - Save as a temporary table, a project-cache table or a Parquet file, reusing the Parquet writer in `notebook/cache.rs`.
   - Provenance goes in the run record.
@@ -155,14 +155,14 @@ The first acceptance test uses the CloudTrail example: one project, model, noteb
 
 ## Checked against AWS documentation on 2026-12-14
 
-Read from the Athena API reference and user guide, not yet seen in a response from the service:
+Read from the Athena API reference and user guide. The provider has since run against a real DuckDB workgroup (confirmed 2026-12-15), so the calls a successful run makes are known to work. What such a run does not show, such as how invalid SQL is reported, still rests on the documentation:
 
 - `GetQueryExecution` returns `Statistics.DpuCount` and `Statistics.DpuConsumedInMillis`, and `BytesScannedCutoffPerQuery` is accepted but not enforced on a DuckDB workgroup.
 - `GetQueryResultStream` is `GET /query-executions/{id}/result-stream`, returns an Arrow IPC stream (`application/vnd.apache.arrow.stream`), takes byte ranges, and serves Athena-managed results only. The older `GetQueryResultsStream` is not supported on DuckDB workgroups.
 - A DuckDB workgroup's `EngineVersion.SelectedEngineVersion` and `EffectiveEngineVersion` are `DuckDB`, and it needs no result location.
 - `StartQueryExecution` succeeds even when the SQL is invalid; the query's status says whether it ran.
 
-Not found in the pages read, and assumed from the Athena API as it has long been: the JSON operations' `X-Amz-Target: AmazonAthena.<Operation>` header and `application/x-amz-json-1.1` content type. Whether the Arrow stream is compressed is not stated; a compressed one would fail to read here, with an error that says so.
+Not found in the pages read, taken from the Athena API as it has long been, and since accepted by the service in that run: the JSON operations' `X-Amz-Target: AmazonAthena.<Operation>` header and `application/x-amz-json-1.1` content type. Whether the Arrow stream is compressed is not stated. The one that run returned could be read; a compressed one would fail to read here, with an error that says so.
 
 ## Not yet checked against AWS documentation
 
