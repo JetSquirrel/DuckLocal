@@ -430,7 +430,7 @@ impl Workspace {
             editor,
             error_squiggles,
             error_fill,
-            results: cx.new(|cx| ResultsPanel::new(window, cx)),
+            results: cx.new(|cx| ResultsPanel::new(window, cx).keeping_runs()),
             _subscription: subscription,
         }
     }

@@ -48,7 +48,12 @@ icon_assets!(
         Layers,
         Database,
         Cloud,
-        GripVertical
+        GripVertical,
+        Funnel,
+        FunnelX,
+        Pin,
+        PinOff,
+        RotateCcwClock
     ]
 );
 
