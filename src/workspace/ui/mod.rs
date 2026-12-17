@@ -31,6 +31,7 @@ mod sidebar_builder_tests;
 mod sidebar_metrics_tests;
 #[cfg(test)]
 mod sidebar_select_tests;
+pub mod sql_format;
 pub mod sql_highlight;
 pub mod status_bar;
 pub mod theme;

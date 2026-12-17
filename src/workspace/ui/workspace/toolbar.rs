@@ -3,7 +3,10 @@
 use gpui_kit::assets::IconName as AssetIcon;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::menu::{DropdownMenu, PopupMenuItem};
-use gpui_kit::component::{h_flex, ActiveTheme, Disableable, Icon, IconName, Sizable};
+use gpui_kit::component::notification::Notification;
+use gpui_kit::component::{
+    h_flex, ActiveTheme, Disableable, Icon, IconName, Sizable, WindowExt as _,
+};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 
@@ -40,21 +43,16 @@ impl Workspace {
         let Some(tab) = self.tabs.get(self.active).and_then(WorkspaceTab::as_query) else {
             return;
         };
-        tab.editor.update(cx, |editor, cx| {
-            let sql = editor.value().to_string();
-            let formatted = sqlformat::format(
-                &sql,
-                &sqlformat::QueryParams::None,
-                &sqlformat::FormatOptions {
-                    indent: sqlformat::Indent::Spaces(2),
-                    uppercase: Some(true),
-                    ..Default::default()
-                },
-            );
-            if !formatted.trim().is_empty() {
+        let sql = tab.editor.read(cx).value().to_string();
+        if sql.trim().is_empty() {
+            return;
+        }
+        match crate::workspace::ui::sql_format::format(&sql) {
+            Some(formatted) => tab.editor.update(cx, |editor, cx| {
                 editor.replace_all(formatted, window, cx);
-            }
-        });
+            }),
+            None => window.push_notification(Notification::info(tr("notify.format.kept")), cx),
+        }
     }
 
     fn explain_active(&mut self, _: &ClickEvent, window: &mut Window, cx: &mut Context<Self>) {
