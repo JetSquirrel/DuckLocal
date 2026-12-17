@@ -22,6 +22,7 @@ use gpui_kit::component::{
     WindowExt,
 };
 use gpui_kit::prelude::FluentBuilder;
+use gpui_kit::TestSupportExt as _;
 use gpui_kit::*;
 
 use crate::compute::query::{
@@ -29,10 +30,14 @@ use crate::compute::query::{
     QueryResult,
 };
 use crate::i18n::{tr, trf};
+use crate::workspace::ui::cell_copy::{self, CopyFormat};
 use crate::workspace::ui::cell_range::{as_tsv, CellRange, Step};
+use crate::workspace::ui::cell_stats::{self, CellStats};
 use crate::workspace::ui::chart::{parse_number, ChartData, ChartKind, ChartPanel};
 use crate::workspace::ui::column_overview::{ColumnBeside, ColumnOverviewPanel};
 use crate::workspace::ui::encoding::{Aggregate, Encoding};
+use crate::workspace::ui::past_runs::PastRuns;
+use crate::workspace::ui::result_filter::{self, Condition};
 use crate::workspace::ui::RUN_QUERY_KEYSTROKE;
 use gpui_kit::assets::IconName as AssetIconName;
 
@@ -105,6 +110,7 @@ enum ResultView {
 }
 
 /// What one statement of a run script left to show.
+#[derive(Clone)]
 enum Shown {
     Rows(Rc<QueryResult>),
     Affected { count: u64, elapsed_ms: u128 },
@@ -112,12 +118,74 @@ enum Shown {
 }
 
 /// One statement of the last run script, as the step strip shows it.
+#[derive(Clone)]
 struct ScriptEntry {
     label: SharedString,
     /// The statement's own text: exports re-run it, not the whole script.
     sql: String,
     /// `None` for a statement an earlier failure kept from running.
     shown: Option<Shown>,
+}
+
+/// A run as the panel showed it, to show again.
+struct Run {
+    /// The wall clock when it finished, `14:32`.
+    at: String,
+    sql: String,
+    /// The whole run's, for a run of one statement; `script` has several's.
+    shown: Option<Shown>,
+    script: Vec<ScriptEntry>,
+    script_selected: usize,
+    execution: Option<crate::compute::execution::Execution>,
+    placement: Option<Placement>,
+}
+
+impl Run {
+    /// What the run opened on.
+    fn opened_on(&self) -> Option<&Shown> {
+        match self.script.get(self.script_selected) {
+            Some(entry) => entry.shown.as_ref(),
+            None => self.shown.as_ref(),
+        }
+    }
+
+    /// The result sets it holds.
+    fn results(&self) -> impl Iterator<Item = &Rc<QueryResult>> {
+        self.script
+            .iter()
+            .filter_map(|entry| entry.shown.as_ref())
+            .chain(&self.shown)
+            .filter_map(|shown| match shown {
+                Shown::Rows(result) => Some(result),
+                _ => None,
+            })
+    }
+
+    /// `14:32 · SELECT … (120 rows)`.
+    fn label(&self) -> String {
+        let sql = crate::compute::script::summary(&self.sql, STEP_LABEL_CHARS);
+        let outcome = match self.opened_on() {
+            Some(Shown::Rows(result)) => trf(
+                "results.script.rows",
+                &[&group_digits(result.row_count() as u64)],
+            ),
+            Some(Shown::Failed(_)) => tr("results.script.failed").to_string(),
+            _ => tr("results.script.done").to_string(),
+        };
+        format!("{} · {sql} ({outcome})", self.at)
+    }
+}
+
+/// Roughly what `result`'s rows take in memory: a `String` a cell and, from
+/// the first rows, its text.
+fn approximate_bytes(result: &QueryResult) -> usize {
+    let sample = &result.rows[..result.rows.len().min(FIT_SAMPLE_ROWS)];
+    let sampled: usize = sample
+        .iter()
+        .flatten()
+        .map(|cell| std::mem::size_of::<String>() + cell.len())
+        .sum();
+    sampled / sample.len().max(1) * result.rows.len()
 }
 
 /// How long the step strip's labels get before they are shortened.
@@ -354,6 +422,8 @@ pub struct ResultTableDelegate {
     /// full row set can be hundreds of megabytes. Filtering never mutates it.
     result: Option<Rc<QueryResult>>,
     filter: String,
+    /// Values picked from the cells, on top of the filter's text.
+    conditions: Vec<Condition>,
     /// Visible row -> source row. `None` = unfiltered (identity mapping).
     filtered: Option<Vec<usize>>,
     /// The data column a header click sorted, and which way.
@@ -369,6 +439,8 @@ pub struct ResultTableDelegate {
     hovered: Option<(usize, usize)>,
     /// The cells selected, as (visible row, column).
     selection: Option<CellRange>,
+    /// The selection's numbers: added up when it changes, not every frame.
+    stats: Option<CellStats>,
     /// The pointer is down and the selection follows it.
     dragging: Option<Dragging>,
 }
@@ -387,12 +459,14 @@ impl ResultTableDelegate {
             columns: Vec::new(),
             result: None,
             filter: String::new(),
+            conditions: Vec::new(),
             filtered: None,
             sort: None,
             sorted_order: None,
             sorted: None,
             hovered: None,
             selection: None,
+            stats: None,
             dragging: None,
         }
     }
@@ -433,6 +507,109 @@ impl ResultTableDelegate {
         }))
     }
 
+    fn set_selection(&mut self, range: Option<CellRange>) {
+        self.selection = range;
+        self.stats = range
+            .filter(|range| !range.is_one())
+            .and_then(|range| self.stats_of(&range));
+    }
+
+    /// The numbers among the cells of `range`: those of its numeric columns.
+    fn stats_of(&self, range: &CellRange) -> Option<CellStats> {
+        let result = self.result.as_ref()?;
+        let columns: Vec<usize> = self
+            .data_columns(range)
+            .filter(|&col| result.columns[col].kind == ColumnKind::Numeric)
+            .collect();
+        cell_stats::of(
+            range
+                .rows()
+                .flat_map(|row| columns.iter().filter_map(move |&col| self.value(row, col))),
+        )
+    }
+
+    /// The source columns `range` covers.
+    fn data_columns(&self, range: &CellRange) -> std::ops::RangeInclusive<usize> {
+        self.data_col(*range.columns().start())..=self.data_col(*range.columns().end())
+    }
+
+    fn selected_columns(&self) -> Vec<&ColumnMeta> {
+        match (&self.result, &self.selection) {
+            (Some(result), Some(range)) => self
+                .data_columns(range)
+                .map(|col| &result.columns[col])
+                .collect(),
+            _ => Vec::new(),
+        }
+    }
+
+    /// The cells selected, written as `format`.
+    fn selection_as(&self, format: CopyFormat) -> Option<String> {
+        let range = self.selection?;
+        let rows = range.rows().map(|row| {
+            self.data_columns(&range)
+                .map(|col| self.value(row, col))
+                .collect()
+        });
+        Some(cell_copy::text(format, &self.selected_columns(), rows))
+    }
+
+    /// The column and values a condition from the cell at `row_ix`, `col`
+    /// would be on: that cell's, or, when it is among several selected in
+    /// its column, all of theirs.
+    fn pick(&self, row_ix: usize, col: usize) -> Option<(usize, Vec<Option<String>>)> {
+        if !result_filter::can_filter(self.result.as_ref()?.columns.get(col)?) {
+            return None;
+        }
+        let picked = |rows: std::ops::RangeInclusive<usize>| {
+            let mut seen = std::collections::HashSet::new();
+            rows.map(|row| self.value(row, col))
+                .filter(|value| seen.insert(*value))
+                .take(result_filter::MAX_VALUES + 1)
+                .map(|value| value.map(str::to_string))
+                .collect::<Vec<_>>()
+        };
+        let values = self
+            .selection
+            .filter(|range| {
+                range.rows().contains(&row_ix) && self.data_columns(range) == (col..=col)
+            })
+            .map(|range| picked(range.rows()))
+            .filter(|values| values.len() <= result_filter::MAX_VALUES);
+        Some((col, values.unwrap_or_else(|| picked(row_ix..=row_ix))))
+    }
+
+    /// Adds a condition. Only-these replaces what its column had; all-but
+    /// adds to what its column already leaves out.
+    fn add_condition(&mut self, condition: Condition) {
+        let same = |c: &Condition| c.column == condition.column;
+        if !condition.exclude {
+            self.conditions.retain(|c| !same(c));
+        }
+        match self
+            .conditions
+            .iter_mut()
+            .find(|c| same(c) && c.exclude && condition.exclude)
+        {
+            Some(present) => {
+                for value in condition.values {
+                    if !present.values.contains(&value) {
+                        present.values.push(value);
+                    }
+                }
+            }
+            None => self.conditions.push(condition),
+        }
+        self.refilter();
+    }
+
+    fn remove_condition(&mut self, ix: usize) {
+        if ix < self.conditions.len() {
+            self.conditions.remove(ix);
+            self.refilter();
+        }
+    }
+
     fn index_column() -> Column {
         let mut spec = Column::new(INDEX_COLUMN_HEADER, INDEX_COLUMN_HEADER)
             .width(56.)
@@ -465,6 +642,7 @@ impl ResultTableDelegate {
         // A new result set clears any previous filter and sort.
         self.sort = None;
         self.sorted_order = None;
+        self.conditions.clear();
         self.set_filter(String::new());
     }
 
@@ -476,12 +654,28 @@ impl ResultTableDelegate {
     }
 
     fn set_filter(&mut self, filter: String) {
+        self.filter = filter;
+        self.refilter();
+    }
+
+    /// Finds the rows the filter's text and the conditions keep.
+    fn refilter(&mut self) {
         // Visible row indices are about to mean other rows.
         self.hovered = None;
-        self.selection = None;
+        self.set_selection(None);
         self.dragging = None;
-        self.filtered = filter_row_indices(self.rows(), &filter);
-        self.filter = filter;
+        let mut filtered = filter_row_indices(self.rows(), &self.filter);
+        if let (Some(result), false) = (&self.result, self.conditions.is_empty()) {
+            let kept = filtered.get_or_insert_with(|| (0..result.rows.len()).collect());
+            kept.retain(|&row| {
+                self.conditions.iter().all(|condition| {
+                    let cell = result.rows[row].get(condition.column);
+                    let null = result.is_sql_null(row, condition.column);
+                    condition.keeps(cell.map(String::as_str).filter(|_| !null))
+                })
+            });
+        }
+        self.filtered = filtered;
         self.resort();
     }
 
@@ -536,6 +730,15 @@ impl ResultTableDelegate {
             .get(self.source_row(row_ix))
             .and_then(|row| row.get(col))
             .map_or("", String::as_str)
+    }
+
+    /// The same, or `None` for a NULL.
+    fn value(&self, row_ix: usize, col: usize) -> Option<&str> {
+        let null = self
+            .result
+            .as_ref()
+            .is_some_and(|result| result.is_sql_null(self.source_row(row_ix), col));
+        (!null).then(|| self.cell(row_ix, col))
     }
 
     /// The row shown at `row_ix`, its cells tab-separated.
@@ -617,20 +820,22 @@ impl TableDelegate for ResultTableDelegate {
         }
         // Visible row indices are about to mean other rows.
         self.hovered = None;
-        self.selection = None;
+        self.set_selection(None);
         self.sort = Some((self.data_col(col_ix), sort));
         self.resort();
     }
 
     /// The same menu a dashboard table has: the cell under the pointer, its
     /// row, and its column in the order shown, each as a spreadsheet pastes
-    /// it. Right-clicking the row number offers the row alone.
+    /// it. Right-clicking the row number offers the row alone. Several cells
+    /// selected can be copied in other formats, and a cell's value kept to or
+    /// left out.
     fn context_menu(
         &mut self,
         row_ix: usize,
         menu: PopupMenu,
         _window: &mut Window,
-        _cx: &mut Context<TableState<Self>>,
+        cx: &mut Context<TableState<Self>>,
     ) -> PopupMenu {
         let copy = |label: &'static str, text: String| {
             PopupMenuItem::new(tr(label))
@@ -651,6 +856,23 @@ impl TableDelegate for ResultTableDelegate {
             if let Some(text) = self.selection_text() {
                 menu = menu.item(copy("results.selection.copy", text));
             }
+            let columns = self.selected_columns();
+            for format in CopyFormat::ALL {
+                let table = cx.entity().downgrade();
+                menu = menu.item(
+                    PopupMenuItem::new(tr(format.label()))
+                        .disabled(!format.takes(&columns))
+                        .on_click(move |_, _, cx| {
+                            let text = table
+                                .upgrade()
+                                .and_then(|table| table.read(cx).delegate().selection_as(format));
+                            if let Some(text) = text {
+                                cx.write_to_clipboard(ClipboardItem::new_string(text));
+                            }
+                        }),
+                );
+            }
+            menu = menu.separator();
         }
         if let Some(col) = col {
             menu = menu.item(copy(
@@ -661,6 +883,40 @@ impl TableDelegate for ResultTableDelegate {
         menu = menu.item(copy("dashboard.table.copy_row", self.row_text(row_ix)));
         if let Some(col) = col {
             menu = menu.item(copy("dashboard.table.copy_column", self.column_text(col)));
+        }
+        if let Some((column, values)) = col.and_then(|col| self.pick(row_ix, col)) {
+            menu = menu.separator();
+            let shown: Vec<&str> = values
+                .iter()
+                .map(|value| value.as_deref().unwrap_or("NULL"))
+                .collect();
+            let shown = crate::compute::script::summary(&shown.join(", "), STEP_LABEL_CHARS);
+            for (label, icon, exclude) in [
+                ("results.filter.only", AssetIconName::Funnel, false),
+                ("results.filter.exclude", AssetIconName::FunnelX, true),
+            ] {
+                let table = cx.entity().downgrade();
+                let condition = Condition {
+                    column,
+                    values: values.clone(),
+                    exclude,
+                };
+                menu = menu.item(
+                    PopupMenuItem::new(trf(label, &[&shown]))
+                        .icon(icon)
+                        .on_click(move |_, _, cx| {
+                            table
+                                .update(cx, |table, cx| {
+                                    table.delegate_mut().add_condition(condition.clone());
+                                    table.refresh(cx);
+                                    // The panel shows the conditions.
+                                    cx.emit(TableEvent::ClearSelection);
+                                    cx.notify();
+                                })
+                                .ok();
+                        }),
+                );
+            }
         }
         menu
     }
@@ -843,7 +1099,7 @@ fn select(
     if table.delegate().selection == range {
         return;
     }
-    table.delegate_mut().selection = range;
+    table.delegate_mut().set_selection(range);
     cx.emit(match range.map(|range| range.head()) {
         Some((row, col)) => TableEvent::SelectCell(row, col),
         None => TableEvent::ClearSelection,
@@ -904,6 +1160,9 @@ pub struct ResultsPanel {
     /// single statement, which needs no strip.
     script: Vec<ScriptEntry>,
     script_selected: usize,
+    /// The runs before this one, for a panel that keeps them.
+    runs: PastRuns<Run>,
+    keeps_runs: bool,
     export_input: Option<Entity<InputState>>,
     /// An export is in flight; the dialog's confirm button shows loading and
     /// duplicate submissions are ignored until it finishes.
@@ -1044,11 +1303,56 @@ impl ResultsPanel {
             grouped: Grouped::Idle,
             script: Vec::new(),
             script_selected: 0,
+            runs: PastRuns::default(),
+            keeps_runs: false,
             export_input: None,
             exporting: false,
             filter_input,
             primary: None,
             _subscriptions: vec![subscription, clicks],
+        }
+    }
+
+    /// Keeps the results of earlier runs to go back to. A query tab does; a
+    /// notebook has a panel a cell, and would keep every one's.
+    pub fn keeping_runs(mut self) -> Self {
+        self.keeps_runs = true;
+        self
+    }
+
+    /// Puts what a run of `sql` just showed with the runs to go back to.
+    fn keep_run(&mut self, sql: String, shown: Option<Shown>) {
+        if !self.keeps_runs {
+            return;
+        }
+        let run = Run {
+            at: chrono::Local::now().format("%H:%M").to_string(),
+            sql,
+            shown,
+            script: self.script.clone(),
+            script_selected: self.script_selected,
+            execution: None,
+            placement: None,
+        };
+        let bytes = run.results().map(|result| approximate_bytes(result)).sum();
+        let has_rows = run.results().next().is_some();
+        self.runs.push(run, bytes, has_rows);
+    }
+
+    /// Show run `ix` again, as it was.
+    fn show_run(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(run) = self.runs.get(ix) else {
+            return;
+        };
+        let (shown, sql) = (run.shown.clone(), run.sql.clone());
+        let (script, selected) = (run.script.clone(), run.script_selected);
+        self.execution = run.execution.clone();
+        self.placement = run.placement.clone();
+        self.runs.show(ix);
+        self.script = script;
+        match shown {
+            Some(shown) => self.show(&shown, &sql, window, cx),
+            None => self.select_step(selected, window, cx),
         }
     }
 
@@ -1099,6 +1403,7 @@ impl ResultsPanel {
         self.execution = None;
         self.placement = None;
         self.view = ResultView::Running;
+        self.runs.show_none();
         // The query about to run waits for the window's connection: let go of
         // it now rather than after the batch in flight.
         self.overview.update(cx, |overview, cx| overview.clear(cx));
@@ -1117,6 +1422,10 @@ impl ResultsPanel {
         if self.execution != execution || self.placement != placement {
             self.execution = execution;
             self.placement = placement;
+            if let Some(run) = self.runs.latest_shown_mut() {
+                run.execution = self.execution.clone();
+                run.placement = self.placement.clone();
+            }
             cx.notify();
         }
     }
@@ -1129,8 +1438,10 @@ impl ResultsPanel {
         cx: &mut Context<Self>,
     ) {
         self.script.clear();
-        self.show(&shown_of(outcome), &sql, window, cx);
+        let shown = shown_of(outcome);
+        self.show(&shown, &sql, window, cx);
         self.primary = self.shown_rows();
+        self.keep_run(sql, Some(shown));
     }
 
     /// Show what a Run's script produced. One statement shows as it always
@@ -1170,6 +1481,7 @@ impl ResultsPanel {
             .collect();
         self.select_step(selected.unwrap_or(0), window, cx);
         self.primary = self.shown_rows();
+        self.keep_run(sql, None);
     }
 
     fn select_step(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
@@ -1179,7 +1491,7 @@ impl ResultsPanel {
         let Some(shown) = &entry.shown else {
             return;
         };
-        let (shown, sql) = (shown_clone(shown), entry.sql.clone());
+        let (shown, sql) = (shown.clone(), entry.sql.clone());
         self.script_selected = ix;
         self.show(&shown, &sql, window, cx);
     }
@@ -1561,6 +1873,7 @@ impl ResultsPanel {
         cx: &mut Context<Self>,
     ) {
         self.chart_data = None;
+        self.runs.show_none();
         self.view = match result {
             Ok(explained) => ResultView::Explain(Rc::new(explained)),
             Err(e) => ResultView::Failed(e.to_string()),
@@ -1576,6 +1889,7 @@ impl ResultsPanel {
         cx: &mut Context<Self>,
     ) {
         self.chart_data = None;
+        self.runs.show_none();
         self.view = match result {
             Ok(profile) => ResultView::Profile(Rc::new(profile)),
             Err(e) => ResultView::Failed(e.to_string()),
@@ -1847,6 +2161,7 @@ impl ResultsPanel {
                                 .child(summary),
                         )
                     })
+                    .children(self.render_runs_menu(cx))
                     .when(has_rows && self.tab == ResultsTab::Table, |this| {
                         this.child(
                             Button::new("results-beside")
@@ -1977,6 +2292,7 @@ impl ResultsPanel {
                             )
                             .when(self.beside_shown, |this| this.child(self.beside.clone())),
                     )
+                    .children(self.render_conditions(cx))
                     .child(self.render_filter_bar(cx))
                     .into_any_element()
             }
@@ -2357,8 +2673,202 @@ impl ResultsPanel {
         ))
     }
 
+    /// The query whose rows are those the table's filter keeps, over all of
+    /// the result and not only the rows loaded. `None` without a filter, for
+    /// a result no query can read from, and for one another engine ran, whose
+    /// SQL this would not be.
+    fn filtered_query(&self, cx: &App) -> Option<String> {
+        let ResultView::Rows(result) = &self.view else {
+            return None;
+        };
+        let table = self.table.read(cx).delegate();
+        if !table.is_filtered() || self.remote_compute().is_some() {
+            return None;
+        }
+        let sql = self
+            .rows_sql
+            .as_deref()
+            .filter(|sql| crate::compute::query::is_subquery(sql))?;
+        result_filter::query(
+            crate::compute::query::single_statement(sql).ok()?,
+            &result.columns,
+            &result_filter::Shown {
+                conditions: &table.conditions,
+                text: &table.filter,
+                sort: table.sort,
+            },
+        )
+    }
+
+    /// Opens that query in a tab of its own, and runs it.
+    fn open_filtered_query(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(sql) = self.filtered_query(cx) else {
+            return;
+        };
+        // Past this panel's own update: the workspace may read it.
+        window.defer(cx, move |window, cx| {
+            if let Some(workspace) =
+                crate::workspace::ui::workspace::Workspace::of_window(window, cx)
+            {
+                workspace.update(cx, |workspace, cx| {
+                    let tab = workspace.open_query_tab(sql, None, window, cx);
+                    workspace.run_query_tab(tab, window, cx);
+                });
+            }
+        });
+    }
+
+    /// The conditions picked from cells, one chip each; a click takes one
+    /// away.
+    fn render_conditions(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let table = self.table.read(cx).delegate();
+        let result = table.result.as_ref()?;
+        if table.conditions.is_empty() {
+            return None;
+        }
+        let labels: Vec<String> = table
+            .conditions
+            .iter()
+            .map(|condition| condition.label(&result.columns))
+            .collect();
+        let chips = labels.into_iter().enumerate().map(|(ix, label)| {
+            Button::new(("filter-condition", ix))
+                .outline()
+                .xsmall()
+                .icon(IconName::Close)
+                .label(label)
+                .tooltip(tr("results.filter.remove"))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.table.update(cx, |table, cx| {
+                        table.delegate_mut().remove_condition(ix);
+                        table.refresh(cx);
+                        cx.notify();
+                    });
+                    cx.notify();
+                }))
+        });
+        Some(
+            h_flex()
+                .w_full()
+                .flex_wrap()
+                .px_3()
+                .pt_2()
+                .gap_1()
+                .border_t_1()
+                .border_color(cx.theme().border)
+                .children(chips)
+                .into_any_element(),
+        )
+    }
+
+    /// Which earlier result shows, over it, with the way back.
+    fn render_past_run(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let message = trf("results.runs.showing", &[&self.runs.shown_past()?.label()]);
+        Some(
+            h_flex()
+                .w_full()
+                .px_3()
+                .py_1()
+                .gap_2()
+                .bg(cx.theme().muted)
+                .child(
+                    div()
+                        .id("past-run")
+                        .test_support()
+                        .role(Role::Status)
+                        .aria_label(message.clone())
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_xs()
+                        .child(message),
+                )
+                .child(
+                    Button::new("past-run-latest")
+                        .xsmall()
+                        .outline()
+                        .label(tr("results.runs.latest"))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.show_run(this.runs.len() - 1, window, cx)
+                        })),
+                )
+                .into_any_element(),
+        )
+    }
+
+    /// The menu of this tab's results, the newest on top, once there is
+    /// another to go to.
+    fn render_runs_menu(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let plan = matches!(self.view, ResultView::Explain(_) | ResultView::Profile(_));
+        if self.runs.len() < if plan { 1 } else { 2 } {
+            return None;
+        }
+        let count = self.runs.len().to_string();
+        let label = match self.runs.shown() {
+            Some(ix) => format!("{}/{count}", ix + 1),
+            None => count,
+        };
+        let view = cx.entity().downgrade();
+        Some(
+            Button::new("results-runs")
+                .ghost()
+                .compact()
+                .xsmall()
+                .icon(AssetIconName::RotateCcwClock)
+                .label(label)
+                .tooltip(tr("results.runs.tooltip"))
+                .dropdown_caret(true)
+                .dropdown_menu(move |menu, _, cx| {
+                    let Some(panel) = view.upgrade() else {
+                        return menu;
+                    };
+                    let runs = &panel.read(cx).runs;
+                    let mut menu = menu.scrollable(true).max_h(px(360.));
+                    for (ix, run) in (0..runs.len())
+                        .rev()
+                        .filter_map(|ix| Some((ix, runs.get(ix)?)))
+                    {
+                        let view = view.clone();
+                        let mut item = PopupMenuItem::new(run.label())
+                            .checked(runs.shown() == Some(ix))
+                            .on_click(move |_, window, cx| {
+                                view.update(cx, |this, cx| this.show_run(ix, window, cx))
+                                    .ok();
+                            });
+                        if runs.is_pinned(ix) {
+                            item = item.icon(AssetIconName::Pin);
+                        }
+                        menu = menu.item(item);
+                    }
+                    let Some(ix) = runs.shown() else {
+                        return menu;
+                    };
+                    let (label, icon) = if runs.is_pinned(ix) {
+                        ("results.runs.unpin", AssetIconName::PinOff)
+                    } else {
+                        ("results.runs.pin", AssetIconName::Pin)
+                    };
+                    let view = view.clone();
+                    menu.separator()
+                        .item(
+                            PopupMenuItem::new(tr(label))
+                                .icon(icon)
+                                .on_click(move |_, _, cx| {
+                                    view.update(cx, |this, cx| {
+                                        this.runs.toggle_pin(ix);
+                                        cx.notify();
+                                    })
+                                    .ok();
+                                }),
+                        )
+                })
+                .into_any_element(),
+        )
+    }
+
     /// Show the apply action only while the draft differs from the displayed filter.
     fn render_filter_bar(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+        let stats = self.table.read(cx).delegate().stats.clone();
         let applied = self.table.read(cx).delegate().filter.trim();
         let pending = self.filter_input.read(cx).value().trim() != applied;
         let selected = self
@@ -2369,11 +2879,29 @@ impl ResultsPanel {
             .filter(|range| !range.is_one())
             .map(|range| {
                 let (rows, columns) = range.size();
-                trf(
+                let mut size = trf(
                     "results.selection.size",
                     &[&group_digits(rows as u64), &columns.to_string()],
-                )
+                );
+                // Of one number the four are that number.
+                if let Some(stats) = stats.filter(|stats| stats.count > 1) {
+                    // Said when the average is over fewer than the cells.
+                    if stats.count < rows * columns {
+                        size.push_str(" · ");
+                        size.push_str(&trf(
+                            "results.selection.count",
+                            &[&group_digits(stats.count as u64)],
+                        ));
+                    }
+                    size.push_str(" · ");
+                    size.push_str(&trf(
+                        "results.selection.stats",
+                        &[&stats.sum, &stats.average, &stats.min, &stats.max],
+                    ));
+                }
+                size
             });
+        let to_query = self.filtered_query(cx).is_some();
 
         h_flex()
             .w_full()
@@ -2412,14 +2940,29 @@ impl ResultsPanel {
                         .child(message),
                 )
             })
+            .when(to_query, |bar| {
+                bar.child(
+                    Button::new("filter-to-query")
+                        .small()
+                        .ghost()
+                        .icon(AssetIconName::SquareTerminal)
+                        .label(tr("results.filter.to_query"))
+                        .tooltip(tr("results.filter.to_query.tooltip"))
+                        .on_click(
+                            cx.listener(|this, _, window, cx| this.open_filtered_query(window, cx)),
+                        ),
+                )
+            })
             .child(div().flex_1())
             .when_some(selected, |bar, size| {
                 bar.child(
                     div()
                         .id("selection-size")
+                        .test_support()
                         .role(Role::Status)
                         .aria_label(size.clone())
-                        .flex_none()
+                        .min_w_0()
+                        .truncate()
                         .text_xs()
                         .text_color(cx.theme().muted_foreground)
                         .child(size),
@@ -2452,6 +2995,7 @@ impl Render for ResultsPanel {
                 crate::workspace::ui::tour::Target::Results,
             ))
             .child(self.render_header(cx))
+            .children(self.render_past_run(cx))
             .children(self.render_script_steps(cx))
             .when_some(self.analysis_scope(cx), |panel, message| {
                 panel.child(
@@ -2480,18 +3024,6 @@ fn shown_of(outcome: anyhow::Result<QueryOutcome>) -> Shown {
         Ok(QueryOutcome::Rows(result)) => Shown::Rows(Rc::new(result)),
         Ok(QueryOutcome::Affected { count, elapsed_ms }) => Shown::Affected { count, elapsed_ms },
         Err(e) => Shown::Failed(e.to_string()),
-    }
-}
-
-/// A cheap copy: result sets are shared, not duplicated.
-fn shown_clone(shown: &Shown) -> Shown {
-    match shown {
-        Shown::Rows(result) => Shown::Rows(result.clone()),
-        Shown::Affected { count, elapsed_ms } => Shown::Affected {
-            count: *count,
-            elapsed_ms: *elapsed_ms,
-        },
-        Shown::Failed(message) => Shown::Failed(message.clone()),
     }
 }
 
@@ -2782,8 +3314,8 @@ fn remote_compute_of(execution: &crate::compute::execution::Execution) -> Option
 }
 
 /// `1234567` → `1,234,567`.
-pub(crate) fn group_digits(n: u64) -> String {
-    let digits = n.to_string();
+pub(crate) fn group_digits(n: impl Into<u128>) -> String {
+    let digits = n.into().to_string();
     let mut out = String::with_capacity(digits.len() + digits.len() / 3);
     for (ix, ch) in digits.chars().enumerate() {
         if ix > 0 && (digits.len() - ix).is_multiple_of(3) {

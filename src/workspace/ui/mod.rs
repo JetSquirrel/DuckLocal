@@ -1,7 +1,9 @@
 //! UI layer: title bar, sidebar, workspace, results, chart, status bar.
 
 pub mod agent_avatar;
+pub mod cell_copy;
 pub mod cell_range;
+pub mod cell_stats;
 pub mod chart;
 pub mod column_overview;
 pub mod completion;
@@ -12,6 +14,8 @@ pub mod geo;
 mod language_toggle_tests;
 pub mod notebook;
 pub mod palette;
+pub mod past_runs;
+pub mod result_filter;
 pub mod results;
 pub mod run;
 pub mod run_target;

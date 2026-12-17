@@ -1117,6 +1117,154 @@ mod tests {
         }
     }
 
+    /// A result worked on with the pointer, start to end: its numbers added
+    /// up, its cells copied as SQL, its rows narrowed to a value and that
+    /// made a query of its own, and the result before the last brought back.
+    #[gpui_kit::test]
+    fn a_result_is_narrowed_into_a_query_and_gone_back_to(cx: &mut gpui_kit::TestAppContext) {
+        use crate::i18n::{tr, trf};
+        use gpui_kit::component::{Theme, ThemeMode};
+        use gpui_kit::test::{TestEventExt as _, TestQueryExt as _, TestWindowExt as _};
+        use gpui_kit::{AppContext, TestAppContext, WindowOptions};
+
+        cx.executor().allow_parking();
+        let _guard = crate::compute::db::connection_guard();
+        crate::compute::db::open_memory().unwrap();
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::workspace::ui::init(cx);
+            Theme::change(ThemeMode::Light, None, cx);
+        });
+        crate::storage::history::with_test_history(|| {
+            let (window, workspace) = cx
+                .update(|cx| {
+                    gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+                        let state = cx.new(crate::workspace::state::AppState::new);
+                        cx.new(|cx| super::Workspace::new(state, window, cx))
+                    })
+                })
+                .opened(cx)
+                .expect("open test window");
+            let wait = |cx: &mut TestAppContext| {
+                for _ in 0..500 {
+                    cx.run_until_parked();
+                    if cx.update(|cx| !workspace.read(cx).busy()) {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                cx.update_window(window, |_, window, cx| window.render_frame(cx))
+                    .unwrap();
+            };
+            let shown = |cx: &mut TestAppContext| {
+                cx.update(|cx| {
+                    let workspace = workspace.read(cx);
+                    let tab = workspace.tabs[workspace.active].as_query().unwrap();
+                    tab.results.read(cx).summary()
+                })
+            };
+            let click_label = |cx: &mut TestAppContext, label: &str| {
+                cx.update_window(window, |_, window, cx| {
+                    window.render_frame(cx);
+                    let at = window.find_by_label(label).bounds().center();
+                    let left = gpui_kit::MouseButton::Left;
+                    window.pointer_move(at, None, cx);
+                    window.pointer_down(at, left, cx);
+                    window.pointer_up(at, left, cx);
+                    window.render_frame(cx);
+                })
+                .unwrap();
+                cx.run_until_parked();
+            };
+            let cell = |row: u64, col: u64| ("table-cell", (row << 32) | col);
+
+            let sql = "SELECT range AS n, 'k' || range % 2 AS kind FROM range(6)";
+            cx.update_window(window, |_, window, cx| {
+                workspace.update(cx, |workspace, cx| {
+                    workspace.open_query_tab(sql.to_string(), None, window, cx);
+                    workspace.run_active(window, cx);
+                });
+            })
+            .unwrap();
+            wait(cx);
+
+            // 1 + 2 + 3, and the text beside them is not a number.
+            cx.update_window(window, |_, window, cx| {
+                window.drag_to(cell(1, 1), cell(3, 2), cx);
+                window.render_frame(cx);
+                let stats = trf("results.selection.stats", &["6", "2", "1", "3"]);
+                let said = window.find("selection-size");
+                assert!(said.label().unwrap().ends_with(&stats), "{said:?}");
+                window.drag_to(cell(1, 2), cell(3, 2), cx);
+                window.right_click(cell(2, 2), cx);
+            })
+            .unwrap();
+            click_label(cx, tr("results.copy.in_list"));
+            let copied = cx.update(|cx| cx.read_from_clipboard().unwrap().text().unwrap());
+            assert_eq!(copied, "('k1', 'k0')");
+
+            cx.update_window(window, |_, window, cx| {
+                window.click(cell(1, 2), cx);
+                window.right_click(cell(1, 2), cx);
+            })
+            .unwrap();
+            click_label(cx, &trf("results.filter.only", &["k1"]));
+            cx.update_window(window, |_, window, cx| {
+                assert!(window.try_find(("filter-condition", 0usize)).is_some());
+                // Three rows are left, and no fourth.
+                assert!(window.try_find(cell(2, 1)).is_some());
+                assert!(window.try_find(cell(3, 1)).is_none());
+                window.click("filter-to-query", cx);
+            })
+            .unwrap();
+            wait(cx);
+            let asked = shown(cx);
+            assert_eq!(asked["row_count"], 3, "{asked}");
+            assert!(
+                asked["sql"].as_str().unwrap().contains("\"kind\" = 'k1'"),
+                "{asked}"
+            );
+
+            // The same tab runs another query; the result before it is a
+            // menu away, and so is the way back.
+            cx.update_window(window, |_, window, cx| {
+                assert!(window.try_find("results-runs").is_none());
+                workspace.update(cx, |workspace, cx| {
+                    workspace.fill_active_editor("SELECT 42 AS answer".into(), window, cx);
+                    workspace.run_active(window, cx);
+                });
+            })
+            .unwrap();
+            wait(cx);
+            assert_eq!(shown(cx)["columns"][0]["name"], "answer");
+            cx.update_window(window, |_, window, cx| window.click("results-runs", cx))
+                .unwrap();
+            let earlier = cx
+                .update_window(window, |_, window, cx| {
+                    window.render_frame(cx);
+                    let rows = trf("results.script.rows", &["3"]);
+                    window
+                        .elements()
+                        .iter()
+                        .filter_map(|e| e.label().map(|label| label.to_string()))
+                        .find(|label| label.contains("SELECT * FROM") && label.contains(&rows))
+                        .expect("the earlier run is in the menu")
+                })
+                .unwrap();
+            click_label(cx, &earlier);
+            assert_eq!(shown(cx)["row_count"], 3);
+            cx.update_window(window, |_, window, cx| {
+                window.render_frame(cx);
+                assert!(window.try_find("past-run").is_some());
+                window.click("past-run-latest", cx);
+                window.render_frame(cx);
+                assert!(window.try_find("past-run").is_none());
+            })
+            .unwrap();
+            assert_eq!(shown(cx)["columns"][0]["name"], "answer");
+        });
+    }
+
     /// Three tabs with a dashboard in the middle, the arrangement the branch
     /// mistakes would show up in.
     const MIXED: [TabKind; 3] = [TabKind::Query, TabKind::Dashboard, TabKind::Query];

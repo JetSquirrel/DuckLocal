@@ -80,7 +80,9 @@ ducklocal examples/orders_dashboard/dashboard.dash
 ### 🔍 Data exploration
 - One sidebar for your data and your work (dashboards, notebooks, semantic models): browse tables and columns, generate a `SELECT`, change column types
 - Results grid with filtering, copying, CSV/Parquet export and built-in charts
-- Select cells as in a spreadsheet, by dragging, Shift-clicking or the row numbers, and copy them to paste into one
+- Select cells as in a spreadsheet, by dragging, Shift-clicking or the row numbers: see their sum, average, smallest and largest, and copy them to paste into one, or as CSV, Markdown, an `INSERT` or an `IN` list
+- Right-click a value to keep only it or leave it out, then turn what is left into a query with the same `WHERE`
+- Go back to a query tab's earlier results without running them again, and pin the ones to keep
 - An Overview tab with per-column statistics: nulls, distinct values, range and distribution. Column stats shows them beside the table for the column you click
 - Query history
 
