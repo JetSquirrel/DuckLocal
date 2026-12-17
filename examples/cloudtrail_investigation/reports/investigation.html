@@ -1,0 +1,58 @@
+<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="generator" content="DuckLocal 0.4.1"><title>investigation</title><style>:root{--s0:#2a78d6;--s1:#eb6834;--s2:#1baf7a;--s3:#eda100;--s4:#e87ba4;--s5:#008300;--s6:#6250d6;--s7:#e34948;}@media (prefers-color-scheme: dark){:root{--s0:#3987e5;--s1:#d95926;--s2:#199e70;--s3:#c98500;--s4:#d55181;--s5:#008300;--s6:#9085e9;--s7:#e66767;}}
+:root { color-scheme: light dark; --page: #f7f7f5; --panel: #ffffff; --fg: #1d1d1f;
+  --muted: #6e6e73; --line: #e5e5ea; --head: #f5f5f7; --other: #aeaeb2; --heat: 42,120,214;
+  --good: #0ca30c; --good-ink: #006300; --warning: #fab219; --warning-ink: #b45309;
+  --critical: #d03b3b; --critical-ink: #d03b3b; --accent: var(--s0); --accent-ink: var(--s0); }
+@media (prefers-color-scheme: dark) { :root { --page: #111110; --panel: #1c1c1b; --fg: #f5f5f7;
+  --muted: #98989d; --line: #3a3a3c; --head: #2c2c2e; --other: #636366; --heat: 57,135,229;
+  --good-ink: #0ca30c; --warning-ink: #fab219; --critical-ink: #e66767; } }
+* { box-sizing: border-box; }
+body { margin: 0; padding: 16px; background: var(--page); color: var(--fg);
+  font: 14px system-ui, -apple-system, 'Segoe UI', sans-serif; }
+header { max-width: 1400px; margin: 0 auto 12px; }
+h1 { font-size: 20px; margin: 0 0 4px; }
+h2 { font-size: 18px; margin: 0 0 4px; }
+h3 { font-size: 13px; font-weight: 600; margin: 0 0 6px; }
+p { margin: 0 0 4px; }
+.grid { display: grid; grid-template-columns: repeat(12, minmax(0, 1fr)); gap: 12px;
+  max-width: 1400px; margin: 0 auto; }
+.grid > section { grid-column: span var(--span); min-width: 0; }
+@media (max-width: 720px) { .grid > section { grid-column: span 12; } }
+.panel { background: var(--panel); border: 1px solid var(--line); border-radius: 10px;
+  padding: 12px 14px; }
+.panel[data-tone] { border-top: 3px solid var(--tone); }
+.panel[data-tone=accent] { --tone: var(--accent); --ink: var(--accent-ink); }
+.panel[data-tone=good] { --tone: var(--good); --ink: var(--good-ink); }
+.panel[data-tone=warning] { --tone: var(--warning); --ink: var(--warning-ink); }
+.panel[data-tone=critical] { --tone: var(--critical); --ink: var(--critical-ink); }
+.text { padding: 4px 2px; }
+.text p { color: var(--muted); }
+.meta { color: var(--muted); font-size: 12px; }
+.warn { color: var(--critical-ink); }
+.value { font-size: 30px; font-weight: 650; font-variant-numeric: tabular-nums;
+  color: var(--ink, var(--fg)); line-height: 1.2; }
+.delta { font-size: 13px; font-weight: 600; }
+.delta.good { color: var(--good-ink); } .delta.bad { color: var(--critical-ink); }
+.delta.flat { color: var(--muted); }
+svg { display: block; width: 100%; height: auto; overflow: visible; }
+svg .grid { stroke: var(--line); stroke-width: 1; }
+svg .tick { fill: var(--muted); font-size: 11px; }
+svg .total { fill: var(--fg); font-size: 18px; font-weight: 650; }
+svg rect:hover, svg circle:hover, svg .slice:hover { opacity: .8; }
+.pie { display: flex; gap: 16px; align-items: center; flex-wrap: wrap; }
+.pie svg { width: 200px; flex: none; }
+.legend { list-style: none; margin: 6px 0 0; padding: 0; display: flex; flex-wrap: wrap;
+  gap: 4px 12px; font-size: 12px; color: var(--muted); }
+.pie .legend { flex-direction: column; }
+.legend i { display: inline-block; width: 10px; height: 10px; border-radius: 2px;
+  margin-right: 6px; vertical-align: -1px; }
+.scroll { overflow: auto; max-height: 480px; }
+table { border-collapse: collapse; white-space: nowrap; font-size: 12px; width: 100%;
+  font-variant-numeric: tabular-nums; }
+th, td { padding: 4px 8px; border-bottom: 1px solid var(--line); text-align: left; }
+thead th { background: var(--head); position: sticky; top: 0; font-weight: 600; }
+.num { text-align: right; }
+td.null { color: var(--other); font-style: italic; }
+.heat td { text-align: center; background: rgba(var(--heat), var(--t)); }
+.heat tbody th { font-weight: 500; color: var(--muted); }
+</style></head><body><header><h1>investigation</h1></header><main class="grid"><section class="panel card" style="--span:4"><h3>Calls from the new address</h3><div class="value">33</div></section><section class="panel card" style="--span:4" data-tone="critical"><h3>Refused</h3><div class="value">28</div></section><section class="panel card" style="--span:4" data-tone="critical"><h3>Changes to access</h3><div class="value">3</div></section><section class="panel bar" style="--span:6"><h3>The build key, by address</h3><svg viewBox="0 0 640 260" role="img" aria-label="The build key, by address"><line class="grid" x1="56" x2="628" y1="230.0" y2="230.0"/><text class="tick" x="50" y="234.0" text-anchor="end">0</text><line class="grid" x1="56" x2="628" y1="175.5" y2="175.5"/><text class="tick" x="50" y="179.5" text-anchor="end">50</text><line class="grid" x1="56" x2="628" y1="121.0" y2="121.0"/><text class="tick" x="50" y="125.0" text-anchor="end">100</text><line class="grid" x1="56" x2="628" y1="66.5" y2="66.5"/><text class="tick" x="50" y="70.5" text-anchor="end">150</text><line class="grid" x1="56" x2="628" y1="12.0" y2="12.0"/><text class="tick" x="50" y="16.0" text-anchor="end">200</text><text class="tick" x="199.0" y="250" text-anchor="middle">198.51.100.20</text><text class="tick" x="485.0" y="250" text-anchor="middle">203.0.113.77</text><rect x="84.6" y="50.2" width="227.8" height="179.8" style="fill:var(--s0)"><title>198.51.100.20: 165</title></rect><rect x="370.6" y="194.0" width="227.8" height="36.0" style="fill:var(--s0)"><title>203.0.113.77: 33</title></rect></svg></section><section class="panel table" style="--span:6"><h3>Changes to access, in order</h3><div class="scroll"><table><thead><tr><th>event_time</th><th>ip</th><th>event_name</th><th>target_user</th><th>policy</th></tr></thead><tbody><tr><td>2026-03-05 02:16:00</td><td>203.0.113.77</td><td>CreateUser</td><td>svc-backup</td><td class="null">NULL</td></tr><tr><td>2026-03-05 02:16:24</td><td>203.0.113.77</td><td>AttachUserPolicy</td><td>svc-backup</td><td>arn:aws:iam::aws:policy/AdministratorAccess</td></tr><tr><td>2026-03-05 02:16:41</td><td>203.0.113.77</td><td>CreateAccessKey</td><td>svc-backup</td><td class="null">NULL</td></tr></tbody></table></div></section></main></body></html>
