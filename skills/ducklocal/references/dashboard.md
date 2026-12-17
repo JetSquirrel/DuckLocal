@@ -56,6 +56,7 @@ Any plot also takes:
 
 - `title`, and `description` (what it shows and how to read it, string or heredoc), shown on hovering an ⓘ beside the title.
 - `width`: 1–12 columns of the grid (default 12, a card 3). Plots fill a row left to right and wrap: four cards then two `width = 6` charts make a KPI row over two side-by-side charts.
+- `left`, `height`: where a plot stands, when the order and widths do not say it. `left` is the column it starts at (0–11, `left` + `width` at most 12), `height` how many 30-pixel grid rows it stands (1–100). A plot with `left` drops to the top of its columns, under whatever already stands there, instead of following the plot before it. Dragging or resizing a plot in the window writes `left`, `width` and `height` into every plot block and puts the blocks in the order the plots stand: keep that order when editing a dragged dashboard.
 - `format` (charts and cards; not `map` or `table`): `"num0"`/`"num1"`/`"num2"` (places); `"pct"` (= `"pct1"`), `"pct0"`, `"pct2"` for a share (0.421 reads 42.1%: return the fraction, not ×100); money `"usd"`, `"eur"`, `"gbp"`, `"cny"` (two places; `"usd0"` etc. for whole units) and `"jpy"`. Shapes a card's value, the value axis, bar labels and tooltips.
 
 Series take colours in a fixed order (blue, orange, aqua, yellow, magenta, green, violet, red); several series show a key.

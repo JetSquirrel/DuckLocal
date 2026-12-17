@@ -47,7 +47,8 @@ icon_assets!(
         Puzzle,
         Layers,
         Database,
-        Cloud
+        Cloud,
+        GripVertical
     ]
 );
 

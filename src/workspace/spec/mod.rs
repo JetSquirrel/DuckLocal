@@ -38,6 +38,7 @@ pub mod complete;
 pub mod expression;
 pub mod filter;
 pub mod format;
+pub mod grid;
 pub mod highlight;
 pub mod histogram;
 pub mod html;
@@ -712,6 +713,8 @@ pub(crate) fn check_source_on(
             "title": p.title,
             "description": p.description,
             "width": p.width(),
+            "left": p.left,
+            "height": p.height,
             "line": p.line,
         })).collect::<Vec<_>>(),
         "database": database.as_ref().map(|p| p.display().to_string()),
