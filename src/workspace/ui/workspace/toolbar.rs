@@ -11,7 +11,7 @@ use super::documents::{export_dashboard_html, export_notebook};
 use super::{Workspace, WorkspaceTab};
 use crate::i18n::{tr, trf};
 use crate::workspace::ui::notebook::Notebook;
-use crate::workspace::ui::{RunQuery, SaveSpec, StopQuery, WORKSPACE_KEY_CONTEXT};
+use crate::workspace::ui::{RunAll, RunQuery, SaveSpec, StopQuery, WORKSPACE_KEY_CONTEXT};
 
 impl Workspace {
     /// Keep the active query tab's selection as the pointer goes down on
@@ -22,6 +22,18 @@ impl Workspace {
             .get(self.active)
             .and_then(WorkspaceTab::as_query)
             .map(|tab| (tab.id, tab.editor.read(cx).selected_range()));
+    }
+
+    /// Whether the active query tab holds more than one statement.
+    fn holds_a_script(&self, cx: &App) -> bool {
+        self.tabs
+            .get(self.active)
+            .and_then(WorkspaceTab::as_query)
+            .is_some_and(|tab| {
+                let text = tab.editor.read(cx).value();
+                // Most tabs hold one statement with no `;`, or one at its end.
+                text.contains([';', '.']) && crate::compute::script::split(&text).len() > 1
+            })
     }
 
     fn format_active(&mut self, _: &ClickEvent, window: &mut Window, cx: &mut Context<Self>) {
@@ -49,7 +61,7 @@ impl Workspace {
         if self.busy() {
             return;
         }
-        let Some(query) = self.active_sql(cx) else {
+        let Some(query) = self.active_sql(super::Scope::AtCursor, cx) else {
             return;
         };
         self.explaining = true;
@@ -82,7 +94,7 @@ impl Workspace {
         if self.busy() {
             return;
         }
-        let Some(query) = self.active_sql(cx) else {
+        let Some(query) = self.active_sql(super::Scope::AtCursor, cx) else {
             return;
         };
         self.profiling = true;
@@ -174,6 +186,7 @@ impl Workspace {
         let notebook = host.read(cx);
         let running = notebook.is_running();
         let broken = notebook.has_load_error();
+        let stale = if running { 0 } else { notebook.stale_count() };
         let dirty = notebook.is_dirty(cx);
         let untitled = tab.path.is_none();
         let path = tab
@@ -221,9 +234,28 @@ impl Workspace {
                     .label(tr("notebook.run_all"))
                     .loading(running)
                     .disabled(broken || running)
-                    .tooltip(tr("notebook.run_all.tooltip"))
+                    .tooltip_with_action(
+                        tr("notebook.run_all.tooltip"),
+                        &RunAll,
+                        Some(WORKSPACE_KEY_CONTEXT),
+                    )
                     .on_click(on_host(|notebook, window, cx| notebook.run_all(window, cx))),
             )
+            // Only when there are some: a notebook whose results all hold has
+            // nothing for it to do.
+            .when(stale > 0, |this| {
+                this.child(
+                    Button::new("notebook-run-stale")
+                        .outline()
+                        .small()
+                        .icon(IconName::RotateCw)
+                        .label(trf("notebook.run_stale", &[&stale.to_string()]))
+                        .tooltip(tr("notebook.run_stale.tooltip"))
+                        .on_click(on_host(|notebook, window, cx| {
+                            notebook.run_stale(window, cx)
+                        })),
+                )
+            })
             .when(running, |this| {
                 this.child(
                     Button::new("notebook-stop")
@@ -374,13 +406,33 @@ impl Workspace {
                                 Some(WORKSPACE_KEY_CONTEXT),
                             )
                             .on_click(cx.listener(|this, _, window, cx| {
-                                this.run_active(window, cx);
+                                this.run_at_cursor(window, cx);
                             })),
                     )
                     .child(crate::workspace::ui::tour::anchor(
                         crate::workspace::ui::tour::Target::Run,
                     )),
             )
+            // Only for a script: with one statement Run is already all of it.
+            .when(self.holds_a_script(cx), |this| {
+                this.child(
+                    Button::new("run-all")
+                        .outline()
+                        .small()
+                        .icon(AssetIcon::FastForward)
+                        .label(tr("workspace.run_all"))
+                        .disabled(self.running)
+                        .tooltip_with_action(
+                            tr("workspace.run_all.tooltip"),
+                            &RunAll,
+                            Some(WORKSPACE_KEY_CONTEXT),
+                        )
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.toolbar_press = None;
+                            this.run_active(window, cx);
+                        })),
+                )
+            })
             // Only once a remote target is connected: until then every query
             // runs here and there is nothing to choose.
             .when(!self.run_targets.known.is_empty(), |this| {

@@ -7,13 +7,15 @@ use std::rc::Rc;
 use gpui_kit::component::alert::Alert;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::dialog::DialogFooter;
-use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::input::{self, Input, InputEvent, InputState};
 use gpui_kit::component::kbd::Kbd;
 use gpui_kit::component::label::Label;
 use gpui_kit::component::menu::{DropdownMenu, PopupMenu, PopupMenuItem};
 use gpui_kit::component::notification::Notification;
 use gpui_kit::component::tab::{Tab, TabBar};
-use gpui_kit::component::table::{Column, ColumnSort, DataTable, TableDelegate, TableState};
+use gpui_kit::component::table::{
+    Column, ColumnSort, DataTable, TableDelegate, TableEvent, TableState,
+};
 use gpui_kit::component::toolbar::{Toolbar, ToolbarGroup};
 use gpui_kit::component::{
     h_flex, v_flex, ActiveTheme, Disableable, Icon, IconName, Selectable, Sizable, StyledExt,
@@ -27,11 +29,54 @@ use crate::compute::query::{
     QueryResult,
 };
 use crate::i18n::{tr, trf};
+use crate::workspace::ui::cell_range::{as_tsv, CellRange, Step};
 use crate::workspace::ui::chart::{parse_number, ChartData, ChartKind, ChartPanel};
-use crate::workspace::ui::column_overview::ColumnOverviewPanel;
+use crate::workspace::ui::column_overview::{ColumnBeside, ColumnOverviewPanel};
 use crate::workspace::ui::encoding::{Aggregate, Encoding};
 use crate::workspace::ui::RUN_QUERY_KEYSTROKE;
 use gpui_kit::assets::IconName as AssetIconName;
+
+/// Key context of the results table, around the component's own.
+const TABLE_KEY_CONTEXT: &str = "ResultsTable";
+
+/// Moves the selected cell, or with `extend` the far corner of the selection.
+#[derive(Clone, Action, PartialEq, Eq, serde::Deserialize)]
+#[action(namespace = ducklocal, no_json)]
+struct MoveCell {
+    step: Step,
+    extend: bool,
+}
+
+/// Bound after the component's keys, which select whole rows.
+pub(super) fn bindings(cx: &App) -> Vec<KeyBinding> {
+    let table = format!("{TABLE_KEY_CONTEXT} > DataTable");
+    let steps = [
+        ("up", Step::Up),
+        ("down", Step::Down),
+        ("left", Step::Left),
+        ("right", Step::Right),
+        ("home", Step::RowStart),
+        ("end", Step::RowEnd),
+        ("pageup", Step::PageUp),
+        ("pagedown", Step::PageDown),
+    ];
+    let mut keys = Vec::new();
+    for (key, step) in steps {
+        for (keys_pressed, extend) in [(key.to_string(), false), (format!("shift-{key}"), true)] {
+            let action = MoveCell { step, extend };
+            keys.push(super::bind(&keys_pressed, action, Some(&table), cx));
+        }
+    }
+    // The Edit menu's own actions, so its items work on the table too.
+    keys.push(super::bind("secondary-c", input::Copy, Some(&table), cx));
+    keys.push(super::bind(
+        "secondary-a",
+        input::SelectAll,
+        Some(&table),
+        cx,
+    ));
+    keys
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ResultsTab {
@@ -322,6 +367,18 @@ pub struct ResultTableDelegate {
     /// The (visible row, column) under the pointer: the one cell that gets a
     /// copy button. See `render_td`.
     hovered: Option<(usize, usize)>,
+    /// The cells selected, as (visible row, column).
+    selection: Option<CellRange>,
+    /// The pointer is down and the selection follows it.
+    dragging: Option<Dragging>,
+}
+
+/// What a drag selects: the cells it crosses, or — begun on the row numbers —
+/// the whole of each row.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Dragging {
+    Cells,
+    Rows,
 }
 
 impl ResultTableDelegate {
@@ -335,7 +392,45 @@ impl ResultTableDelegate {
             sorted_order: None,
             sorted: None,
             hovered: None,
+            selection: None,
+            dragging: None,
         }
+    }
+
+    /// The columns a selection can cover: all but the row numbers. `None`
+    /// when there is nothing to select.
+    fn selectable_columns(&self) -> Option<std::ops::RangeInclusive<usize>> {
+        (self.columns.len() > LEADING_COLUMNS && self.visible_count() > 0)
+            .then(|| LEADING_COLUMNS..=self.columns.len() - 1)
+    }
+
+    /// The selection once the pointer, down for a `drag`, is on `row`, `col`,
+    /// beginning at `anchor` or, without one, there.
+    fn reach(
+        &self,
+        drag: Dragging,
+        anchor: Option<(usize, usize)>,
+        (row, col): (usize, usize),
+    ) -> Option<CellRange> {
+        let columns = self.selectable_columns()?;
+        Some(match drag {
+            Dragging::Cells => {
+                let head = (row, col.max(*columns.start()));
+                CellRange::new(anchor.unwrap_or(head), head)
+            }
+            Dragging::Rows => CellRange::new(
+                (anchor.map_or(row, |(row, _)| row), *columns.end()),
+                (row, *columns.start()),
+            ),
+        })
+    }
+
+    /// The cells selected, as text to paste.
+    fn selection_text(&self) -> Option<String> {
+        let range = self.selection?;
+        Some(as_tsv(&range, |row, col| {
+            self.cell(row, self.data_col(col))
+        }))
     }
 
     fn index_column() -> Column {
@@ -351,7 +446,11 @@ impl ResultTableDelegate {
         let mut columns = Vec::with_capacity(result.columns.len() + LEADING_COLUMNS);
         columns.push(Self::index_column());
         columns.extend(result.columns.iter().enumerate().map(|(ix, column)| {
-            let width = fit_column_width(&column.name, &result.rows, ix, COPY_BUTTON_WIDTH);
+            // The component pads the cell, and `render_td` pads inside that.
+            let inner = cell_paddings();
+            let inner = f32::from(inner.left + inner.right);
+            let extra = COPY_BUTTON_WIDTH + inner;
+            let width = fit_column_width(&column.name, &result.rows, ix, extra);
             let mut spec = Column::new(format!("c{ix}"), column.name.clone())
                 .width(width)
                 .sortable();
@@ -379,6 +478,8 @@ impl ResultTableDelegate {
     fn set_filter(&mut self, filter: String) {
         // Visible row indices are about to mean other rows.
         self.hovered = None;
+        self.selection = None;
+        self.dragging = None;
         self.filtered = filter_row_indices(self.rows(), &filter);
         self.filter = filter;
         self.resort();
@@ -516,6 +617,7 @@ impl TableDelegate for ResultTableDelegate {
         }
         // Visible row indices are about to mean other rows.
         self.hovered = None;
+        self.selection = None;
         self.sort = Some((self.data_col(col_ix), sort));
         self.resort();
     }
@@ -542,6 +644,14 @@ impl TableDelegate for ResultTableDelegate {
             .filter(|&(row, col)| row == row_ix && col >= LEADING_COLUMNS)
             .map(|(_, col)| self.data_col(col));
         let mut menu = menu;
+        let selected = self.selection.filter(|range| {
+            !range.is_one() && self.hovered.is_some_and(|cell| range.contains(cell))
+        });
+        if selected.is_some() {
+            if let Some(text) = self.selection_text() {
+                menu = menu.item(copy("results.selection.copy", text));
+            }
+        }
         if let Some(col) = col {
             menu = menu.item(copy(
                 "dashboard.table.copy_cell",
@@ -590,9 +700,67 @@ impl TableDelegate for ResultTableDelegate {
             let column = &self.columns[col_ix];
             (column.paddings, column.align)
         };
+        let selected = self.selection.filter(|range| !range.is_one());
+        let in_selection = if col_ix < LEADING_COLUMNS {
+            selected.is_some_and(|range| range.rows().contains(&row_ix))
+        } else {
+            selected.is_some_and(|range| range.contains((row_ix, col_ix)))
+        };
+        let outlined = self
+            .selection
+            .is_some_and(|range| range.head() == (row_ix, col_ix));
+        // The whole cell, the component's padding round ours included: no seam
+        // in the selection, and none a click or a drag falls into.
+        let padding = cell_paddings();
+        let area = div()
+            .id(("cell", cell_index(row_ix, col_ix, self.columns.len())))
+            .absolute()
+            .top(-padding.top)
+            .bottom(-padding.bottom)
+            .left(-padding.left)
+            .right(-padding.right)
+            .when(in_selection, |this| this.bg(cx.theme().tokens.table_active))
+            .when(outlined, |this| {
+                this.border_1().border_color(cx.theme().table_active_border)
+            })
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |table, event: &MouseDownEvent, _, cx| {
+                    let delegate = table.delegate_mut();
+                    let drag = if col_ix < LEADING_COLUMNS {
+                        Dragging::Rows
+                    } else {
+                        Dragging::Cells
+                    };
+                    let anchor = delegate
+                        .selection
+                        .filter(|_| event.modifiers.shift)
+                        .map(|range| range.anchor());
+                    delegate.dragging = Some(drag);
+                    let range = delegate.reach(drag, anchor, (row_ix, col_ix));
+                    select(table, range, cx);
+                }),
+            )
+            .on_hover(cx.listener(move |table, hovering: &bool, _, cx| {
+                let delegate = table.delegate_mut();
+                if *hovering {
+                    delegate.hovered = Some((row_ix, col_ix));
+                    if let (Some(drag), Some(range)) = (delegate.dragging, delegate.selection) {
+                        let range = delegate.reach(drag, Some(range.anchor()), (row_ix, col_ix));
+                        select(table, range, cx);
+                    }
+                } else if delegate.hovered == Some((row_ix, col_ix)) {
+                    delegate.hovered = None;
+                } else {
+                    return;
+                }
+                cx.notify();
+            }));
         let base = h_flex()
             .size_full()
-            .when_some(paddings, |this, paddings| this.paddings(paddings));
+            .relative()
+            .when_some(paddings, |this, paddings| this.paddings(paddings))
+            .child(area);
 
         // Row-number column: the visible position (1-based), muted.
         if col_ix == 0 {
@@ -631,54 +799,56 @@ impl TableDelegate for ResultTableDelegate {
         // half of each scrolling frame on a wide result (60k x 30: 7.9 ms of
         // draw, 3.9 ms without). The other cells keep the button's width so
         // nothing reflows when the pointer arrives.
-        base.id(("cell", id))
-            .on_hover(cx.listener(move |table, hovering: &bool, _, cx| {
-                let delegate = table.delegate_mut();
-                if *hovering {
-                    delegate.hovered = Some((row_ix, col_ix));
-                } else if delegate.hovered == Some((row_ix, col_ix)) {
-                    delegate.hovered = None;
-                } else {
-                    return;
-                }
-                cx.notify();
-            }))
-            .overflow_hidden()
-            .child(
-                Label::new(text.clone())
-                    .text_align(align)
-                    .text_ellipsis()
-                    .font_family(cx.theme().mono_font_family.clone())
-                    .when(is_null, |this| this.text_color(cx.theme().muted_foreground))
-                    .flex_1()
-                    .min_w_0(),
+        base.child(
+            Label::new(text.clone())
+                .text_align(align)
+                .text_ellipsis()
+                .font_family(cx.theme().mono_font_family.clone())
+                .when(is_null, |this| this.text_color(cx.theme().muted_foreground))
+                .flex_1()
+                .min_w_0(),
+        )
+        .when(!hovered, |this| {
+            // An icon-only `xsmall` button is `size_5`.
+            this.child(div().flex_none().w_5())
+        })
+        .when(hovered, |this| {
+            this.child(
+                div()
+                    .id(("copy-wrapper", id))
+                    .flex_none()
+                    .on_click(|_, _, cx: &mut App| cx.stop_propagation())
+                    .child(
+                        Button::new(("copy-cell", id))
+                            .ghost()
+                            .xsmall()
+                            .icon(IconName::Copy)
+                            .tooltip(tr("results.cell.copy"))
+                            .on_click(move |_, _, cx: &mut App| {
+                                cx.write_to_clipboard(ClipboardItem::new_string(text.to_string()));
+                            }),
+                    ),
             )
-            .when(!hovered, |this| {
-                // An icon-only `xsmall` button is `size_5`.
-                this.child(div().flex_none().w_5())
-            })
-            .when(hovered, |this| {
-                this.child(
-                    div()
-                        .id(("copy-wrapper", id))
-                        .flex_none()
-                        .on_click(|_, _, cx: &mut App| cx.stop_propagation())
-                        .child(
-                            Button::new(("copy-cell", id))
-                                .ghost()
-                                .xsmall()
-                                .icon(IconName::Copy)
-                                .tooltip(tr("results.cell.copy"))
-                                .on_click(move |_, _, cx: &mut App| {
-                                    cx.write_to_clipboard(ClipboardItem::new_string(
-                                        text.to_string(),
-                                    ));
-                                }),
-                        ),
-                )
-            })
-            .into_any_element()
+        })
+        .into_any_element()
     }
+}
+
+/// Selects `range` and says which cell it now reaches to.
+fn select(
+    table: &mut TableState<ResultTableDelegate>,
+    range: Option<CellRange>,
+    cx: &mut Context<TableState<ResultTableDelegate>>,
+) {
+    if table.delegate().selection == range {
+        return;
+    }
+    table.delegate_mut().selection = range;
+    cx.emit(match range.map(|range| range.head()) {
+        Some((row, col)) => TableEvent::SelectCell(row, col),
+        None => TableEvent::ClearSelection,
+    });
+    cx.notify();
 }
 
 /// Where a result's data came from, when that was not this machine, and
@@ -708,6 +878,11 @@ pub struct ResultsPanel {
     /// The overview tab: the current result's columns, profiled lazily.
     /// Cleared, and its work cancelled, whenever the result changes.
     overview: Entity<ColumnOverviewPanel>,
+    /// The overview's details of the column clicked, beside the table.
+    beside: Entity<ColumnBeside>,
+    /// Whether they show. Kept across result sets; off until asked for, since
+    /// the statistics run the query again.
+    beside_shown: bool,
     /// Chart rows derived from the current result. Built on first use of the
     /// chart tab and reused across frames; `None` means not yet derived.
     chart_data: Option<Rc<ChartData>>,
@@ -818,7 +993,13 @@ impl ResultsPanel {
     }
 
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let table = cx.new(|cx| TableState::new(ResultTableDelegate::new(), window, cx));
+        // The cells are the selection (see `CellRange`): the component selects
+        // a row, a column or one cell, and not several.
+        let table = cx.new(|cx| {
+            TableState::new(ResultTableDelegate::new(), window, cx)
+                .row_selectable(false)
+                .col_selectable(false)
+        });
         let filter_input =
             cx.new(|cx| InputState::new(window, cx).placeholder(tr("results.filter.placeholder")));
         let subscription = cx.subscribe_in(&filter_input, window, |this, state, event, _, cx| {
@@ -833,10 +1014,25 @@ impl ResultsPanel {
                 _ => {}
             }
         });
+        let clicks = cx.subscribe(&table, |this, table, event, cx| {
+            match event {
+                TableEvent::SelectCell(_, col) => {
+                    let col = table.read(cx).delegate().data_col(*col);
+                    this.inspect_column(col, cx);
+                    // The bar under the table says how much is selected.
+                    cx.notify();
+                }
+                TableEvent::ClearSelection => cx.notify(),
+                _ => {}
+            }
+        });
+        let overview = cx.new(|_| ColumnOverviewPanel::new());
         Self {
             view: ResultView::Empty,
             tab: ResultsTab::Table,
-            overview: cx.new(|_| ColumnOverviewPanel::new()),
+            beside: cx.new(|cx| ColumnBeside::new(overview.clone(), cx)),
+            beside_shown: false,
+            overview,
             table,
             rows_sql: None,
             execution: None,
@@ -852,7 +1048,7 @@ impl ResultsPanel {
             exporting: false,
             filter_input,
             primary: None,
-            _subscriptions: vec![subscription],
+            _subscriptions: vec![subscription, clicks],
         }
     }
 
@@ -1019,6 +1215,89 @@ impl ResultsPanel {
             self.load_overview(cx);
         }
         cx.notify();
+    }
+
+    /// Show or hide the selected column's statistics beside the table.
+    fn toggle_beside(&mut self, cx: &mut Context<Self>) {
+        self.beside_shown = !self.beside_shown;
+        let table = self.table.read(cx).delegate();
+        if let Some(range) = table.selection {
+            let col = table.data_col(range.head().1);
+            self.inspect_column(col, cx);
+        }
+        cx.notify();
+    }
+
+    fn move_cell(&mut self, action: &MoveCell, _: &mut Window, cx: &mut Context<Self>) {
+        self.table.update(cx, |table, cx| {
+            let page = table.visible_range().rows().len();
+            let delegate = table.delegate();
+            let Some(columns) = delegate.selectable_columns() else {
+                return;
+            };
+            let range = match delegate.selection {
+                Some(range) => range.step(
+                    action.step,
+                    action.extend,
+                    delegate.visible_count(),
+                    columns,
+                    page,
+                ),
+                None => CellRange::one((0, *columns.start())),
+            };
+            let (row, col) = range.head();
+            select(table, Some(range), cx);
+            // Only as far as it takes to show the cell.
+            table
+                .vertical_scroll_handle
+                .scroll_to_item(row, ScrollStrategy::Nearest);
+            table.scroll_to_col(col, cx);
+        });
+    }
+
+    fn select_all_cells(&mut self, cx: &mut Context<Self>) {
+        self.table.update(cx, |table, cx| {
+            let delegate = table.delegate();
+            let range = delegate.selectable_columns().map(|columns| {
+                let last = delegate.visible_count() - 1;
+                CellRange::new((last, *columns.end()), (0, *columns.start()))
+            });
+            select(table, range, cx);
+        });
+    }
+
+    fn copy_cells(&mut self, cx: &mut Context<Self>) {
+        match self.table.read(cx).delegate().selection_text() {
+            Some(text) => cx.write_to_clipboard(ClipboardItem::new_string(text)),
+            None => cx.propagate(),
+        }
+    }
+
+    /// The pointer came up, over the table or not.
+    fn end_drag(&mut self, cx: &mut Context<Self>) {
+        self.table
+            .update(cx, |table, _| table.delegate_mut().dragging = None);
+    }
+
+    /// Escape lets the selection go; without one it is somebody else's.
+    fn clear_cells(&mut self, cx: &mut Context<Self>) {
+        self.table.update(cx, |table, cx| {
+            if table.delegate().selection.is_none() {
+                cx.propagate();
+            }
+            select(table, None, cx);
+        });
+    }
+
+    /// Column `col` was clicked: show its statistics, when they are asked
+    /// for. The columns are read on the first click, not with every result.
+    fn inspect_column(&mut self, col: usize, cx: &mut Context<Self>) {
+        if !self.beside_shown || self.tab != ResultsTab::Table {
+            return;
+        }
+        self.load_overview(cx);
+        self.overview
+            .update(cx, |overview, cx| overview.select(col, cx));
     }
 
     /// Show the overview tab for the next result: the sidebar's "Column
@@ -1568,6 +1847,19 @@ impl ResultsPanel {
                                 .child(summary),
                         )
                     })
+                    .when(has_rows && self.tab == ResultsTab::Table, |this| {
+                        this.child(
+                            Button::new("results-beside")
+                                .ghost()
+                                .compact()
+                                .xsmall()
+                                .icon(IconName::PanelRight)
+                                .label(tr("results.beside"))
+                                .selected(self.beside_shown)
+                                .tooltip(tr("results.beside.tooltip"))
+                                .on_click(cx.listener(|this, _, _, cx| this.toggle_beside(cx))),
+                        )
+                    })
                     .child({
                         // One Export menu rather than a button per format: the
                         // header stays narrow and new formats slot in below.
@@ -1642,17 +1934,48 @@ impl ResultsPanel {
                         )
                     })
                     .child(
-                        div()
+                        h_flex()
                             .flex_1()
                             .min_h_0()
-                            .relative()
+                            .w_full()
                             .child(
-                                DataTable::new(&self.table)
-                                    .small()
-                                    .stripe(true)
-                                    .scrollbar_visible(true, false),
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .h_full()
+                                    .relative()
+                                    .key_context(TABLE_KEY_CONTEXT)
+                                    .on_action(cx.listener(Self::move_cell))
+                                    .on_action(cx.listener(|this, _: &input::Copy, _, cx| {
+                                        this.copy_cells(cx)
+                                    }))
+                                    .on_action(cx.listener(|this, _: &input::SelectAll, _, cx| {
+                                        this.select_all_cells(cx)
+                                    }))
+                                    .on_action(cx.listener(
+                                        |this, _: &gpui_kit::base::actions::Cancel, _, cx| {
+                                            this.clear_cells(cx)
+                                        },
+                                    ))
+                                    .on_mouse_up(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, _, cx| this.end_drag(cx)),
+                                    )
+                                    .on_mouse_up_out(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, _, cx| this.end_drag(cx)),
+                                    )
+                                    .child(
+                                        DataTable::new(&self.table)
+                                            .small()
+                                            // The panel has the edges.
+                                            .bordered(false)
+                                            .stripe(true)
+                                            .scrollbar_visible(true, false),
+                                    )
+                                    .child(horizontal_scrollbar(&self.table, cx)),
                             )
-                            .child(horizontal_scrollbar(&self.table, cx)),
+                            .when(self.beside_shown, |this| this.child(self.beside.clone())),
                     )
                     .child(self.render_filter_bar(cx))
                     .into_any_element()
@@ -2038,6 +2361,19 @@ impl ResultsPanel {
     fn render_filter_bar(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
         let applied = self.table.read(cx).delegate().filter.trim();
         let pending = self.filter_input.read(cx).value().trim() != applied;
+        let selected = self
+            .table
+            .read(cx)
+            .delegate()
+            .selection
+            .filter(|range| !range.is_one())
+            .map(|range| {
+                let (rows, columns) = range.size();
+                trf(
+                    "results.selection.size",
+                    &[&group_digits(rows as u64), &columns.to_string()],
+                )
+            });
 
         h_flex()
             .w_full()
@@ -2074,6 +2410,19 @@ impl ResultsPanel {
                         .text_xs()
                         .text_color(cx.theme().muted_foreground)
                         .child(message),
+                )
+            })
+            .child(div().flex_1())
+            .when_some(selected, |bar, size| {
+                bar.child(
+                    div()
+                        .id("selection-size")
+                        .role(Role::Status)
+                        .aria_label(size.clone())
+                        .flex_none()
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(size),
                 )
             })
     }
@@ -2898,6 +3247,169 @@ mod profile_render_tests {
             assert_eq!(plan.iter().map(count_json).sum::<usize>(), operators);
         })
         .unwrap();
+    }
+
+    /// Cells are selected as in a spreadsheet — dragged over, shift-clicked,
+    /// by the row numbers or the keyboard — and copied as one pastes them.
+    #[gpui_kit::test]
+    fn cells_are_selected_together_and_copied(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        let _guard = crate::compute::db::connection_guard();
+        crate::compute::db::open_memory().unwrap();
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::workspace::ui::init(cx);
+        });
+        let (window, panel) = cx
+            .update(|cx| {
+                gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+                    cx.new(|cx| ResultsPanel::new(window, cx))
+                })
+            })
+            .opened(cx)
+            .expect("open test window");
+        let sql = "SELECT range AS id, 'k' || range AS kind, range * 2 AS twice FROM range(6)";
+        let outcome = crate::compute::query::run(sql);
+        cx.update_window(window, |_, window, cx| {
+            panel.update(cx, |panel, cx| {
+                panel.set_outcome(outcome, sql.to_string(), window, cx)
+            });
+            window.render_frame(cx);
+        })
+        .unwrap();
+        let cell = |row: u64, col: u64| ("table-cell", (row << 32) | col);
+        let copied = |cx: &mut TestAppContext| {
+            cx.run_until_parked();
+            cx.update(|cx| {
+                cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string("nothing".into()))
+            });
+            cx.simulate_keystrokes(window, "secondary-c");
+            cx.run_until_parked();
+            cx.update(|cx| cx.read_from_clipboard().unwrap().text().unwrap())
+        };
+
+        // Dragged from the bottom right to the top left.
+        cx.update_window(window, |_, window, cx| {
+            window.drag_to(cell(2, 2), cell(1, 1), cx);
+        })
+        .unwrap();
+        assert_eq!(copied(cx), "1\tk1\n2\tk2");
+        // The drag is over: the pointer passing by selects nothing more.
+        cx.update_window(window, |_, window, cx| window.hover(cell(4, 3), cx))
+            .unwrap();
+        assert_eq!(copied(cx), "1\tk1\n2\tk2");
+
+        // Shift reaches from where the selection began.
+        let shift = gpui_kit::Modifiers {
+            shift: true,
+            ..Default::default()
+        };
+        cx.update_window(window, |_, window, cx| {
+            window.click(cell(0, 2), cx);
+            window.click_with_modifiers(cell(1, 3), shift, cx);
+        })
+        .unwrap();
+        assert_eq!(copied(cx), "k0\t0\nk1\t2");
+        cx.simulate_keystrokes(window, "shift-left");
+        assert_eq!(copied(cx), "k0\nk1");
+        cx.simulate_keystrokes(window, "down");
+        assert_eq!(copied(cx), "k2");
+
+        // The row numbers are their whole rows.
+        cx.update_window(window, |_, window, cx| {
+            window.drag_to(cell(0, 0), cell(1, 0), cx);
+        })
+        .unwrap();
+        assert_eq!(copied(cx), "0\tk0\t0\n1\tk1\t2");
+
+        cx.simulate_keystrokes(window, "secondary-a");
+        assert_eq!(copied(cx).lines().count(), 6);
+        cx.simulate_keystrokes(window, "escape");
+        assert_eq!(copied(cx), "nothing");
+    }
+
+    /// With column stats on, a click in the table shows the statistics of the
+    /// column clicked, over the whole result; off, a click asks for nothing.
+    #[gpui_kit::test]
+    fn a_clicked_column_shows_its_statistics_beside_the_table(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        let _guard = crate::compute::db::connection_guard();
+        crate::compute::db::open_memory().unwrap();
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::workspace::ui::init(cx);
+            Theme::change(ThemeMode::Light, None, cx);
+        });
+        let (window, panel) = cx
+            .update(|cx| {
+                gpui_kit::open_window(
+                    WindowOptions {
+                        window_bounds: Some(WindowBounds::Windowed(Bounds {
+                            origin: Point::default(),
+                            size: size(px(1024.), px(600.)),
+                        })),
+                        ..Default::default()
+                    },
+                    cx,
+                    |window, cx| cx.new(|cx| ResultsPanel::new(window, cx)),
+                )
+            })
+            .opened(cx)
+            .expect("open test window");
+        let sql = "SELECT range AS id, ['a', 'b'][range % 2 + 1] AS kind FROM range(10)";
+        let outcome = crate::compute::query::run(sql);
+        let click = |cx: &mut TestAppContext, col: usize| {
+            cx.update_window(window, |_, window, cx| {
+                window.render_frame(cx);
+                // The table's own cell — its first row, its column packed low —
+                // by its edge: the copy button can be in the middle.
+                let edge = Point {
+                    x: px(3.),
+                    y: px(10.),
+                };
+                window.click_at(("table-cell", col as u64), edge, cx);
+                window.render_frame(cx);
+            })
+            .unwrap();
+            cx.run_until_parked();
+        };
+        let selected =
+            |cx: &mut TestAppContext| cx.update(|cx| panel.read(cx).overview.read(cx).selected());
+        cx.update_window(window, |_, window, cx| {
+            panel.update(cx, |panel, cx| {
+                panel.set_outcome(outcome, sql.to_string(), window, cx)
+            });
+            window.render_frame(cx);
+        })
+        .unwrap();
+
+        click(cx, 2);
+        assert!(cx.update(|cx| panel.read(cx).overview.read(cx).is_idle()));
+
+        cx.update_window(window, |_, window, cx| window.click("results-beside", cx))
+            .unwrap();
+        assert!(cx.update(|cx| panel.read(cx).beside_shown));
+        for (col, name) in [(2, "kind"), (1, "id")] {
+            click(cx, col);
+            for _ in 0..500 {
+                cx.run_until_parked();
+                if selected(cx) == Some((name.to_string(), true)) {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            assert_eq!(selected(cx), Some((name.to_string(), true)));
+            cx.update_window(window, |_, window, cx| window.render_frame(cx))
+                .unwrap();
+        }
+        // The row numbers are no column: the last one stays.
+        click(cx, 0);
+        assert_eq!(selected(cx), Some(("id".to_string(), true)));
+        // The keyboard moves along the row, and the statistics with it.
+        click(cx, 1);
+        cx.simulate_keystrokes(window, "right");
+        cx.run_until_parked();
+        assert_eq!(selected(cx), Some(("kind".to_string(), true)));
     }
 
     /// A real overview paints every shape of column: bins, counted and

@@ -421,7 +421,7 @@ impl Workspace {
                 }
             ) {
                 crate::workspace::ui::run::remove_enter_newline(editor, window, cx);
-                this.run_active(window, cx);
+                this.run_at_cursor(window, cx);
             }
         });
         QueryTab {

@@ -70,6 +70,27 @@ pub fn split(script: &str) -> Vec<Piece> {
     pieces
 }
 
+/// The range of the statement or dot command a cursor at byte `at` is in: the
+/// one it touches, its `;` and the rest of that line included; between two,
+/// the one that follows, whose comments it may be in; after the last, the
+/// last. `None` when `script` holds none.
+pub fn statement_at(script: &str, at: usize) -> Option<Range<usize>> {
+    let pieces = split(script);
+    let mut ranges = pieces.iter().map(|piece| piece.range.clone()).peekable();
+    while let Some(range) = ranges.next() {
+        let line_end = script[range.end..]
+            .find('\n')
+            .map_or(script.len(), |ix| range.end + ix);
+        let Some(next) = ranges.peek() else {
+            return Some(range);
+        };
+        if at <= line_end.min(next.start.saturating_sub(1)).max(range.end) {
+            return Some(range);
+        }
+    }
+    None
+}
+
 /// The first byte at or after `from` that is not whitespace or a comment.
 fn skip_trivia(sql: &str, mut i: usize) -> Option<usize> {
     while let Some(ch) = sql[i..].chars().next() {
@@ -386,7 +407,9 @@ mod tests {
         assert!(error.to_string().contains("one statement"), "{error}");
         assert_eq!(two.steps[0].piece.range, 0.."SELECT 1; SELECT 2".len());
     }
-    use super::{dot_command_sql, run_of, run_on, run_searching_of, split, summary, PieceKind};
+    use super::{
+        dot_command_sql, run_of, run_on, run_searching_of, split, statement_at, summary, PieceKind,
+    };
     use crate::compute::query::QueryOutcome;
 
     /// A notebook's relative paths are found beside it, and the shared
@@ -436,6 +459,33 @@ mod tests {
                 (PieceKind::Sql, "SELECT 1"),
             ]
         );
+    }
+
+    #[test]
+    fn a_cursor_picks_the_statement_it_is_in() {
+        let script = "-- first\nSELECT 1; -- one\n\n-- second\nSELECT\n  ';'\n;\n.tables\nSELECT 3; SELECT 4;\n\n";
+        let at = |needle: &str, past: usize| {
+            let at = script.find(needle).unwrap() + past;
+            &script[statement_at(script, at).unwrap()]
+        };
+        assert_eq!(at("-- first", 3), "SELECT 1");
+        assert_eq!(at("SELECT 1", 0), "SELECT 1");
+        assert_eq!(at("SELECT 1;", 9), "SELECT 1");
+        assert_eq!(at("-- one", 6), "SELECT 1");
+        // The blank line between, and the comment above, go with what follows.
+        assert_eq!(at("\n\n-- second", 1), "SELECT\n  ';'");
+        assert_eq!(at("-- second", 4), "SELECT\n  ';'");
+        assert_eq!(at("';'", 2), "SELECT\n  ';'");
+        assert_eq!(at(".tables", 7), ".tables");
+        // Two on one line: each has its own part of it.
+        assert_eq!(at("SELECT 3;", 9), "SELECT 3");
+        assert_eq!(at("SELECT 4", 0), "SELECT 4");
+        assert_eq!(
+            &script[statement_at(script, script.len()).unwrap()],
+            "SELECT 4"
+        );
+        assert_eq!(&script[statement_at(script, 10_000).unwrap()], "SELECT 4");
+        assert_eq!(statement_at("  -- nothing\n", 3), None);
     }
 
     #[test]

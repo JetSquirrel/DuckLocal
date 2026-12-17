@@ -33,11 +33,13 @@ use self::tabs::{editor_target, EditorTarget};
 use crate::i18n::tr;
 use crate::workspace::state::{AppState, CatalogChanged, ConnectionChanged};
 use crate::workspace::ui::results::ResultsPanel;
-use crate::workspace::ui::{pick_paths, PickerTarget, RunQuery, WORKSPACE_KEY_CONTEXT};
+use crate::workspace::ui::{pick_paths, PickerTarget, RunAll, RunQuery, WORKSPACE_KEY_CONTEXT};
 
-const RESULTS_PANEL_DEFAULT: f32 = 320.;
+/// What the editor opens at: about six lines, which most queries fit. The
+/// results have the rest, and the height a tab is dragged to stays.
+const EDITOR_PANEL_DEFAULT: f32 = 150.;
+const EDITOR_PANEL_MIN: f32 = 80.;
 const RESULTS_PANEL_MIN: f32 = 160.;
-const RESULTS_PANEL_MAX: f32 = 640.;
 
 /// Line length the first-run description wraps at. Wide enough for the
 /// sentence to read as one thought, narrow enough that the eye does not have
@@ -377,7 +379,7 @@ impl Workspace {
     ///
     /// The selection is the one kept at a toolbar press, when a button
     /// asked; a key press reads the editor's own.
-    pub(super) fn active_sql(&mut self, cx: &App) -> Option<ActiveQuery> {
+    pub(super) fn active_sql(&mut self, scope: Scope, cx: &App) -> Option<ActiveQuery> {
         let press = self.toolbar_press.take();
         let tab = self
             .tabs
@@ -389,7 +391,7 @@ impl Workspace {
             Some((id, selected)) if id == tab.id => selected,
             _ => editor.selected_range(),
         };
-        let range = run_range(&text, selected);
+        let range = run_range(&text, selected, scope);
         let sql = text[range.clone()].to_string();
         (!sql.trim().is_empty()).then(|| ActiveQuery {
             sql,
@@ -411,10 +413,31 @@ impl Workspace {
             host.update(cx, |notebook, cx| notebook.run_selected(window, cx));
             return;
         }
+        self.run_at_cursor(window, cx);
+    }
+
+    /// ⇧⌘↵: every statement of the tab, or every cell of the notebook.
+    fn run_all_action(&mut self, _: &RunAll, window: &mut Window, cx: &mut Context<Self>) {
+        self.toolbar_press = None;
+        if let Some(notebook) = self.active_tab().and_then(WorkspaceTab::as_notebook) {
+            let host = notebook.host.clone();
+            host.update(cx, |notebook, cx| notebook.run_all(window, cx));
+            return;
+        }
         self.run_active(window, cx);
     }
 
+    /// Run the whole of the active query tab.
     pub(crate) fn run_active(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.run_scope(Scope::All, window, cx);
+    }
+
+    /// Run the selection, or the statement the cursor is in.
+    pub(crate) fn run_at_cursor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.run_scope(Scope::AtCursor, window, cx);
+    }
+
+    fn run_scope(&mut self, scope: Scope, window: &mut Window, cx: &mut Context<Self>) {
         if self.busy() {
             return;
         }
@@ -426,7 +449,7 @@ impl Workspace {
                 move |window, cx| {
                     view.update(cx, |this, cx| {
                         this.run_targets.consent(cx);
-                        this.run_active(window, cx);
+                        this.run_scope(scope, window, cx);
                     })
                     .ok();
                 },
@@ -435,7 +458,7 @@ impl Workspace {
             );
             return;
         }
-        let Some(query) = self.active_sql(cx) else {
+        let Some(query) = self.active_sql(scope, cx) else {
             return;
         };
         let place = self.run_targets.current.clone();
@@ -561,19 +584,23 @@ impl Workspace {
                     .min_h_0()
                     .child(
                         v_resizable("editor-results")
-                            .child(resizable_panel().child(div().size_full().when_some(
-                                editor,
-                                |this, editor| {
-                                    crate::workspace::ui::editor_keys::tab_accepts_completion(
-                                        this, &editor,
-                                    )
-                                    .child(Editor::new(&editor).h(relative(1.)).bordered(false))
-                                },
-                            )))
                             .child(
                                 resizable_panel()
-                                    .size(px(RESULTS_PANEL_DEFAULT))
-                                    .size_range(px(RESULTS_PANEL_MIN)..px(RESULTS_PANEL_MAX))
+                                    .size(crate::workspace::ui::scale::design(EDITOR_PANEL_DEFAULT))
+                                    .size_range(px(EDITOR_PANEL_MIN)..Pixels::MAX)
+                                    // A taller window is more rows, not more
+                                    // empty lines.
+                                    .fixed()
+                                    .child(div().size_full().when_some(editor, |this, editor| {
+                                        crate::workspace::ui::editor_keys::tab_accepts_completion(
+                                            this, &editor,
+                                        )
+                                        .child(Editor::new(&editor).h(relative(1.)).bordered(false))
+                                    })),
+                            )
+                            .child(
+                                resizable_panel()
+                                    .size_range(px(RESULTS_PANEL_MIN)..Pixels::MAX)
                                     .children(results),
                             ),
                     )
@@ -688,6 +715,7 @@ impl Render for Workspace {
             .min_w_0()
             .key_context(WORKSPACE_KEY_CONTEXT)
             .on_action(cx.listener(Self::run_query_action))
+            .on_action(cx.listener(Self::run_all_action))
             .on_action(cx.listener(Self::save_spec_action))
             .when(first_run, |this| this.child(self.render_first_run(cx)))
             .when(!first_run, |this| {
@@ -699,13 +727,25 @@ impl Render for Workspace {
     }
 }
 
-/// The part of the editor's `text` that Run, Explain and Profile act on:
-/// the selection when it holds more than blanks, so one statement of a
-/// longer script runs by itself, and the whole text otherwise.
-fn run_range(text: &str, selected: std::ops::Range<usize>) -> std::ops::Range<usize> {
+/// How much of the editor a command acts on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Scope {
+    /// The selection when it holds more than blanks, else the statement the
+    /// cursor is in: Run, Explain and Profile.
+    AtCursor,
+    /// The whole text: Run all.
+    All,
+}
+
+/// The part of the editor's `text` that `scope` takes, `selected` being its
+/// selection or its cursor.
+fn run_range(text: &str, selected: std::ops::Range<usize>, scope: Scope) -> std::ops::Range<usize> {
+    if scope == Scope::All {
+        return 0..text.len();
+    }
     match text.get(selected.clone()) {
         Some(part) if !part.trim().is_empty() => selected,
-        _ => 0..text.len(),
+        _ => crate::compute::script::statement_at(text, selected.end).unwrap_or(0..text.len()),
     }
 }
 
@@ -717,11 +757,11 @@ mod tests {
     // Deliberately not `use super::*`: that pulls in `gpui_kit::*`, whose
     // `test` macro shadows the built-in `#[test]`.
     use super::documents::{sql_file_name, starter_dashboard};
-    use super::run_range;
     use super::tabs::{
         active_after_close, default_title_number, duplicate_titles, editor_target, parent_name,
         EditorTarget, TabKind,
     };
+    use super::{run_range, Scope};
 
     /// A new dashboard is a spec that checks, whatever its hint says.
     #[test]
@@ -746,15 +786,20 @@ mod tests {
     }
 
     #[test]
-    fn a_selection_runs_by_itself_and_blanks_run_everything() {
+    fn a_selection_runs_by_itself_and_a_cursor_runs_its_statement() {
         let text = "SELECT 1;\nSELECT 2;\n";
-        assert_eq!(run_range(text, 10..19), 10..19);
-        assert_eq!(&text[run_range(text, 10..19)], "SELECT 2;");
-        // A caret, or a selection of nothing but blanks, is not a choice.
-        assert_eq!(run_range(text, 4..4), 0..text.len());
-        assert_eq!(run_range(text, 9..10), 0..text.len());
-        // A range off the end of the text falls back too.
-        assert_eq!(run_range(text, 5..99), 0..text.len());
+        let at = |selected| run_range(text, selected, Scope::AtCursor);
+        assert_eq!(at(10..19), 10..19);
+        assert_eq!(&text[at(10..19)], "SELECT 2;");
+        // A cursor, or a selection of nothing but blanks, is its statement.
+        assert_eq!(&text[at(4..4)], "SELECT 1");
+        assert_eq!(&text[at(9..10)], "SELECT 2");
+        // A range off the end of the text is at its end.
+        assert_eq!(&text[at(5..99)], "SELECT 2");
+        // Run all takes the text whatever is selected.
+        assert_eq!(run_range(text, 10..19, Scope::All), 0..text.len());
+        // Nothing but a comment: there is no statement to pick.
+        assert_eq!(run_range("-- hm", 2..2, Scope::AtCursor), 0..5);
     }
 
     /// A real workspace's state, with a result in its tab, against the
@@ -940,7 +985,7 @@ mod tests {
     }
 
     /// What Run sends from a real editor: the selected statement alone, at
-    /// its place in the text, and everything once the selection is gone.
+    /// its place in the text, and the cursor's once the selection is gone.
     #[gpui_kit::test]
     fn run_takes_the_editor_selection(cx: &mut gpui_kit::TestAppContext) {
         use gpui_kit::component::{Theme, ThemeMode};
@@ -980,7 +1025,9 @@ mod tests {
                 editor.set_selected_range(second..text.len(), cx)
             });
             let active_sql = |cx: &mut gpui_kit::App| {
-                workspace.update(cx, |workspace, cx| workspace.active_sql(cx).unwrap())
+                workspace.update(cx, |workspace, cx| {
+                    workspace.active_sql(Scope::AtCursor, cx).unwrap()
+                })
             };
             let query = active_sql(cx);
             assert_eq!(query.sql, "SELECT 2 AS second;");
@@ -996,10 +1043,78 @@ mod tests {
 
             // The press is used once; the next run reads the editor.
             let query = active_sql(cx);
-            assert_eq!(query.sql, text);
+            assert_eq!(query.sql, "SELECT 1 AS first");
             assert_eq!(query.offset, 0);
+            let all = workspace.update(cx, |workspace, cx| {
+                workspace.active_sql(Scope::All, cx).unwrap()
+            });
+            assert_eq!(all.sql, text);
         })
         .unwrap();
+    }
+
+    /// The keys as pressed in the editor: ⌘↵ runs the cursor's statement and
+    /// ⇧⌘↵ the whole script, neither leaving a newline behind.
+    #[gpui_kit::test]
+    fn the_run_keys_take_a_statement_or_the_script(cx: &mut gpui_kit::TestAppContext) {
+        use gpui_kit::component::{Theme, ThemeMode};
+        use gpui_kit::test::TestWindowExt as _;
+        use gpui_kit::{AppContext, Focusable, WindowOptions};
+
+        cx.executor().allow_parking();
+        let _guard = crate::compute::db::connection_guard();
+        crate::compute::db::open_memory().unwrap();
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::workspace::ui::init(cx);
+            Theme::change(ThemeMode::Light, None, cx);
+        });
+        let (window, workspace) = cx
+            .update(|cx| {
+                gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+                    let state = cx.new(crate::workspace::state::AppState::new);
+                    cx.new(|cx| super::Workspace::new(state, window, cx))
+                })
+            })
+            .opened(cx)
+            .expect("open test window");
+        let text = "SELECT 1 AS first;\nSELECT 2 AS second;";
+        let tab = |cx: &gpui_kit::App| {
+            let workspace = workspace.read(cx);
+            let tab = workspace.tabs[workspace.active].as_query().unwrap();
+            (tab.editor.clone(), tab.results.clone())
+        };
+        cx.update_window(window, |_, window, cx| {
+            workspace.update(cx, |workspace, cx| {
+                workspace.editor_shown = true;
+                workspace.open_query_tab(text.to_string(), None, window, cx);
+            });
+            let (editor, _) = tab(cx);
+            editor.update(cx, |editor, cx| editor.set_selected_range(3..3, cx));
+            editor.read(cx).focus_handle(cx).focus(window, cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+
+        for (keys, column) in [
+            ("secondary-enter", "first"),
+            ("secondary-shift-enter", "second"),
+        ] {
+            cx.simulate_keystrokes(window, keys);
+            for _ in 0..500 {
+                cx.run_until_parked();
+                if cx.update(|cx| !workspace.read(cx).busy()) {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            cx.update(|cx| {
+                let (editor, results) = tab(cx);
+                let shown = results.read(cx).summary();
+                assert_eq!(shown["columns"][0]["name"], column, "{keys}: {shown}");
+                assert_eq!(editor.read(cx).value().as_ref() as &str, text);
+            });
+        }
     }
 
     /// Three tabs with a dashboard in the middle, the arrangement the branch

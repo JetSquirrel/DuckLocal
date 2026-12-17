@@ -66,11 +66,12 @@ ducklocal examples/orders_dashboard/dashboard.dash
 ### ⌨️ SQL 编辑器
 - 按 DuckDB 的读法高亮 SQL：双引号里的是名称，不当作字符串；FROM 开头的查询也会着色
 - 自动补全、格式化
-- 多 Tab，`Cmd+Enter` / `Ctrl+Enter` 运行
+- 多 Tab；`Cmd+Enter` / `Ctrl+Enter` 运行光标所在的语句，加上 `Shift` 运行全部
 - 报错时在 DuckDB 指出的位置画下划线，常见失误（比如用双引号写字符串）会附一条提示
 - 用 `EXPLAIN` 查看执行计划（画成树状图），用“性能分析”（`EXPLAIN ANALYZE`）找出耗时的算子
 - 笔记本：用 `-- %%` 标记分隔 SQL、Markdown、Plot 和 Dash 单元格的 `.sql` 文件：每个 SQL 单元格有自己的结果，Plot 单元格把结果画成图，Dash 单元格里可以写整段 `.dash` 仪表盘（支持点击联动筛选）。也支持 Jupyter 快捷键：按 Esc 后，<kbd>A</kbd> 或 <kbd>B</kbd> 添加单元格
 - 笔记本可以导出为 HTML、不含 SQL 的报告、Jupyter 笔记本或 Markdown。保存过的笔记本重新打开时，上次的结果还在，并说明是否仍然有效
+- 修改或重新运行一个单元格后，下面读取它所建表的结果会标为已过期，点一下就只重新运行这些单元格
 - Amazon Athena（实验性）：连接工作组后，可以把查询标签页放到那边运行，费用由 AWS 收取
 
 </td>
@@ -79,7 +80,8 @@ ducklocal examples/orders_dashboard/dashboard.dash
 ### 🔍 数据探索
 - 一个侧栏放下数据和工作（Dashboard、笔记本、语义模型）：浏览表和列、一键生成 `SELECT`、修改列类型
 - 结果表格：筛选、复制、导出 CSV/Parquet、内置图表
-- “概览”标签页：每一列的空值、不同值、范围和分布
+- 像电子表格那样拖选、⇧ 点击或用行号选中多个单元格，复制后可直接贴进表格软件
+- “概览”标签页：每一列的空值、不同值、范围和分布。打开“列统计”，点哪一列，表格旁边就显示哪一列的统计
 - 查询历史
 
 </td>
@@ -129,7 +131,8 @@ ducklocal examples/orders_dashboard/dashboard.dash
 
 | 操作 | macOS | Windows 和 Linux |
 | --- | --- | --- |
-| 运行查询或选中的部分 | <kbd>⌘</kbd> <kbd>↵</kbd> | <kbd>Ctrl</kbd> <kbd>Enter</kbd> |
+| 运行光标所在的语句，或选中的部分 | <kbd>⌘</kbd> <kbd>↵</kbd> | <kbd>Ctrl</kbd> <kbd>Enter</kbd> |
+| 运行全部语句，或笔记本的全部单元格 | <kbd>⇧</kbd> <kbd>⌘</kbd> <kbd>↵</kbd> | <kbd>Ctrl</kbd> <kbd>Shift</kbd> <kbd>Enter</kbd> |
 | 采用选中的补全 | <kbd>Tab</kbd> 或 <kbd>↵</kbd> | <kbd>Tab</kbd> 或 <kbd>Enter</kbd> |
 | 在光标处显示补全 | <kbd>⌃</kbd> <kbd>Space</kbd> | <kbd>Ctrl</kbd> <kbd>Space</kbd> |
 | 停止正在运行的查询 | <kbd>⌘</kbd> <kbd>.</kbd> | <kbd>Ctrl</kbd> <kbd>.</kbd> |

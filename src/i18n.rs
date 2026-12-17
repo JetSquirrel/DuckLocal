@@ -386,6 +386,17 @@ static STRINGS: &[(&str, &str, &str)] = &[
     ("results.tab.table", "结果", "Results"),
     ("results.tab.chart", "图表", "Chart"),
     ("results.tab.overview", "概览", "Overview"),
+    ("results.beside", "列统计", "Column stats"),
+    (
+        "results.beside.tooltip",
+        "在表格旁显示所点列的统计（会重新运行查询，统计完整结果）",
+        "Show the clicked column's statistics beside the table (runs the query again, over the full result)",
+    ),
+    (
+        "results.beside.pick",
+        "点一个单元格，查看那一列的统计",
+        "Click a cell to see its column's statistics",
+    ),
     (
         "results.overview.summary",
         "当前查询结果：{} 行，{} 列",
@@ -517,6 +528,8 @@ static STRINGS: &[(&str, &str, &str)] = &[
     ("results.filter.placeholder", "筛选表格行…", "Filter table rows…"),
     ("results.filter.apply", "应用筛选 (Enter)", "Apply filter (Enter)"),
     ("results.filter.counts", "匹配 {} / {} 行", "{} of {} rows match"),
+    ("results.selection.size", "已选 {} 行 × {} 列", "{} rows × {} columns selected"),
+    ("results.selection.copy", "复制所选", "Copy selection"),
     ("results.filter.applied", "当前生效的条件为“{}”", "Active filter: “{}”"),
     ("results.filter.chart_scope", "图表使用表格筛选前的数据。表格匹配 {} 行（共载入 {} 行）。", "Chart uses data before table filtering. Table matches {} of {} loaded rows."),
     ("results.filter.overview_scope", "概览统计完整查询结果。表格匹配 {} 行（共载入 {} 行）。", "Overview summarizes the full query result. Table matches {} of {} loaded rows."),
@@ -716,8 +729,14 @@ static STRINGS: &[(&str, &str, &str)] = &[
     ("workspace.run", "运行", "Run"),
     (
         "workspace.run.tooltip",
-        "运行查询（选中文字时只运行选中部分）",
-        "Run the query, or only the selected text",
+        "运行光标所在的语句（选中文字时只运行选中部分）",
+        "Run the statement the cursor is in, or only the selected text",
+    ),
+    ("workspace.run_all", "全部运行", "Run all"),
+    (
+        "workspace.run_all.tooltip",
+        "从上到下运行每条语句，遇到第一个错误时停止",
+        "Run every statement top to bottom, stopping at the first error",
     ),
     ("workspace.stop", "停止", "Stop"),
     ("menu.quit", "退出 DuckLocal", "Quit DuckLocal"),
@@ -1105,6 +1124,11 @@ static STRINGS: &[(&str, &str, &str)] = &[
         "it reads {}, made by cell {}, which has changed since",
     ),
     (
+        "notebook.since.maker_ran_again",
+        "用到的 {} 由第 {} 个单元格生成，而该单元格之后又运行过",
+        "it uses {}, made by cell {}, which has run again since",
+    ),
+    (
         "notebook.since.maker_unchecked",
         "读取的 {} 由第 {} 个单元格生成，而该单元格未检查",
         "it reads {}, made by cell {}, which is unchecked",
@@ -1118,6 +1142,21 @@ static STRINGS: &[(&str, &str, &str)] = &[
         "notebook.since.no_maker",
         "读取的 {} 不由任何有运行记录的单元格生成",
         "it reads {}, which no cell on record makes",
+    ),
+    (
+        "notebook.stale",
+        "已过期：{}",
+        "Out of date: {}",
+    ),
+    (
+        "notebook.stale.updated",
+        "{} 已更新",
+        "{} updated",
+    ),
+    (
+        "notebook.stale.edited",
+        "单元格已修改",
+        "cell edited",
     ),
     (
         "notebook.last_run",
@@ -1467,6 +1506,12 @@ static STRINGS: &[(&str, &str, &str)] = &[
         "notebook.run_all.tooltip",
         "从上到下运行每个 SQL 单元格，遇到第一个错误时停止",
         "Run every SQL cell top to bottom, stopping at the first error",
+    ),
+    ("notebook.run_stale", "运行过期单元格（{}）", "Run out-of-date ({})"),
+    (
+        "notebook.run_stale.tooltip",
+        "只运行结果已过期的单元格，以及它们依赖的单元格",
+        "Run only the cells whose results are out of date, and the cells they need",
     ),
     (
         "notebook.stop.tooltip",

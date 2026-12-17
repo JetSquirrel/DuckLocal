@@ -330,6 +330,8 @@ pub(crate) fn names_a_file(reference: &str, base: &Path) -> bool {
 pub(crate) struct Lineage {
     /// The table or view it creates or fills, by its last name part.
     pub creates: Option<String>,
+    /// It adds to that table rather than making it.
+    pub fills: bool,
     /// What it reads; `None` when that cannot be told from its text.
     pub reads: Option<Reads>,
 }
@@ -347,12 +349,12 @@ pub(crate) fn lineage_of(sql: &str) -> Lineage {
     match word(0) {
         "select" | "from" | "with" | "(" | "values" | "pivot" | "unpivot" | "summarize"
         | "describe" | "show" => Lineage {
-            creates: None,
             reads: reads_of(sql),
+            ..Default::default()
         },
         "set" | "reset" | "load" | "install" | "use" => Lineage {
-            creates: None,
             reads: nothing(),
+            ..Default::default()
         },
         "create" => {
             let mut i = 1;
@@ -388,6 +390,7 @@ pub(crate) fn lineage_of(sql: &str) -> Lineage {
             };
             Lineage {
                 creates: Some(name),
+                fills: false,
                 reads: match body {
                     Some(body) => reads_of(body),
                     None => nothing(),
@@ -424,6 +427,7 @@ pub(crate) fn lineage_of(sql: &str) -> Lineage {
             };
             Lineage {
                 creates: Some(name),
+                fills: true,
                 reads,
             }
         }
