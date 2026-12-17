@@ -991,8 +991,8 @@ static STRINGS: &[(&str, &str, &str)] = &[
     ),
     (
         "chart.notice.downsampled",
-        "已降采样：{} 点 → {} 点（每点为 {} 个采样的均值）",
-        "Downsampled: {} points → {} points (each point is the average of {} samples)",
+        "已降采样：{} 点 → {} 点（保留每段的最高值和最低值）",
+        "Downsampled: {} points → {} points (the highest and lowest of each stretch are kept)",
     ),
     (
         "chart.notice.series_left_out",
@@ -1026,8 +1026,8 @@ static STRINGS: &[(&str, &str, &str)] = &[
     ),
     (
         "chart.notice.full_series",
-        "由 DuckDB 对全部 {} 行取均值：{} 点，每点约 {} 行",
-        "Averaged by DuckDB over all {} rows: {} points of about {} rows each",
+        "由 DuckDB 读取全部 {} 行绘制",
+        "Drawn by DuckDB from all {} rows",
     ),
     (
         "chart.notice.binned",

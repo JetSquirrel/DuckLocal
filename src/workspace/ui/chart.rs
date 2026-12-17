@@ -136,14 +136,9 @@ pub(crate) const MAX_SERIES: usize = 12;
 /// Bars are wider than line vertices, and unlike a time axis, adjacent bands
 /// cannot be meaningfully merged — so surplus bars are dropped, not averaged.
 pub(crate) const MAX_BARS: usize = 200;
-/// How many points DuckDB averages a whole time series into when the grid
-/// holds only its first rows; the client-side downsampling cap.
+/// How many points DuckDB thins a whole time series to when the grid holds
+/// only its first rows; the client-side downsampling cap.
 const FULL_SERIES_POINTS: usize = MAX_POINTS;
-/// The columns `full_series_sql` adds, a point's bucket and its row count; a
-/// result column of either name keeps the chart on the loaded rows. Two
-/// names, so neither alias shadows the other in `ORDER BY`.
-const BUCKET_COLUMN: &str = "__ducklocal_bucket";
-const ROWS_COLUMN: &str = "__ducklocal_rows";
 /// How many detected columns the "nothing to plot" message lists before
 /// summarizing the rest.
 const MAX_LISTED_COLUMNS: usize = 5;
@@ -318,20 +313,16 @@ impl ChartData {
             ));
         }
         let plotted = if is_time_series {
-            let source_points = raw.len();
-            let reduced = bucket_average(raw, MAX_POINTS);
-            if reduced.len() < source_points {
-                let per_point = source_points.div_ceil(reduced.len().max(1));
+            let kept = keep_extremes(raw.len(), value_ixes.len(), MAX_POINTS, |row, s| {
+                Some(raw[row].2[s])
+            });
+            if kept.len() < raw.len() {
                 notices.push(trf(
                     "chart.notice.downsampled",
-                    &[
-                        &source_points.to_string(),
-                        &reduced.len().to_string(),
-                        &per_point.to_string(),
-                    ],
+                    &[&raw.len().to_string(), &kept.len().to_string()],
                 ));
             }
-            reduced
+            take_rows(raw, &kept)
         } else {
             if source_bars > MAX_BARS {
                 // Averaged rows are bands, no longer rows.
@@ -508,23 +499,22 @@ impl ChartData {
         })
     }
 
-    /// For a time series the grid holds only the start of: SQL that averages
-    /// the whole result, read from `relation`, into at most
-    /// `FULL_SERIES_POINTS` points in time order — the client's downsampling,
-    /// done by DuckDB over every row. Rows that share a time are totalled
-    /// first and the times bucketed after, so a time is never split across
-    /// two points: 90 days of 300,000 rows draw 90 daily averages, not 1,500
-    /// slices of them. The last column counts each point's rows. `None` when
-    /// the loaded rows are the result, or when a repeated column name would
-    /// leave a reference ambiguous.
+    /// For a time series the grid holds only the start of: SQL that thins the
+    /// whole result, read from `relation`, to at most `FULL_SERIES_POINTS`
+    /// points in time order — [`keep_extremes`], done by DuckDB over every
+    /// row. Rows that share a time are averaged first and the times thinned
+    /// after, so a time is never split across two points: 90 days of 300,000
+    /// rows draw 90 daily averages, not 1,500 slices of them. The last two
+    /// columns count the rows and the times read. `None` when the loaded rows
+    /// are the result, or when a repeated column name would leave a reference
+    /// ambiguous.
     pub fn full_series_sql(&self, relation: &str) -> Option<String> {
         if !self.partial || !self.is_time_series {
             return None;
         }
-        let mut names: Vec<&str> = Vec::with_capacity(self.series_names.len() + 2);
+        let mut names: Vec<&str> = Vec::with_capacity(self.series_names.len() + 1);
         names.push(&self.label_name);
         names.extend(self.series_names.iter().map(String::as_str));
-        names.extend([BUCKET_COLUMN, ROWS_COLUMN]);
         let unique: HashSet<&str> = names.iter().copied().collect();
         if unique.len() != names.len() {
             return None;
@@ -535,52 +525,74 @@ impl ChartData {
             .iter()
             .map(|name| crate::sql::ident(name))
             .collect();
-        let bucket = crate::sql::ident(BUCKET_COLUMN);
-        let rows = crate::sql::ident(ROWS_COLUMN);
-        // Each series keeps its name: a time's total, then a point's mean.
-        let totals: Vec<String> = series
+        // Past `per_x` the columns go by x, v0, v1 …, so none of the names
+        // the steps add can meet one of the result's.
+        let means: Vec<String> = series
             .iter()
-            .map(|name| format!("sum({name})::DOUBLE AS {name}"))
+            .enumerate()
+            .map(|(s, name)| format!("avg({name})::DOUBLE AS v{s}"))
             .collect();
-        let averages: Vec<String> = series
+        // A NaN would count as a stretch's highest value, and then not draw.
+        let drawable: Vec<String> = std::iter::once(format!("{x} IS NOT NULL"))
+            .chain(
+                series
+                    .iter()
+                    .map(|name| format!("isfinite({name}::DOUBLE)")),
+            )
+            .collect();
+        let extremes: Vec<String> = (0..series.len())
+            .map(|s| format!("arg_min(i, v{s}), arg_max(i, v{s})"))
+            .collect();
+        let values: Vec<String> = series
             .iter()
-            .map(|name| format!("(sum({name}) / sum({rows}))::DOUBLE AS {name}"))
+            .enumerate()
+            .map(|(s, name)| format!("v{s} AS {name}"))
             .collect();
-        let present: Vec<String> = std::iter::once(&x)
-            .chain(&series)
-            .map(|name| format!("{name} IS NOT NULL"))
-            .collect();
+        let (stretches, quota) = stretches(series.len(), FULL_SERIES_POINTS);
         Some(format!(
             "WITH per_x AS (\n\
-             SELECT {x}, {totals}, count(*) AS {rows}\n\
+             SELECT {x} AS x, {means}, count(*) AS n_rows\n\
              FROM {relation}\n\
-             WHERE {present}\n\
+             WHERE {drawable}\n\
              GROUP BY {x}\n\
-             ), bucketed AS (\n\
-             SELECT *, ntile({FULL_SERIES_POINTS}) OVER (ORDER BY {x}) AS {bucket}\n\
+             ), placed AS (\n\
+             SELECT *, row_number() OVER (ORDER BY x) - 1 AS i,\n\
+             count(*) OVER () AS times, sum(n_rows) OVER () AS total\n\
              FROM per_x\n\
+             ), stretches AS (\n\
+             SELECT list_distinct([{extremes}]) AS extremes,\n\
+             list_transform(range({quota}), lambda j: min(i) + j * count(*) // {quota}) AS spread\n\
+             FROM placed\n\
+             GROUP BY i * {stretches} // times\n\
+             ), kept AS (\n\
+             SELECT unnest(list_slice(list_concat(extremes,\n\
+             list_filter(spread, lambda j: NOT list_contains(extremes, j))), 1, {quota})) AS i\n\
+             FROM stretches\n\
              )\n\
-             SELECT min({x}) AS {x}, {averages}, sum({rows}) AS {rows}\n\
-             FROM bucketed\n\
-             GROUP BY {bucket}\n\
-             ORDER BY {bucket}",
-            totals = totals.join(", "),
-            averages = averages.join(", "),
-            present = present.join(" AND "),
+             SELECT x AS {x}, {values}, total, times\n\
+             FROM placed\n\
+             WHERE times <= {FULL_SERIES_POINTS} OR i IN (0, times - 1)\n\
+             OR i IN (SELECT i FROM kept)\n\
+             ORDER BY placed.x",
+            means = means.join(", "),
+            drawable = drawable.join(" AND "),
+            extremes = extremes.join(", "),
+            values = values.join(", "),
         ))
     }
 
-    /// This chart redrawn from `buckets`, the answer to `full_series_sql`:
+    /// This chart redrawn from `thinned`, the answer to `full_series_sql`:
     /// every row of the result, not just the loaded ones.
-    pub fn with_full_series(&self, mut buckets: QueryResult) -> Self {
-        buckets.columns.pop();
-        let total: u64 = buckets
-            .rows
-            .iter_mut()
-            .filter_map(|row| row.pop())
-            .filter_map(|count| count.parse::<u64>().ok())
-            .sum();
-        let mut data = Self::prepare(&buckets);
+    pub fn with_full_series(&self, mut thinned: QueryResult) -> Self {
+        let mut counts = [0usize; 2];
+        for count in counts.iter_mut().rev() {
+            thinned.columns.pop();
+            for cell in thinned.rows.iter_mut().filter_map(|row| row.pop()) {
+                *count = cell.parse().unwrap_or(*count);
+            }
+        }
+        let [total, times] = counts;
+        let mut data = Self::prepare(&thinned);
         let points = data.rows.len();
         let mut notices = Vec::new();
         if self.series_total > self.series_names.len() {
@@ -590,14 +602,19 @@ impl ChartData {
             ));
         }
         if points > 0 {
-            notices.push(trf(
-                "chart.notice.full_series",
-                &[
-                    &total.to_string(),
-                    &points.to_string(),
-                    &(total as usize).div_ceil(points).to_string(),
-                ],
-            ));
+            notices.push(trf("chart.notice.full_series", &[&total.to_string()]));
+            if times < total {
+                notices.push(trf(
+                    "chart.notice.rows_averaged",
+                    &[&total.to_string(), &times.to_string(), &self.label_name],
+                ));
+            }
+            if points < times {
+                notices.push(trf(
+                    "chart.notice.downsampled",
+                    &[&times.to_string(), &points.to_string()],
+                ));
+            }
         }
         data.notice = crate::i18n::join_all(&notices);
         data.series_total = self.series_total;
@@ -750,32 +767,84 @@ pub(crate) fn pie_slices(rows: &[Arc<PlotPoint>]) -> (Vec<Arc<PieSlice>>, usize)
     (slices, skipped)
 }
 
-/// Merge consecutive points into at most `max_points` buckets, averaging each
-/// series within a bucket. All series share the x axis, so they must share
-/// bucket boundaries; the bucket keeps the first point's band and source index.
-fn bucket_average(
-    rows: Vec<(usize, SharedString, Vec<f64>)>,
+/// How many stretches a line of `series` series is cut into to draw at most
+/// `max_points` points, and how many points each stretch keeps: room for a
+/// high and a low of every series. Two points are set aside for the ends.
+fn stretches(series: usize, max_points: usize) -> (usize, usize) {
+    let quota = 2 * series.max(1);
+    ((max_points.saturating_sub(2) / quota).max(1), quota)
+}
+
+/// Which of `len` points, in order, stand for all of them when a line may
+/// draw only about `max_points`: the first and the last, and from every
+/// stretch between them each series' lowest and highest. `value` is a point's
+/// value in a series, `None` where it has none.
+///
+/// Averaging a stretch instead would flatten what a reader most needs to see:
+/// one reading of 100 among 67 of 0 would draw as 1.5. And a kept point is a
+/// real one, so hovering a spike gives the time and value it had.
+///
+/// The series share an x axis, so a point kept for one is kept for all. Every
+/// stretch holds as many points and keeps as many, topped up with evenly
+/// spaced ones: an area chart spaces its points evenly, and would otherwise
+/// draw a quiet stretch narrower than a busy one.
+pub(crate) fn keep_extremes(
+    len: usize,
+    series: usize,
     max_points: usize,
-) -> Vec<(usize, SharedString, Vec<f64>)> {
-    if rows.len() <= max_points || max_points == 0 {
-        return rows;
+    value: impl Fn(usize, usize) -> Option<f64>,
+) -> Vec<usize> {
+    if len <= max_points {
+        return (0..len).collect();
     }
-    let bucket_size = rows.len().div_ceil(max_points);
-    rows.chunks(bucket_size)
-        .map(|bucket| {
-            let (ix, band, first) = &bucket[0];
-            let mut sums = vec![0.0; first.len()];
-            for (_, _, values) in bucket {
-                for (sum, value) in sums.iter_mut().zip(values) {
-                    *sum += value;
+    let (stretches, quota) = stretches(series, max_points);
+    let mut kept = Vec::with_capacity(stretches * quota + 2);
+    let mut start = 0;
+    for stretch in 1..=stretches {
+        let end = (stretch * len).div_ceil(stretches);
+        let mut picked: Vec<usize> = Vec::with_capacity(quota + 1);
+        for s in 0..series {
+            let mut lowest: Option<(usize, f64)> = None;
+            let mut highest: Option<(usize, f64)> = None;
+            for ix in start..end {
+                let Some(v) = value(ix, s) else { continue };
+                if lowest.is_none_or(|(_, low)| v < low) {
+                    lowest = Some((ix, v));
+                }
+                if highest.is_none_or(|(_, high)| v > high) {
+                    highest = Some((ix, v));
                 }
             }
-            let n = bucket.len() as f64;
-            for sum in sums.iter_mut() {
-                *sum /= n;
+            for (ix, _) in lowest.into_iter().chain(highest) {
+                if !picked.contains(&ix) {
+                    picked.push(ix);
+                }
             }
-            (*ix, band.clone(), sums)
-        })
+        }
+        for j in 0..quota {
+            let ix = start + j * (end - start) / quota;
+            if picked.len() < quota && !picked.contains(&ix) {
+                picked.push(ix);
+            }
+        }
+        kept.extend(picked);
+        start = end;
+    }
+    kept.extend([0, len - 1]);
+    kept.sort_unstable();
+    kept.dedup();
+    kept
+}
+
+/// The items of `rows` at `kept`, which is in ascending order.
+pub(crate) fn take_rows<T>(rows: Vec<T>, kept: &[usize]) -> Vec<T> {
+    if kept.len() == rows.len() {
+        return rows;
+    }
+    let mut next = kept.iter().copied().peekable();
+    rows.into_iter()
+        .enumerate()
+        .filter_map(|(ix, row)| next.next_if_eq(&ix).map(|_| row))
         .collect()
 }
 
@@ -1426,7 +1495,7 @@ mod tests {
         });
         assert!(data.rows.len() <= super::MAX_POINTS);
         assert!(!data.rows.is_empty());
-        // Averaging a constant series leaves the value untouched.
+        // Every point drawn is one of the result's.
         assert!(data.rows.iter().all(|r| r.values[0] == 10.0));
         assert!(
             data.notice
@@ -1470,27 +1539,115 @@ mod tests {
     }
 
     #[test]
-    fn bucket_average_means_each_series_over_its_bucket() {
-        // Two series, four points, two buckets: means are (1,3)/2 and (5,7)/2.
-        let rows = Vec::from([
-            (0usize, "a".into(), Vec::from([1.0, 10.0])),
-            (1, "b".into(), Vec::from([3.0, 30.0])),
-            (2, "c".into(), Vec::from([5.0, 50.0])),
-            (3, "d".into(), Vec::from([7.0, 70.0])),
-        ]);
-        let out = super::bucket_average(rows, 2);
-        assert_eq!(out.len(), 2);
-        assert_eq!(out[0].2, [2.0, 20.0]);
-        assert_eq!(out[1].2, [6.0, 60.0]);
-        // Each bucket keeps its first point's band and source index.
-        assert_eq!(out[0].1, "a");
-        assert_eq!(out[1].0, 2);
+    fn a_spike_survives_downsampling_at_its_own_time() {
+        // 100,000 readings of 0 and two single ones that are not: averaged,
+        // 67 to a point, they would draw as 1.5 and -0.75.
+        let rows: Vec<Vec<String>> = (0..100_000)
+            .map(|s| {
+                let value = match s {
+                    43_210 => "100",
+                    77_777 => "-50",
+                    _ => "0",
+                };
+                Vec::from([
+                    format!(
+                        "2026-08-{:02} {:02}:{:02}:{:02}",
+                        1 + s / 86_400,
+                        s / 3_600 % 24,
+                        s / 60 % 60,
+                        s % 60
+                    ),
+                    value.into(),
+                ])
+            })
+            .collect();
+        let data = ChartData::prepare(&QueryResult {
+            columns: Vec::from([
+                column("ts", ColumnKind::Temporal),
+                column("cpu", ColumnKind::Numeric),
+            ]),
+            rows,
+            elapsed_ms: 0,
+            truncated: false,
+            text_nulls: Default::default(),
+        });
+        assert!(data.rows.len() <= super::MAX_POINTS);
+        let spikes: Vec<(&str, f64)> = data
+            .rows
+            .iter()
+            .filter(|row| row.values[0] != 0.0)
+            .map(|row| (row.band.as_ref(), row.values[0]))
+            .collect();
+        assert_eq!(
+            spikes,
+            [
+                ("2026-08-01 12:00:10", 100.0),
+                ("2026-08-01 21:36:17", -50.0)
+            ]
+        );
     }
 
     #[test]
-    fn a_point_per_row_is_left_alone() {
-        let rows = Vec::from([(0usize, "a".into(), Vec::from([1.0]))]);
-        assert_eq!(super::bucket_average(rows, 1_500).len(), 1);
+    fn thinning_keeps_every_series_extremes_and_both_ends() {
+        let wave = |ix: usize, s: usize| ((ix * (s + 3) * 7_919) % 10_007) as f64;
+        for series in [1, 2, 5, MAX_SERIES] {
+            let len = 40_001;
+            let kept = super::keep_extremes(len, series, 1_500, |ix, s| Some(wave(ix, s)));
+            assert!(kept.len() <= 1_500, "{series} series: {}", kept.len());
+            assert!(kept.len() > 1_400, "{series} series: {}", kept.len());
+            assert!(kept.windows(2).all(|pair| pair[0] < pair[1]));
+            assert_eq!((kept[0], *kept.last().unwrap()), (0, len - 1));
+            let (stretches, _) = super::stretches(series, 1_500);
+            for stretch in 0..stretches {
+                let range =
+                    (stretch * len).div_ceil(stretches)..((stretch + 1) * len).div_ceil(stretches);
+                for s in 0..series {
+                    let all = range.clone().map(|ix| wave(ix, s));
+                    let drawn = kept
+                        .iter()
+                        .filter(|ix| range.contains(ix))
+                        .map(|&ix| wave(ix, s));
+                    let low = |v: f64, w: f64| v.min(w);
+                    let high = |v: f64, w: f64| v.max(w);
+                    assert_eq!(
+                        all.clone().reduce(low),
+                        drawn.clone().reduce(low),
+                        "{series} series"
+                    );
+                    assert_eq!(all.reduce(high), drawn.reduce(high), "{series} series");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_quiet_stretch_keeps_as_many_points_as_a_busy_one() {
+        // Flat, then noisy: an area chart spaces its points evenly, so the
+        // two halves must stay halves.
+        let kept = super::keep_extremes(60_000, 1, 1_500, |ix, _| {
+            Some(if ix < 30_000 {
+                0.0
+            } else {
+                ((ix * 7_919) % 1_009) as f64
+            })
+        });
+        let quiet = kept.iter().filter(|&&ix| ix < 30_000).count();
+        assert!(quiet.abs_diff(kept.len() - quiet) <= 4, "{quiet}");
+    }
+
+    #[test]
+    fn a_line_that_fits_is_left_alone() {
+        for len in [0, 1, 1_500] {
+            let kept = super::keep_extremes(len, 1, 1_500, |_, _| Some(1.0));
+            assert_eq!(kept.len(), len);
+        }
+        // A series with no value anywhere still leaves the others drawn.
+        let kept = super::keep_extremes(5_000, 2, 1_500, |ix, s| (s == 0).then_some(ix as f64));
+        assert!(kept.len() > 1_400 && kept.len() <= 1_500);
+        assert_eq!(
+            super::take_rows(vec!['a', 'b', 'c', 'd'], &[0, 3]),
+            ['a', 'd']
+        );
     }
 
     #[test]
@@ -1719,14 +1876,52 @@ mod tests {
         let full = partial.with_full_series(run(&conn, &sql));
         assert!(full.is_time_series);
         assert_eq!(full.series_names, ["v"]);
-        assert_eq!(full.rows.len(), super::FULL_SERIES_POINTS);
-        let last = full.rows.last().unwrap();
-        // 299,999 rows in 1,500 buckets: the last 199 average to the middle one.
-        assert_eq!(last.values, [299_900.0]);
+        // 749 stretches of two; in a rising line the ends are among them.
+        assert_eq!(full.rows.len(), super::FULL_SERIES_POINTS - 2);
+        // The line runs from the first reading to the last, not between means.
+        assert_eq!(full.rows[0].values, [0.0]);
+        assert_eq!(full.rows.last().unwrap().values, [299_999.0]);
         let notice = full.notice.as_deref().unwrap();
         assert!(notice.contains("299999"), "{notice}");
         // Done once: the redrawn chart is the whole result.
         assert!(full.full_series_sql("(SELECT 1)").is_none());
+    }
+
+    #[test]
+    fn duckdb_thins_a_series_to_the_points_the_client_would() {
+        let conn = duckdb::Connection::open_in_memory_with_flags(
+            crate::storage::duckdb_file::config().unwrap(),
+        )
+        .unwrap();
+        // Columns named as the steps of the SQL name theirs, a NaN that must
+        // not pass for the highest value, and no two readings alike.
+        let len = 300_007;
+        let statement = format!(
+            "SELECT TIMESTAMP '2026-01-01' + to_seconds(r.n) AS v1, \
+             ((r.n * 7919) % {len})::DOUBLE AS x, \
+             ((r.n * 104729) % {len})::DOUBLE AS i, \
+             CASE WHEN r.n = {len} THEN 'NaN'::DOUBLE ELSE (r.n * 31) % {len} END AS times \
+             FROM range({len} + 1) r(n) ORDER BY 1"
+        );
+        let partial = ChartData::prepare(&run(&conn, &statement));
+        assert_eq!(partial.series_names, ["x", "i", "times"]);
+        let sql = partial
+            .full_series_sql(&format!("(\n{statement}\n)"))
+            .expect("a truncated time series is redrawn");
+        let full = partial.with_full_series(run(&conn, &sql));
+
+        let value = |n: usize, s: usize| (n * [7_919, 104_729, 31][s] % len) as f64;
+        let kept =
+            super::keep_extremes(len, 3, super::FULL_SERIES_POINTS, |n, s| Some(value(n, s)));
+        let expected: Vec<Vec<f64>> = kept
+            .iter()
+            .map(|&n| (0..3).map(|s| value(n, s)).collect())
+            .collect();
+        let drawn: Vec<Vec<f64>> = full.rows.iter().map(|row| row.values.clone()).collect();
+        assert_eq!(drawn, expected);
+        let notice = full.notice.as_deref().unwrap();
+        assert!(notice.contains(&len.to_string()), "{notice}");
+        assert!(notice.contains(&kept.len().to_string()), "{notice}");
     }
 
     #[test]
@@ -1748,7 +1943,12 @@ mod tests {
         assert_eq!(full.rows[0].band, "2026-01-01");
         assert_eq!(full.rows[89].band, "2026-03-31");
         assert!(full.rows.iter().all(|point| point.values == [1.0]));
-        assert!(full.notice.unwrap().contains("3000"));
+        let notice = full.notice.unwrap();
+        assert!(
+            notice.contains("270000") && notice.contains("90"),
+            "{notice}"
+        );
+        assert!(!notice.contains("降采样"), "{notice}");
     }
 
     #[test]

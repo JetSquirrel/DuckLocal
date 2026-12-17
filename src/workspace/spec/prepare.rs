@@ -3,9 +3,9 @@
 //! The spec says which columns are `x`, `y` and `series`; this module turns a
 //! result set into the band/series matrix the charts draw: bands and series in
 //! first-appearance order, duplicate `(x, series)` cells averaged, and the
-//! same caps the results chart applies — points downsampled past a thousand
-//! and a half, bars truncated past two hundred — because a chart that wedges
-//! the renderer is worse than a chart that says it was merged.
+//! same caps the results chart applies — lines thinned to their highs and lows
+//! past a thousand and a half points, bars truncated past two hundred — because a chart that wedges
+//! the renderer is worse than a chart that says what it left out.
 //!
 //! A `pie` is the same matrix with one series, never merged or truncated —
 //! its slices must add up to the whole — then folded into its largest
@@ -31,7 +31,9 @@ use super::model::{Note, Plot};
 use crate::compute::query::ColumnKind;
 use crate::compute::query::QueryResult;
 use crate::i18n::{tr, trf};
-use crate::workspace::ui::chart::{format_value, parse_number, pie_slices, PieSlice};
+use crate::workspace::ui::chart::{
+    format_value, keep_extremes, parse_number, pie_slices, take_rows, PieSlice,
+};
 use crate::workspace::ui::geo::{is_lat_name, is_lng_name, GeoData, MapStyle, SizeScale};
 // The results chart's caps, so a dashboard plot and the chart tab drop and
 // merge at the same points.
@@ -759,7 +761,7 @@ pub(crate) fn prepare<R: std::borrow::Borrow<QueryResult>>(
             points = filled;
         }
     }
-    // Sorted before any averaging, so that a bucket holds neighbours in time.
+    // Sorted before any thinning, so that a stretch holds neighbours in time.
     let on_a_time_axis = time_axis
         && matches!(plot.kind.as_str(), "line" | "scatter")
         && order_by_time(&mut points, &mut notices);
@@ -772,7 +774,7 @@ pub(crate) fn prepare<R: std::borrow::Borrow<QueryResult>>(
         // Every band stays: the slices fold below, and a merged or dropped
         // band would make the shares wrong.
     } else if matches!(plot.kind.as_str(), "bar" | "stacked_bar" | "heatmap") {
-        // A heatmap's columns are cells, not points a line can average.
+        // A heatmap's columns are cells, not points a line can thin.
         if source_points > MAX_BARS {
             points.truncate(MAX_BARS);
             notices.push(trf(
@@ -781,51 +783,15 @@ pub(crate) fn prepare<R: std::borrow::Borrow<QueryResult>>(
             ));
         }
     } else if source_points > MAX_POINTS {
-        // All series share the x axis, so buckets are shared too; a bucket
-        // keeps its first point's band and index.
-        let bucket_size = source_points.div_ceil(MAX_POINTS);
-        let mut reduced: Vec<PlotPoint> = Vec::with_capacity(MAX_POINTS);
-        for chunk in points.chunks(bucket_size) {
-            let first = &chunk[0];
-            let mut sums = vec![(0.0f64, 0u32); series_names.len()];
-            for point in chunk {
-                for (s, slot) in sums.iter_mut().enumerate() {
-                    if point.present[s] {
-                        slot.0 += point.values[s];
-                        slot.1 += 1;
-                    }
-                }
-            }
-            let mut values = Vec::with_capacity(sums.len());
-            let mut present = Vec::with_capacity(sums.len());
-            for (s, (sum, count)) in sums.into_iter().enumerate() {
-                values.push(if count > 0 {
-                    sum / count as f64
-                } else if chunk.iter().any(|point| point.is_gap(s)) {
-                    GAP
-                } else {
-                    0.0
-                });
-                present.push(count > 0);
-            }
-            reduced.push(PlotPoint {
-                band: first.band.clone(),
-                label: SharedString::new(""),
-                values,
-                present,
-                ix: first.ix,
-            });
-        }
-        let per_point = source_points.div_ceil(reduced.len().max(1));
+        let kept = keep_extremes(source_points, series_names.len(), MAX_POINTS, |ix, s| {
+            let point = &points[ix];
+            point.present[s].then(|| point.values[s])
+        });
+        points = take_rows(points, &kept);
         notices.push(trf(
             "chart.notice.downsampled",
-            &[
-                &source_points.to_string(),
-                &reduced.len().to_string(),
-                &per_point.to_string(),
-            ],
+            &[&source_points.to_string(), &points.len().to_string()],
         ));
-        points = reduced;
     }
 
     // Labels render once, here, rather than on every frame. A band no series
@@ -2106,6 +2072,56 @@ mod tests {
         assert!(line.points.len() <= MAX_POINTS);
         assert!(line.points.iter().all(|p| p.values[0] == 1.0));
         assert!(line.notice.is_some());
+    }
+
+    #[test]
+    fn a_dense_line_keeps_each_series_spike_and_a_long_gap() {
+        // Two hosts reporting in turn. One spikes once, the other goes quiet
+        // for a while with NULLs.
+        let owned: Vec<Vec<String>> = (0..40_000)
+            .map(|n| {
+                let (host, value) = match (n % 2, n) {
+                    (0, 12_346) => ("a", "99"),
+                    (0, _) => ("a", "1"),
+                    (_, 20_000..30_000) => ("b", "NULL"),
+                    _ => ("b", "2"),
+                };
+                let time = format!(
+                    "2026-08-01 {:02}:{:02}:{:02}",
+                    n / 3_600,
+                    n / 60 % 60,
+                    n % 60
+                );
+                vec![time, value.into(), host.into()]
+            })
+            .collect();
+        let rows = owned
+            .iter()
+            .map(|row| row.iter().map(String::as_str).collect())
+            .collect();
+        let line = prepare(
+            &plot("line", Some("y"), Some("s")),
+            Some(&Ok(result(
+                vec![
+                    column("x", ColumnKind::Temporal),
+                    column("y", ColumnKind::Numeric),
+                    column("s", ColumnKind::Text),
+                ],
+                rows,
+            ))),
+        );
+        assert_eq!(line.series_names, ["a", "b"]);
+        assert!(line.points.len() <= MAX_POINTS);
+        let spikes: Vec<&str> = line
+            .points
+            .iter()
+            .filter(|p| p.present[0] && p.values[0] == 99.0)
+            .map(|p| p.band.as_ref())
+            .collect();
+        assert_eq!(spikes, ["2026-08-01 03:25:46"]);
+        assert!(line.points.iter().any(|p| p.is_gap(1)));
+        assert!(!line.points.iter().any(|p| p.present[1]
+            && ("2026-08-01 05:33:20".."2026-08-01 08:20:00").contains(&p.band.as_ref())));
     }
 
     fn map_plot(lat: Option<&str>, lng: Option<&str>, color: Option<&str>) -> Plot {
