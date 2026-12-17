@@ -2,10 +2,11 @@
 //!
 //! `mod.rs` checks a spec without a window; this module draws one. A
 //! `Dashboard` parses and validates its file, runs every query on the window's
-//! connection, and lays the plots out on a twelve-column grid: each plot
-//! spans its `width`, plots fill a row left to right and wrap, and each row is
-//! one panel of a vertical resizable stack — the row heights are the user's
-//! to drag, and a stack taller than the tab scrolls. The data a plot draws is
+//! connection, and lays the plots out on a twelve-column grid (see `grid.rs`):
+//! each plot spans its `width` from its `left` and stands its `height`, and
+//! a grid taller than the tab scrolls. A plot's grip moves it and its corner
+//! resizes it, the others making room as it goes; letting go writes the
+//! layout into the source as an unsaved edit, and saving keeps it. The data a plot draws is
 //! `prepare`'s business; the view only renders what it prepares. A plot whose
 //! query failed, or whose columns do not resolve, shows the reason in its own
 //! panel: one bad plot never takes the dashboard down. And a reload follows
@@ -34,6 +35,7 @@
 //! rather than a silent overwrite; with a clean buffer it just reloads.
 
 mod chart;
+mod glide;
 mod presence;
 mod review;
 mod table;
@@ -62,20 +64,19 @@ use super::presence::Presence;
 use super::proposal::{self, Proposal};
 use super::wheel::WheelLatch;
 use gpui_kit::assets::IconName as AssetIcon;
-use gpui_kit::base::{
-    InteractiveElementExt as _, ResizeHandleContext, ResizeHandleState, ScrollBounce,
-};
+use gpui_kit::base::{InteractiveElementExt as _, ScrollBounce};
 use gpui_kit::component::alert::Alert;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::{Editor, EditorState, Input, InputEvent, InputState, TabSize};
 use gpui_kit::component::menu::DropdownMenu;
+use gpui_kit::component::notification::Notification;
 use gpui_kit::component::popover::Popover;
-use gpui_kit::component::resizable::{resizable_panel, resize_handle_appearance, v_resizable};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::table::{DataTable, TableEvent, TableState};
-use gpui_kit::component::{h_flex, v_flex, ActiveTheme, Icon, IconName, Sizable};
+use gpui_kit::component::{h_flex, v_flex, ActiveTheme, Icon, IconName, Sizable, WindowExt};
 use gpui_kit::prelude::FluentBuilder;
+use gpui_kit::TestSupportExt as _;
 use gpui_kit::*;
 
 use crate::compute::query::{QueryOutcome, QueryResult};
@@ -83,6 +84,7 @@ use crate::i18n::{tr, trf};
 use crate::workspace::spec::comment_card::CommentCard;
 use crate::workspace::spec::comments::{self, Author, Comments};
 use crate::workspace::spec::filter::Pick;
+use crate::workspace::spec::grid::{self, Placement, Rect, Slot};
 use crate::workspace::spec::model::{self, Spec};
 use crate::workspace::spec::plot::{heat_key, GroupedBars};
 use crate::workspace::spec::prepare::{
@@ -91,8 +93,8 @@ use crate::workspace::spec::prepare::{
 use crate::workspace::spec::watch::{Debounce, FileStamp, POLL_INTERVAL};
 use crate::workspace::ui::chart::{legend_row, map_notes, picking_legend_row, pie_parts, PieLook};
 
-/// The plot panels' default and drag bounds, in the spirit of the workspace's
-/// own results split.
+/// A plot panel's default height and the least it is drawn at; the most
+/// is what a blown-up plot takes in a notebook.
 const PLOT_DEFAULT: f32 = 300.;
 const PLOT_MIN: f32 = 160.;
 const PLOT_MAX: f32 = 800.;
@@ -101,7 +103,6 @@ const CARD_DEFAULT: f32 = 104.;
 /// A card with a note under its value needs a line more.
 const CARD_NOTED: f32 = 124.;
 const CARD_MIN: f32 = 80.;
-const CARD_MAX: f32 = 400.;
 /// A row of nothing but text panels heads what follows: a title and a line.
 const TEXT_DEFAULT: f32 = 76.;
 /// A text panel's measures at the default interface size, for sizing its row
@@ -117,17 +118,28 @@ const TEXT_MIN: f32 = 40.;
 /// The space between two plots' cards, and between the cards and the tab's
 /// edges.
 const PAGE_GAP: f32 = 4.;
+/// The margin either side of a tab's grid. The tab's scrollbar stands in the
+/// right one: over the panels it took the presses meant for their corners.
+const PAGE_MARGIN: f32 = 12.;
+/// How near a panel's right or bottom edge the pointer takes hold of it.
+const EDGE_HOLD: f32 = 6.;
 /// The room an embedded dashboard takes while it has no rows to measure:
 /// loading, empty, or a spec that did not read.
 const EMBEDDED_MIN_HEIGHT: f32 = 160.;
 /// A plot card's corner radius: a tool's panel, not a page's tile.
 const PANEL_RADIUS: f32 = 4.;
+/// The strip along a panel's top that moves it: down to the title, and
+/// across to where the panel's buttons begin.
+const MOVE_STRIP_HEIGHT: f32 = 20.;
+const MOVE_STRIP_END: f32 = 88.;
+/// Where a panel's title line ends, which the grip stands beside.
+const TITLE_BOTTOM: f32 = 41.;
 
 /// A table plot's chrome around its rows — title, header row, padding — and
-/// one row's height, for sizing a row of tables to its content.
+/// one row's height, for sizing a row of tables to its content; a table is
+/// never drawn shorter than its chrome and one row.
 const TABLE_CHROME: f32 = 84.;
 const TABLE_ROW: f32 = 30.;
-const TABLE_MIN: f32 = 120.;
 
 /// A `.dash` file open as a tab: its plots, and the run that produced them.
 pub struct Dashboard {
@@ -138,8 +150,8 @@ pub struct Dashboard {
     /// How tall the rows stood together when last drawn, for an embedded
     /// dashboard's host to give it that much room.
     content_height: f32,
-    /// The tab's id, baked into the resizable group's element id so two
-    /// dashboards never share panel sizes.
+    /// The tab's id, baked into element ids so two dashboards never share
+    /// a scroller.
     id: u64,
     path: PathBuf,
     /// Why nothing can be drawn: the spec itself did not read, parse or
@@ -275,6 +287,85 @@ pub struct Dashboard {
     proposal_stale: bool,
     /// The proposal under review, in place of the plots.
     review: Option<Review>,
+    /// Where each plot stood when last drawn, in placement order: what a
+    /// drag starts from.
+    placed: Vec<(usize, Rect)>,
+    /// The layout the last drag left, by plot name in placement order, every
+    /// slot's left and height set. Drawn until the file holds it: it is an
+    /// unsaved edit in the source until then.
+    layout_edit: Option<Vec<(String, Slot)>>,
+    /// The panel being moved or resized.
+    drag: Option<GridDrag>,
+    /// Panels on their way to where a drag put them.
+    glides: glide::Glides,
+    /// The grid's bounds as last laid out, to read columns off a drag.
+    grid_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
+}
+
+/// What a held panel is held by, and so what the pointer changes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Hold {
+    /// Its grip: where it stands.
+    Grip,
+    /// Its bottom-right corner: both its width and its height.
+    Corner,
+    /// Its right edge: its width.
+    Right,
+    /// Its bottom edge: its height.
+    Bottom,
+}
+
+impl Hold {
+    fn cursor(self) -> CursorStyle {
+        match self {
+            Hold::Grip => CursorStyle::ClosedHand,
+            Hold::Corner => CursorStyle::ResizeUpLeftDownRight,
+            Hold::Right => CursorStyle::ResizeLeftRight,
+            Hold::Bottom => CursorStyle::ResizeUpDown,
+        }
+    }
+}
+
+/// A panel on the move, or being resized by its corner or an edge.
+struct GridDrag {
+    ix: usize,
+    hold: Hold,
+    /// The pointer where it went down, and how far the stack was scrolled.
+    start: Point<Pixels>,
+    start_scroll: Pixels,
+    /// Every panel as it stood when the drag began, in reading order, each
+    /// with its left set and its height in whole rows; and where each stood.
+    base: Vec<(usize, Slot)>,
+    base_rects: Vec<Rect>,
+    /// Where the dragged panel stood.
+    from: Rect,
+    /// How far the pointer has carried it, in grid pixels.
+    delta: Point<Pixels>,
+    /// The layout letting go now would leave, in placement order.
+    preview: Vec<(usize, Slot)>,
+}
+
+impl GridDrag {
+    /// Where the held panel is drawn: as far as the pointer took it, not
+    /// snapped. `column` is a column's width in pixels.
+    fn spot(&self, column: f32, min_height: f32) -> glide::Spot {
+        let mut spot = glide::Spot::from(self.from);
+        let across = if column > 0. {
+            self.delta.x.as_f32() / column
+        } else {
+            0.
+        };
+        let down = self.delta.y.as_f32();
+        if self.hold == Hold::Grip {
+            spot.x += across;
+            spot.y += down;
+        } else {
+            let room = model::GRID_COLUMNS as f32 - spot.x;
+            spot.w = (spot.w + across).clamp(1., room);
+            spot.h = (spot.h + down).max(min_height);
+        }
+        spot
+    }
 }
 
 /// What a dashboard asks of the workspace around it.
@@ -386,6 +477,11 @@ impl Dashboard {
             proposal_error: None,
             proposal_stale: false,
             review: None,
+            placed: Vec::new(),
+            layout_edit: None,
+            drag: None,
+            glides: glide::Glides::default(),
+            grid_bounds: Rc::new(Cell::new(None)),
         }
     }
 
@@ -892,6 +988,12 @@ impl Dashboard {
                         this.sql_shown
                             .retain(|name| live_plots.contains(name.as_str()));
                         this.plots = plots;
+                        // A drag's layout is drawn until the file holds it:
+                        // a clean buffer has been saved, or let go of.
+                        this.drag = None;
+                        if !this.is_dirty(cx) {
+                            this.layout_edit = None;
+                        }
                         this.results = run.results;
                         this.outcomes = run.outcomes;
                         this.spec = run.spec;
@@ -1250,12 +1352,58 @@ impl Dashboard {
         let rerunning = self.running
             && self.plots[ix].kind != "text"
             && self.pending.contains(&self.plots[ix].query);
+        // On the grid of a tab — not blown up, not inside a notebook — the
+        // grip carries the plot to another place. It stands in the margin
+        // before the title, away from the buttons: among them it read as one
+        // more to click. The empty strip over the title carries it too.
+        let held = self.drag.as_ref().is_some_and(|drag| drag.ix == ix);
+        let movable = self.inline.is_none() && self.maximized.is_none();
+        let handle = |id: &'static str, cx: &mut Context<Self>| {
+            hover_only(div(), held)
+                .id((id, ix))
+                .test_support()
+                .absolute()
+                .top_0()
+                .left_0()
+                .cursor_grab()
+                .tooltip(|window, cx| {
+                    gpui_kit::component::tooltip::Tooltip::new(tr("dashboard.move.tooltip"))
+                        .build(window, cx)
+                })
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                        cx.stop_propagation();
+                        this.begin_drag(ix, Hold::Grip, event.position, cx);
+                    }),
+                )
+        };
+        let grips = movable.then(|| {
+            [
+                handle("dashboard-move-strip", cx)
+                    .right(px(MOVE_STRIP_END))
+                    .h(px(MOVE_STRIP_HEIGHT)),
+                handle("dashboard-move", cx)
+                    .w(px(CARD_INSET))
+                    .h(px(TITLE_BOTTOM))
+                    .flex()
+                    .items_end()
+                    .justify_center()
+                    .pb(px(5.))
+                    .child(
+                        Icon::new(AssetIcon::GripVertical)
+                            .xsmall()
+                            .text_color(cx.theme().muted_foreground),
+                    ),
+            ]
+        });
         div()
             .size_full()
             .relative()
             .group(group.clone())
             .child(face)
             .when(rerunning, |this| this.child(self.render_rerunning(ix, cx)))
+            .children(grips.into_iter().flatten())
             .child(
                 h_flex()
                     .absolute()
@@ -1375,15 +1523,25 @@ impl Dashboard {
             .into_any_element()
     }
 
-    /// The font size at which card `ix`'s value fits its share of the
+    /// The font size at which card `ix`'s value fits `columns` of the
     /// dashboard's last laid-out width, less its padding.
-    fn card_value_size(&self, ix: usize) -> f32 {
+    fn card_value_size(&self, ix: usize, columns: u8) -> f32 {
         let plot = &self.plots[ix];
-        let room = self.wheel.viewport().get().map(|viewport| {
-            viewport.size.width.as_f32() * plot.width as f32 / model::GRID_COLUMNS as f32
-                - CARD_PADDING
-        });
+        let room = self
+            .grid_width()
+            .map(|width| width * columns as f32 / model::GRID_COLUMNS as f32 - CARD_PADDING);
         card_value_size(plot.card.as_deref().unwrap_or_default(), room)
+    }
+
+    /// How wide the grid is, as far as the last frame tells.
+    fn grid_width(&self) -> Option<f32> {
+        let margins = if self.inline.is_none() {
+            2. * PAGE_MARGIN
+        } else {
+            0.
+        };
+        let viewport = self.wheel.viewport().get()?;
+        Some(viewport.size.width.as_f32() - margins)
     }
 
     /// The height a row of text panels needs for its title and words at the
@@ -1391,7 +1549,7 @@ impl Dashboard {
     /// a second line, and every line at a larger size.
     fn text_row_height(&self, row: &[usize]) -> f32 {
         let scale = f32::from(crate::workspace::ui::scale::design(1.));
-        let viewport = self.wheel.viewport().get().map(|v| v.size.width.as_f32());
+        let viewport = self.grid_width();
         row.iter()
             .map(|&ix| {
                 let plot = &self.plots[ix];
@@ -1439,6 +1597,610 @@ impl Dashboard {
             .collect::<Option<Vec<_>>>()?;
         let longest = rows.into_iter().max()? as f32;
         Some((TABLE_CHROME + longest * TABLE_ROW).min(PLOT_DEFAULT))
+    }
+
+    /// Each plot's height when the spec leaves it out, by index, with the
+    /// page gap: the height its grid row had before plots could say their
+    /// own — a row of cards as tall as a card, of text as its words, of short
+    /// tables as their rows, and a chart's otherwise.
+    fn default_heights(&self) -> Vec<f32> {
+        let mut heights = vec![PLOT_DEFAULT + PAGE_GAP; self.plots.len()];
+        for row in grid_rows(self.plots.iter().map(|plot| plot.width)) {
+            let all = |kind: &str| row.iter().all(|&ix| self.plots[ix].kind == kind);
+            // A heading row with a card beside it is a row of cards.
+            let cards = row
+                .iter()
+                .all(|&ix| matches!(self.plots[ix].kind.as_str(), "card" | "text"));
+            let height = if all("text") {
+                self.text_row_height(&row)
+            } else if cards {
+                let noted = row
+                    .iter()
+                    .any(|&ix| self.plots[ix].note.is_some() || self.plots[ix].delta.is_some());
+                if noted {
+                    CARD_NOTED
+                } else {
+                    CARD_DEFAULT
+                }
+            } else if let Some(height) = self.table_row_height(&row) {
+                // A row of short tables is as tall as its rows, not a
+                // chart's height of empty space under them.
+                height
+            } else {
+                PLOT_DEFAULT
+            };
+            for ix in row {
+                heights[ix] = height + PAGE_GAP;
+            }
+        }
+        heights
+    }
+
+    /// The least height plot `ix` is drawn at, with the page gap: a height
+    /// written smaller, or dragged smaller, stops here.
+    fn min_height(&self, ix: usize) -> f32 {
+        let least = match self.plots[ix].kind.as_str() {
+            "text" => TEXT_MIN,
+            "card" => CARD_MIN,
+            "table" => TABLE_CHROME + TABLE_ROW,
+            _ => PLOT_MIN,
+        };
+        least + PAGE_GAP
+    }
+
+    /// The least whole grid rows plot `ix` stands.
+    fn min_rows(&self, ix: usize) -> u8 {
+        (self.min_height(ix) / grid::GRID_ROW).ceil() as u8
+    }
+
+    /// Each plot's slot in placement order: as the drag in progress would
+    /// leave it, as the last drag left it, or as the spec says.
+    fn layout_slots(&self) -> Vec<(usize, Slot)> {
+        if let Some(drag) = &self.drag {
+            return drag.preview.clone();
+        }
+        let defaults = self.default_heights();
+        let from_spec = |ix: usize| {
+            let plot = &self.plots[ix];
+            let height = plot
+                .height
+                .map_or(defaults[ix], |rows| rows as f32 * grid::GRID_ROW);
+            Slot {
+                left: plot.left,
+                width: plot.width,
+                height: height.max(self.min_height(ix)),
+            }
+        };
+        let Some(edit) = &self.layout_edit else {
+            return (0..self.plots.len())
+                .map(|ix| (ix, from_spec(ix)))
+                .collect();
+        };
+        let mut slots: Vec<(usize, Slot)> = edit
+            .iter()
+            .filter_map(|(name, slot)| {
+                let ix = self.plots.iter().position(|plot| &plot.name == name)?;
+                let height = slot.height.max(self.min_height(ix));
+                Some((ix, Slot { height, ..*slot }))
+            })
+            .collect();
+        for ix in 0..self.plots.len() {
+            if !slots.iter().any(|&(placed, _)| placed == ix) {
+                slots.push((ix, from_spec(ix)));
+            }
+        }
+        slots
+    }
+
+    /// The plots on the grid, each where its slot puts it, and — while one
+    /// is dragged — that one under the pointer over the place it would drop
+    /// into. Records where everything stood, for the next drag to start
+    /// from, and how tall it all stands, for an embedded dashboard's host.
+    fn render_grid(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let slots = self.layout_slots();
+        let rects = grid::place(&slots.iter().map(|&(_, slot)| slot).collect::<Vec<_>>());
+        self.placed = slots.iter().map(|&(ix, _)| ix).zip(rects).collect();
+        // Cards side by side share one value size: one shrunk alone left its
+        // number smaller and its label lower than its neighbours'.
+        self.card_sizes.clear();
+        let mut lines: Vec<(f32, Vec<(usize, u8)>)> = Vec::new();
+        for &(ix, rect) in &self.placed {
+            if self.plots[ix].kind != "card" {
+                continue;
+            }
+            match lines.iter_mut().find(|(y, _)| (y - rect.y).abs() < 0.5) {
+                Some((_, cards)) => cards.push((ix, rect.w)),
+                None => lines.push((rect.y, vec![(ix, rect.w)])),
+            }
+        }
+        for (_, cards) in lines {
+            let size = cards
+                .iter()
+                .map(|&(ix, w)| self.card_value_size(ix, w))
+                .fold(CARD_VALUE_MAX, f32::min);
+            self.card_sizes
+                .extend(cards.into_iter().map(|(ix, _)| (ix, size)));
+        }
+        // The tab scrolls rather than squeezing a dozen plots into one
+        // screen; the rest of a taller tab stays below the last plot, as on
+        // a page. An embedded dashboard reports how tall its plots stand,
+        // for the notebook to give it that room; a change is drawn next frame.
+        let stack = self
+            .placed
+            .iter()
+            .map(|(_, rect)| rect.bottom())
+            .fold(0., f32::max)
+            + PAGE_GAP;
+        if (self.content_height - stack).abs() > 0.5 {
+            self.content_height = stack;
+            cx.notify();
+        }
+        let editable = self.inline.is_none();
+        let column = self.grid_bounds.get().map_or(0., |bounds| {
+            bounds.size.width.as_f32() / model::GRID_COLUMNS as f32
+        });
+        let now = cx.background_executor().now();
+        // The held panel stays under the pointer, over an outline of the slot
+        // it would drop into; the others slide out of its way, and let go it
+        // slides into the slot.
+        let held = self.drag.as_ref().map(|drag| {
+            let spot = drag.spot(column, self.min_height(drag.ix));
+            (drag.ix, spot)
+        });
+        if let Some((ix, spot)) = held {
+            self.glides.hold(ix, spot, now);
+        }
+        let settling = self.glides.settling(now);
+        let moving = (held.is_some() || settling.is_some()) && !cx.reduce_motion();
+        let share = |columns: f32| relative(columns / model::GRID_COLUMNS as f32);
+        let stand = |cell: Div, spot: glide::Spot| {
+            cell.left(share(spot.x))
+                .top(px(spot.y))
+                .w(share(spot.w))
+                .h(px(spot.h))
+        };
+        let mut cells = Vec::with_capacity(self.placed.len() + 1);
+        let mut lifted = None;
+        for (ix, rect) in self.placed.clone() {
+            let slot = glide::Spot::from(rect);
+            if let Some((_, spot)) = held.filter(|&(held, _)| held == ix) {
+                let outline = div().absolute().p(px(PAGE_GAP / 2.)).child(
+                    div()
+                        .size_full()
+                        .rounded(px(PANEL_RADIUS))
+                        .border_1()
+                        .border_color(cx.theme().drag_border)
+                        .bg(cx.theme().drop_target),
+                );
+                cells.push(stand(outline, slot).into_any_element());
+                let cell = self.render_cell(ix, editable, window, cx);
+                lifted = Some(
+                    stand(cell, spot)
+                        .opacity(0.9)
+                        .shadow_lg()
+                        .into_any_element(),
+                );
+                continue;
+            }
+            let spot = self.glides.spot(ix, slot, moving, now);
+            let cell = self.render_cell(ix, editable, window, cx);
+            let cell = stand(cell, spot).into_any_element();
+            if settling == Some(ix) {
+                lifted = Some(cell);
+            } else {
+                cells.push(cell);
+            }
+        }
+        if moving && self.glides.under_way(now) {
+            window.request_animation_frame();
+        }
+        let bounds = self.grid_bounds.clone();
+        let dragging = self.drag.is_some();
+        let hold = self.drag.as_ref().map(|drag| drag.hold);
+        let view = cx.entity().downgrade();
+        div()
+            .w_full()
+            .h(px(stack))
+            .p(px(PAGE_GAP / 2.))
+            .when(editable, |this| this.px(px(PAGE_MARGIN)))
+            .when_some(hold, |this, hold| this.cursor(hold.cursor()))
+            .child(
+                div()
+                    .relative()
+                    .size_full()
+                    .child(
+                        canvas(
+                            move |b, _, _| bounds.set(Some(b)),
+                            move |_, _, window, _| {
+                                // While a panel is held, the whole window
+                                // reports where the pointer goes and where
+                                // it lets go — it may leave the grid.
+                                if !dragging {
+                                    return;
+                                }
+                                let moved = view.clone();
+                                window.on_mouse_event(
+                                    move |event: &MouseMoveEvent, phase, window, cx| {
+                                        if phase == DispatchPhase::Bubble {
+                                            moved
+                                                .update(cx, |this, cx| {
+                                                    this.drag_to(event, window, cx)
+                                                })
+                                                .ok();
+                                        }
+                                    },
+                                );
+                                let released = view.clone();
+                                window.on_mouse_event(
+                                    move |event: &MouseUpEvent, phase, window, cx| {
+                                        if phase == DispatchPhase::Bubble
+                                            && event.button == MouseButton::Left
+                                        {
+                                            released
+                                                .update(cx, |this, cx| this.end_drag(window, cx))
+                                                .ok();
+                                        }
+                                    },
+                                );
+                            },
+                        )
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .size_full(),
+                    )
+                    .children(cells)
+                    .children(lifted),
+            )
+            .into_any_element()
+    }
+
+    /// One panel of the grid, to be put in place: a plot is a card of its
+    /// own, a text panel heads the page on the page itself. Editable, its
+    /// corner resizes it.
+    fn render_cell(
+        &mut self,
+        ix: usize,
+        editable: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let boxed = self.plots[ix].kind != "text";
+        let group = SharedString::from(format!("dashboard-cell-{ix}"));
+        let handles = editable.then(|| {
+            [
+                self.render_resize_edge(ix, Hold::Right, cx),
+                self.render_resize_edge(ix, Hold::Bottom, cx),
+                self.render_resize_corner(ix, group.clone(), cx),
+            ]
+        });
+        div()
+            .absolute()
+            .p(px(PAGE_GAP / 2.))
+            .group(group)
+            .child(
+                div()
+                    .size_full()
+                    .relative()
+                    .overflow_hidden()
+                    .when(boxed, |this| {
+                        this.bg(crate::workspace::ui::palette::panel(cx))
+                            .border_1()
+                            .border_color(cx.theme().border)
+                            .rounded(px(PANEL_RADIUS))
+                    })
+                    .child(self.render_plot(ix, window, cx))
+                    .children(self.render_plot_presence(ix, cx))
+                    .children(self.record_card_bounds(ix)),
+            )
+            .children(self.render_presence_tag(ix, cx))
+            .children(handles.into_iter().flatten())
+    }
+
+    /// A panel's right or bottom edge, which resizes it one way.
+    fn render_resize_edge(&self, ix: usize, hold: Hold, cx: &mut Context<Self>) -> AnyElement {
+        let right = hold == Hold::Right;
+        div()
+            .id((
+                if right {
+                    "dashboard-resize-right"
+                } else {
+                    "dashboard-resize-bottom"
+                },
+                ix,
+            ))
+            .test_support()
+            .absolute()
+            .right_0()
+            .bottom_0()
+            .map(|this| {
+                if right {
+                    this.top_0().w(px(EDGE_HOLD))
+                } else {
+                    this.left_0().h(px(EDGE_HOLD))
+                }
+            })
+            .cursor(hold.cursor())
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                    cx.stop_propagation();
+                    this.begin_drag(ix, hold, event.position, cx);
+                }),
+            )
+            .into_any_element()
+    }
+
+    /// The mark in a panel's bottom-right corner that resizes it, in sight
+    /// while the pointer is over the panel or the panel is being resized.
+    fn render_resize_corner(
+        &self,
+        ix: usize,
+        group: SharedString,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let resizing = self
+            .drag
+            .as_ref()
+            .is_some_and(|drag| drag.ix == ix && drag.hold != Hold::Grip);
+        div()
+            .id(("dashboard-resize", ix))
+            .test_support()
+            .absolute()
+            .right_0()
+            .bottom_0()
+            .size(px(20.))
+            .cursor(Hold::Corner.cursor())
+            .when(!resizing, |this| {
+                this.opacity(0.)
+                    .group_hover(group, |style| style.opacity(1.))
+            })
+            .child(
+                div()
+                    .absolute()
+                    .right(px(PAGE_GAP / 2. + 4.))
+                    .bottom(px(PAGE_GAP / 2. + 4.))
+                    .size(px(8.))
+                    .border_r_2()
+                    .border_b_2()
+                    .border_color(cx.theme().muted_foreground)
+                    .rounded_br(px(2.)),
+            )
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                    cx.stop_propagation();
+                    this.begin_drag(ix, Hold::Corner, event.position, cx);
+                }),
+            )
+            .into_any_element()
+    }
+
+    /// Take hold of panel `ix` — by its grip to move it, by its corner or an
+    /// edge to resize it. Every panel's height is rounded to whole grid rows and its
+    /// column fixed, as letting go will write them, so what moves while the
+    /// panel is held is what will be saved.
+    fn begin_drag(
+        &mut self,
+        ix: usize,
+        hold: Hold,
+        pointer: Point<Pixels>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.grid_bounds.get().is_none() {
+            return;
+        }
+        let rounded: Vec<(usize, Rect)> = self
+            .placed
+            .iter()
+            .map(|&(i, rect)| {
+                let rows = grid::rows(rect.h).max(self.min_rows(i));
+                (
+                    i,
+                    Rect {
+                        h: rows as f32 * grid::GRID_ROW,
+                        ..rect
+                    },
+                )
+            })
+            .collect();
+        let rects: Vec<Rect> = rounded.iter().map(|&(_, rect)| rect).collect();
+        let base: Vec<(usize, Slot)> = grid::reading_order(&rects)
+            .into_iter()
+            .map(|k| {
+                let (i, rect) = rounded[k];
+                let slot = Slot {
+                    left: Some(rect.x),
+                    width: rect.w,
+                    height: rect.h,
+                };
+                (i, slot)
+            })
+            .collect();
+        let base_rects = grid::place(&base.iter().map(|&(_, slot)| slot).collect::<Vec<_>>());
+        let Some(at) = base.iter().position(|&(i, _)| i == ix) else {
+            return;
+        };
+        self.drag = Some(GridDrag {
+            ix,
+            hold,
+            start: pointer,
+            start_scroll: self.wheel.stack().offset().y,
+            from: base_rects[at],
+            preview: base.clone(),
+            base,
+            base_rects,
+            delta: Point::default(),
+        });
+        cx.notify();
+    }
+
+    /// The pointer moved with a panel held: carry it, or resize it, snapped
+    /// to the grid, and lay the others out around where it would drop.
+    fn drag_to(&mut self, event: &MouseMoveEvent, window: &mut Window, cx: &mut Context<Self>) {
+        // A button let go outside the window never reported its release.
+        if event.pressed_button != Some(MouseButton::Left) {
+            self.end_drag(window, cx);
+            return;
+        }
+        let (Some(bounds), Some(ix)) = (self.grid_bounds.get(), self.drag.as_ref().map(|d| d.ix))
+        else {
+            return;
+        };
+        let column = bounds.size.width.as_f32() / model::GRID_COLUMNS as f32;
+        if column <= 0. {
+            return;
+        }
+        self.scroll_toward(event.position);
+        let min_rows = self.min_rows(ix);
+        let offset = self.wheel.stack().offset().y;
+        let Some(drag) = self.drag.as_mut() else {
+            return;
+        };
+        // Pointer travel, plus whatever the stack scrolled under it.
+        let delta = point(
+            event.position.x - drag.start.x,
+            event.position.y - drag.start.y + (drag.start_scroll - offset),
+        );
+        let delta = match drag.hold {
+            Hold::Right => point(delta.x, px(0.)),
+            Hold::Bottom => point(px(0.), delta.y),
+            Hold::Grip | Hold::Corner => delta,
+        };
+        drag.delta = delta;
+        let from = drag.from;
+        if drag.hold != Hold::Grip {
+            let right = (from.x + from.w) as f32 + delta.x.as_f32() / column;
+            let width = (right.round() - from.x as f32)
+                .clamp(1., (model::GRID_COLUMNS - from.x) as f32) as u8;
+            let rows = grid::rows(from.h + delta.y.as_f32()).max(min_rows);
+            let slot = Slot {
+                left: Some(from.x),
+                width,
+                height: rows as f32 * grid::GRID_ROW,
+            };
+            drag.preview = drag
+                .base
+                .iter()
+                .map(|&(i, s)| if i == ix { (i, slot) } else { (i, s) })
+                .collect();
+        } else {
+            let left = (from.x as f32 + delta.x.as_f32() / column)
+                .round()
+                .clamp(0., (model::GRID_COLUMNS - from.w) as f32) as u8;
+            let (others, rects): (Vec<(usize, Slot)>, Vec<Rect>) = drag
+                .base
+                .iter()
+                .zip(&drag.base_rects)
+                .filter(|((i, _), _)| *i != ix)
+                .map(|(slot, rect)| (*slot, *rect))
+                .unzip();
+            let at = grid::insertion(&rects, from.y + delta.y.as_f32());
+            let slot = Slot {
+                left: Some(left),
+                width: from.w,
+                height: from.h,
+            };
+            let mut preview = others;
+            preview.insert(at, (ix, slot));
+            drag.preview = preview;
+        }
+        cx.notify();
+    }
+
+    /// A held panel near the top or bottom of the tab scrolls it that way,
+    /// so a panel can be carried past what the tab shows.
+    fn scroll_toward(&self, pointer: Point<Pixels>) {
+        let Some(viewport) = self.wheel.viewport().get() else {
+            return;
+        };
+        let edge = px(40.);
+        let step = if pointer.y < viewport.top() + edge {
+            px(16.)
+        } else if pointer.y > viewport.bottom() - edge {
+            px(-16.)
+        } else {
+            return;
+        };
+        let scroll = self.wheel.stack();
+        let mut offset = scroll.offset();
+        offset.y = (offset.y + step).clamp(-scroll.max_offset().y, px(0.));
+        scroll.set_offset(offset);
+    }
+
+    /// Let go of the held panel: keep the layout it left, and write it into
+    /// the source — every plot's column, width and height, in the order they
+    /// stand — as an unsaved edit.
+    fn end_drag(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(drag) = self.drag.take() else {
+            return;
+        };
+        self.glides.release(drag.ix, cx.background_executor().now());
+        cx.notify();
+        if drag.preview == drag.base {
+            return;
+        }
+        let rects = grid::place(
+            &drag
+                .preview
+                .iter()
+                .map(|&(_, slot)| slot)
+                .collect::<Vec<_>>(),
+        );
+        let edit: Vec<(String, Slot)> = grid::reading_order(&rects)
+            .into_iter()
+            .map(|k| {
+                let rect = rects[k];
+                let slot = Slot {
+                    left: Some(rect.x),
+                    width: rect.w,
+                    height: rect.h,
+                };
+                (self.plots[drag.preview[k].0].name.clone(), slot)
+            })
+            .collect();
+        let placements: Vec<Placement> = edit
+            .iter()
+            .map(|(name, slot)| Placement {
+                name: name.clone(),
+                left: slot.left.unwrap_or(0),
+                width: slot.width,
+                height: grid::rows(slot.height),
+            })
+            .collect();
+        self.layout_edit = Some(edit);
+        if let Err(reason) = self.write_layout(&placements, window, cx) {
+            window.push_notification(
+                Notification::error(trf("dashboard.layout.unwritten", &[&reason])),
+                cx,
+            );
+        }
+    }
+
+    /// Write `placements` into the source buffer — the person's edits when
+    /// it holds some, the file as it is now otherwise. Why not, when the
+    /// source cannot be read or does not parse.
+    fn write_layout(
+        &mut self,
+        placements: &[Placement],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        if !self.is_dirty(cx) {
+            self.read_source();
+        }
+        if let Some(Err(message)) = &self.source {
+            return Err(message.clone());
+        }
+        let editor = self
+            .synced_source_editor(window, cx)
+            .ok_or_else(|| tr("dashboard.spec_failed").to_string())?;
+        let current = editor.read(cx).value().to_string();
+        let text = grid::apply(&current, placements)?;
+        if text != current {
+            editor.update(cx, |state, cx| state.set_value(text, window, cx));
+        }
+        Ok(())
     }
 
     /// The comment button and the card it opens: a speech bubble, with the
@@ -1649,11 +2411,14 @@ impl Dashboard {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         if self.plots[ix].kind == "card" && self.plots[ix].failure.is_none() {
-            let size = self
-                .card_sizes
-                .get(&ix)
-                .copied()
-                .unwrap_or_else(|| self.card_value_size(ix));
+            let size = self.card_sizes.get(&ix).copied().unwrap_or_else(|| {
+                let columns = self
+                    .placed
+                    .iter()
+                    .find(|&&(placed, _)| placed == ix)
+                    .map_or(self.plots[ix].width, |(_, rect)| rect.w);
+                self.card_value_size(ix, columns)
+            });
             return render_card(&self.plots[ix], size, cx);
         }
         if self.plots[ix].kind == "text" {
@@ -2552,132 +3317,7 @@ impl Render for Dashboard {
                 self.render_empty(cx)
             }
         } else {
-            let rows = grid_rows(self.plots.iter().map(|plot| plot.width));
-            // Cards side by side share one value size: one shrunk alone left
-            // its number smaller and its label lower than its neighbours'.
-            self.card_sizes.clear();
-            for row in &rows {
-                let cards: Vec<usize> = row
-                    .iter()
-                    .copied()
-                    .filter(|&ix| self.plots[ix].kind == "card")
-                    .collect();
-                let size = cards
-                    .iter()
-                    .map(|&ix| self.card_value_size(ix))
-                    .fold(CARD_VALUE_MAX, f32::min);
-                self.card_sizes
-                    .extend(cards.into_iter().map(|ix| (ix, size)));
-            }
-            let mut stack = 0.;
-            let panels = rows
-                .iter()
-                .map(|row| {
-                    let all = |kind: &str| row.iter().all(|&ix| self.plots[ix].kind == kind);
-                    // A heading row with a card beside it is a row of cards.
-                    let cards = row
-                        .iter()
-                        .all(|&ix| matches!(self.plots[ix].kind.as_str(), "card" | "text"));
-                    let (default, min, max) = if all("text") {
-                        (self.text_row_height(row), TEXT_MIN, CARD_MAX)
-                    } else if cards {
-                        let noted = row.iter().any(|&ix| {
-                            self.plots[ix].note.is_some() || self.plots[ix].delta.is_some()
-                        });
-                        let default = if noted { CARD_NOTED } else { CARD_DEFAULT };
-                        (default, CARD_MIN, CARD_MAX)
-                    } else if let Some(height) = self.table_row_height(row) {
-                        // A row of short tables is as tall as its rows, not
-                        // a chart's height of empty space under them.
-                        (height, TABLE_MIN.min(height), PLOT_MAX)
-                    } else {
-                        (PLOT_DEFAULT, PLOT_MIN, PLOT_MAX)
-                    };
-                    stack += default;
-                    // A row short of twelve columns leaves the rest empty,
-                    // so a plot's width means the same on every row. The
-                    // gutter is padding inside each share, not a gap
-                    // between them, so the shares still sum to the row.
-                    let text_row = all("text");
-                    let cells = row.iter().map(|&ix| {
-                        let share = self.plots[ix].width as f32 / model::GRID_COLUMNS as f32;
-                        // A text panel heads the page, on the page itself;
-                        // every other plot is a card of its own.
-                        let boxed = self.plots[ix].kind != "text";
-                        div()
-                            .h_full()
-                            .w(relative(share))
-                            .min_w_0()
-                            .relative()
-                            .px(px(PAGE_GAP / 2.))
-                            .child(
-                                div()
-                                    .size_full()
-                                    .relative()
-                                    .overflow_hidden()
-                                    .when(boxed, |this| {
-                                        this.bg(crate::workspace::ui::palette::panel(cx))
-                                            .border_1()
-                                            .border_color(cx.theme().border)
-                                            .rounded(px(PANEL_RADIUS))
-                                    })
-                                    .child(self.render_plot(ix, window, cx))
-                                    .children(self.render_plot_presence(ix, cx))
-                                    .children(self.record_card_bounds(ix)),
-                            )
-                            .children(self.render_presence_tag(ix, cx))
-                    });
-                    let cells = cells.collect::<Vec<_>>();
-                    let default = default + PAGE_GAP;
-                    stack += PAGE_GAP;
-                    resizable_panel()
-                        .size(px(default))
-                        .size_range(px(min + PAGE_GAP)..px(max + PAGE_GAP))
-                        .child(
-                            h_flex()
-                                .size_full()
-                                .px(px(PAGE_GAP / 2.))
-                                .py(px(PAGE_GAP / 2.))
-                                .when(text_row, |this| this.pb_0())
-                                .children(cells),
-                        )
-                })
-                .collect::<Vec<_>>();
-            // Every row keeps its default height and the tab scrolls, rather
-            // than a dozen plots squeezed into one screen and the rest clipped
-            // out of reach. Dragging a divider still trades height between
-            // neighbours. A tab taller than the stack is not stretched to fill:
-            // the group scales every row by the same factor, so a row of cards
-            // would grow as much as a chart, all of it empty space. The rest
-            // of the tab stays below the last row, as on a page.
-            // An embedded dashboard reports how tall its rows stand, for the
-            // notebook to give it that room; a change is drawn next frame.
-            if (self.content_height - stack).abs() > 0.5 {
-                self.content_height = stack;
-                cx.notify();
-            }
-            let stack = px(stack);
-            let grid = div().w_full().h(stack).child(
-                v_resizable(format!("dashboard-{}", self.id))
-                    // The page gap already parts the rows: a line across it
-                    // at rest would cut the page in strips. Under the
-                    // pointer the handle shows itself as everywhere else.
-                    .with_handle_appearance({
-                        let shown = resize_handle_appearance();
-                        Rc::new(
-                            move |handle: &ResizeHandleContext,
-                                  window: &mut Window,
-                                  cx: &mut App| {
-                                if handle.state() == ResizeHandleState::Idle {
-                                    Some(div().into_any_element())
-                                } else {
-                                    shown(handle, window, cx)
-                                }
-                            },
-                        )
-                    })
-                    .children(panels),
-            );
+            let grid = self.render_grid(window, cx);
             if self.inline.is_some() {
                 // Inside a notebook the page scrolls, not the dashboard: it
                 // stands at its full height with no scroller of its own to
@@ -3280,6 +3920,232 @@ filter "channel" {
                     assert_eq!(view.read(cx).summary()["filters"][0]["picked"], false);
                 });
                 frame(cx, window);
+                let _ = std::fs::remove_dir_all(&dir);
+            });
+        }
+        const GRID_SPEC: &str = r#"query "q" { sql = "SELECT 1 AS n" }
+
+plot "a" { type = "bar" query = query.q x = n y = n width = 6 }
+
+plot "b" { type = "bar" query = query.q x = n y = n width = 6 }
+
+# The notes go last.
+plot "c" { type = "text" title = "Notes" }
+"#;
+
+        /// Hold panel `ix` — by its corner when `resize` — move the pointer
+        /// by `by`, and let go.
+        fn drag(
+            cx: &mut TestAppContext,
+            window: gpui_kit::AnyWindowHandle,
+            view: &Entity<Dashboard>,
+            ix: usize,
+            resize: bool,
+            by: gpui_kit::Point<gpui_kit::Pixels>,
+        ) {
+            use gpui_kit::{point, px, AppContext as _, Modifiers, MouseButton, MouseMoveEvent};
+            let start = point(px(200.), px(200.));
+            cx.update_window(window, |_, window, cx| {
+                view.update(cx, |this, cx| {
+                    let hold = if resize {
+                        super::super::Hold::Corner
+                    } else {
+                        super::super::Hold::Grip
+                    };
+                    this.begin_drag(ix, hold, start, cx);
+                    let event = MouseMoveEvent {
+                        position: start + by,
+                        pressed_button: Some(MouseButton::Left),
+                        modifiers: Modifiers::default(),
+                    };
+                    this.drag_to(&event, window, cx);
+                    this.end_drag(window, cx);
+                })
+            })
+            .unwrap();
+            frame(cx, window);
+        }
+
+        /// Where each plot stands, by name, as last drawn: (left, width, top
+        /// in rows, height in rows).
+        fn stands(cx: &TestAppContext, view: &Entity<Dashboard>) -> Vec<(String, u8, u8, u8, u8)> {
+            cx.read(|cx| {
+                let this = view.read(cx);
+                let row = crate::workspace::spec::grid::GRID_ROW;
+                this.placed
+                    .iter()
+                    .map(|&(ix, rect)| {
+                        let rows = |px: f32| (px / row).round() as u8;
+                        (
+                            this.plots[ix].name.clone(),
+                            rect.x,
+                            rect.w,
+                            rows(rect.y),
+                            rows(rect.h),
+                        )
+                    })
+                    .collect()
+            })
+        }
+
+        /// By the pointer alone, at the edge of a tab that scrolls: the
+        /// scrollbar is not over the handles, and let go a plot slides home.
+        #[gpui_kit::test]
+        fn the_pointer_resizes_and_carries_plots_in_a_tab_that_scrolls(cx: &mut TestAppContext) {
+            use gpui_kit::test::TestWindowExt as _;
+            use gpui_kit::{point, px, AppContext as _};
+            cx.executor().allow_parking();
+            let _guard = crate::compute::db::connection_guard();
+            crate::storage::history::with_test_history(|| {
+                crate::compute::db::open_memory().unwrap();
+                let dir = std::env::temp_dir()
+                    .join(format!("ducklocal_grid_pointer_{}", std::process::id()));
+                let _ = std::fs::remove_dir_all(&dir);
+                std::fs::create_dir_all(&dir).unwrap();
+                let spec = dir.join("grid.dash");
+                std::fs::write(
+                    &spec,
+                    r#"query "q" { sql = "SELECT range AS n FROM range(30)" }
+plot "wide" { type = "line" query = query.q x = n y = n width = 12 }
+plot "left" { type = "bar" query = query.q x = n y = n width = 4 }
+plot "rows" { type = "table" query = query.q width = 8 }
+plot "last" { type = "bar" query = query.q x = n y = n width = 6 }
+"#,
+                )
+                .unwrap();
+                let (window, view) = open(cx, &spec);
+                settled(cx, &view);
+                frame(cx, window);
+                frame(cx, window);
+                let column = cx
+                    .read(|cx| view.read(cx).grid_bounds.get().unwrap().size.width.as_f32() / 12.);
+                let pull = |cx: &mut TestAppContext, id: (&'static str, usize), x: f32, y: f32| {
+                    cx.update_window(window, |_, window, cx| {
+                        window.render_frame(cx);
+                        let from = window.find(id).bounds().center();
+                        window.drag(from, from + point(px(x * column), px(y * 30.)), cx);
+                    })
+                    .unwrap();
+                    // Settled, the handles are where the plots are again.
+                    cx.executor()
+                        .advance_clock(std::time::Duration::from_millis(400));
+                    frame(cx, window);
+                };
+                // (left, width, top, height) of a plot.
+                let at = |cx: &TestAppContext, name: &str| {
+                    let all = stands(cx, &view);
+                    let s = all.iter().find(|s| s.0 == name).unwrap();
+                    (s.1, s.2, s.3, s.4)
+                };
+
+                let (_, _, _, tall) = at(cx, "wide");
+                pull(cx, ("dashboard-resize", 0), -4., -2.);
+                assert_eq!(at(cx, "wide"), (0, 8, 0, tall - 2), "by the corner");
+                pull(cx, ("dashboard-resize-right", 0), 4., 3.);
+                assert_eq!(at(cx, "wide"), (0, 12, 0, tall - 2), "width alone");
+                pull(cx, ("dashboard-resize-bottom", 0), -3., -1.);
+                assert_eq!(at(cx, "wide"), (0, 12, 0, tall - 3), "height alone");
+
+                // Carried left of where it was, the table goes first on the
+                // row, and is drawn on its way there once let go.
+                let (_, width, top, _) = at(cx, "rows");
+                cx.update_window(window, |_, window, cx| {
+                    let from = window.find(("dashboard-move", 2usize)).bounds().center();
+                    window.drag(from, from + point(px(-4. * column), px(-10.)), cx);
+                })
+                .unwrap();
+                assert_eq!(at(cx, "rows").0, 0);
+                let drawn = |cx: &mut TestAppContext| {
+                    cx.update_window(window, |_, window, cx| {
+                        window.render_frame(cx);
+                        window.find(("dashboard-move", 2usize)).bounds().origin
+                    })
+                    .unwrap()
+                };
+                let released = drawn(cx);
+                cx.executor()
+                    .advance_clock(std::time::Duration::from_millis(400));
+                let home = drawn(cx);
+                assert!(released != home, "slides rather than jumps");
+                assert_eq!(drawn(cx), home);
+                let rows = at(cx, "rows");
+                assert_eq!((rows.0, rows.1, rows.2), (0, width, top));
+                assert!(cx.read(|cx| view.read(cx).is_dirty(cx)));
+                let _ = std::fs::remove_dir_all(&dir);
+            });
+        }
+
+        #[gpui_kit::test]
+        fn a_dragged_plot_moves_and_resizes_and_the_source_keeps_it(cx: &mut TestAppContext) {
+            cx.executor().allow_parking();
+            let _guard = crate::compute::db::connection_guard();
+            crate::storage::history::with_test_history(|| {
+                crate::compute::db::open_memory().unwrap();
+                let dir =
+                    std::env::temp_dir().join(format!("ducklocal_grid_{}", std::process::id()));
+                let _ = std::fs::remove_dir_all(&dir);
+                std::fs::create_dir_all(&dir).unwrap();
+                let spec = dir.join("grid.dash");
+                std::fs::write(&spec, GRID_SPEC).unwrap();
+
+                let (window, view) = open(cx, &spec);
+                settled(cx, &view);
+                frame(cx, window);
+                frame(cx, window);
+                let before = stands(cx, &view);
+                assert_eq!(before[0].0, "a");
+                assert_eq!((before[1].1, before[1].3), (6, 0), "b beside a");
+                assert_eq!((before[2].1, before[2].2), (0, 12), "c under both");
+
+                // The notes, carried to the top, go before the charts.
+                let up = gpui_kit::point(gpui_kit::px(0.), gpui_kit::px(-2000.));
+                drag(cx, window, &view, 2, false, up);
+                let moved = stands(cx, &view);
+                let names: Vec<&str> = moved.iter().map(|s| s.0.as_str()).collect();
+                assert_eq!(names, ["c", "a", "b"]);
+                assert_eq!(moved[0].3, 0, "c on top");
+                assert!(moved[1].3 > 0 && moved[1].3 == moved[2].3, "{moved:?}");
+                let text = cx.read(|cx| {
+                    let this = view.read(cx);
+                    assert!(this.is_dirty(cx), "the layout is an unsaved edit");
+                    this.source_editor().unwrap().read(cx).value().to_string()
+                });
+                let c = text.find("plot \"c\"").unwrap();
+                assert!(c < text.find("plot \"a\"").unwrap(), "{text}");
+                assert!(text.starts_with("query \"q\""), "{text}");
+                assert!(
+                    text.contains("# The notes go last.\nplot \"c\""),
+                    "the comment travels with its plot: {text}"
+                );
+                assert!(text.contains("width = 6 left = 6 height = 10 }"), "{text}");
+                assert!(std::fs::read_to_string(&spec).unwrap() == GRID_SPEC);
+
+                // Saved, the spec says the layout itself: nothing moves.
+                cx.update(|cx| view.update(cx, |this, cx| this.save(cx)))
+                    .unwrap();
+                settled(cx, &view);
+                frame(cx, window);
+                cx.read(|cx| assert!(view.read(cx).layout_edit.is_none()));
+                assert_eq!(stands(cx, &view), moved);
+
+                // Widened by three columns from its corner, a pushes b, which
+                // it now overlaps, down under it.
+                let column = cx
+                    .read(|cx| view.read(cx).grid_bounds.get().unwrap().size.width.as_f32() / 12.);
+                let wider = gpui_kit::point(gpui_kit::px(column * 3.), gpui_kit::px(0.));
+                let a_ix = cx.read(|cx| {
+                    view.read(cx)
+                        .plots
+                        .iter()
+                        .position(|p| p.name == "a")
+                        .unwrap()
+                });
+                drag(cx, window, &view, a_ix, true, wider);
+                let resized = stands(cx, &view);
+                let a = resized.iter().find(|s| s.0 == "a").unwrap().clone();
+                let b = resized.iter().find(|s| s.0 == "b").unwrap().clone();
+                assert_eq!((a.1, a.2), (0, 9));
+                assert_eq!((b.1, b.3), (6, a.3 + a.4), "{resized:?}");
                 let _ = std::fs::remove_dir_all(&dir);
             });
         }

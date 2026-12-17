@@ -15,7 +15,7 @@ use super::model;
 /// Every attribute a plot block may hold, in the order completion offers
 /// them: the common ones first, a map's, a card's, a text panel's and a
 /// timeline's own after.
-pub(crate) const PLOT_ATTRS: [&str; 23] = [
+pub(crate) const PLOT_ATTRS: [&str; 25] = [
     "type",
     "query",
     "x",
@@ -24,6 +24,8 @@ pub(crate) const PLOT_ATTRS: [&str; 23] = [
     "title",
     "description",
     "width",
+    "left",
+    "height",
     "lat",
     "lng",
     "color",
