@@ -272,6 +272,8 @@ pub struct ColumnOverviewPanel {
     /// dropped rather than shown.
     request: u64,
     scroll: UniformListScrollHandle,
+    /// The column asked for while its result's columns were still being read.
+    wanted: Option<usize>,
 }
 
 impl ColumnOverviewPanel {
@@ -280,6 +282,7 @@ impl ColumnOverviewPanel {
             state: State::Idle,
             request: 0,
             scroll: UniformListScrollHandle::new(),
+            wanted: None,
         }
     }
 
@@ -293,6 +296,7 @@ impl ColumnOverviewPanel {
         self.cancel_all();
         self.request += 1;
         self.state = State::Idle;
+        self.wanted = None;
         cx.notify();
     }
 
@@ -371,11 +375,69 @@ impl ColumnOverviewPanel {
                     Err(error) if error.is::<Cancelled>() => State::Idle,
                     Err(error) => State::Failed(error.to_string().into()),
                 };
+                if let Some(ix) = this.wanted.take() {
+                    this.select(ix, cx);
+                }
                 cx.notify();
             })
             .ok();
         })
         .detach();
+    }
+
+    /// The selected column's details on their own, to stand beside the rows.
+    fn render_beside(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let muted = cx.theme().muted_foreground;
+        let note = |text: SharedString, busy: bool| {
+            h_flex()
+                .p_3()
+                .gap_1()
+                .text_xs()
+                .text_color(muted)
+                .when(busy, |this| {
+                    this.child(Icon::new(IconName::LoaderCircle).xsmall())
+                })
+                .child(text)
+        };
+        let content = match &self.state {
+            State::Ready(lazy) if lazy.stale => div()
+                .p_3()
+                .child(Alert::warning("beside-stale", tr("results.overview.stale")).small()),
+            State::Ready(lazy) => match lazy.selected {
+                Some(ix) if ix < lazy.shell.columns.len() => {
+                    return self.render_detail(lazy, ix, cx);
+                }
+                _ => note(tr("results.beside.pick").into(), false),
+            },
+            State::Loading(_) => note(tr("results.overview.running").into(), true),
+            State::Idle => note(tr("results.beside.pick").into(), false),
+            State::Failed(message) => div().p_3().child(
+                Alert::error("beside-error", message.clone())
+                    .title(tr("results.overview.column_failed"))
+                    .small(),
+            ),
+        };
+        div()
+            .id("overview-beside")
+            .w(px(DETAIL_WIDTH))
+            .flex_none()
+            .h_full()
+            .overflow_y_scroll()
+            .border_l_1()
+            .border_color(cx.theme().border)
+            .child(content)
+            .into_any_element()
+    }
+
+    /// The column whose details show.
+    #[cfg(test)]
+    pub(crate) fn selected(&self) -> Option<(String, bool)> {
+        let State::Ready(lazy) = &self.state else {
+            return None;
+        };
+        let ix = lazy.selected?;
+        let ready = matches!(lazy.plan.slots[ix], Slot::Ready(_));
+        Some((lazy.shell.columns[ix].0.clone(), ready))
     }
 
     /// Write a first model beside the file the result reads, show it in the
@@ -438,10 +500,17 @@ impl ColumnOverviewPanel {
         }
     }
 
-    fn select(&mut self, ix: usize, cx: &mut Context<Self>) {
+    /// Show column `ix`'s details, once the columns are read if they are not
+    /// yet: a click in the table does not wait for them.
+    pub fn select(&mut self, ix: usize, cx: &mut Context<Self>) {
         let State::Ready(lazy) = &mut self.state else {
+            self.wanted = Some(ix);
+            cx.notify();
             return;
         };
+        if ix >= lazy.shell.columns.len() {
+            return;
+        }
         lazy.selected = Some(ix);
         if !lazy.stale {
             if matches!(lazy.plan.slots.get(ix), Some(Slot::Failed(_))) {
@@ -955,6 +1024,30 @@ impl ColumnOverviewPanel {
             .child(heading)
             .child(body)
             .into_any_element()
+    }
+}
+
+/// The overview's details of one column, beside the results table: the same
+/// panel and the same statistics as the Overview tab, seen next to the rows.
+pub struct ColumnBeside {
+    overview: Entity<ColumnOverviewPanel>,
+    _observed: Subscription,
+}
+
+impl ColumnBeside {
+    pub fn new(overview: Entity<ColumnOverviewPanel>, cx: &mut Context<Self>) -> Self {
+        let observed = cx.observe(&overview, |_, _, cx| cx.notify());
+        Self {
+            overview,
+            _observed: observed,
+        }
+    }
+}
+
+impl Render for ColumnBeside {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.overview
+            .update(cx, |overview, cx| overview.render_beside(cx))
     }
 }
 

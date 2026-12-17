@@ -28,6 +28,7 @@ use gpui_kit::component::input::{
 use gpui_kit::component::menu::{DropdownMenu, PopupMenu, PopupMenuItem};
 use gpui_kit::component::notification::Notification;
 use gpui_kit::component::text::TextView;
+use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{
     h_flex, v_flex, ActiveTheme, Disableable, Icon, IconName, Sizable, WindowExt,
 };
@@ -37,7 +38,7 @@ use gpui_kit::*;
 use gpui_kit::assets::IconName as AssetIcon;
 
 use crate::i18n::{tr, trf};
-use crate::workspace::notebook::run::{Holds, Reason};
+use crate::workspace::notebook::run::{Holds, Needs, Reason};
 use crate::workspace::notebook::{cache, run, Cell, CellKind, Document};
 use crate::workspace::spec::prepare::PreparedPlot;
 use crate::workspace::spec::view::{Dashboard, DashboardEvent};
@@ -77,11 +78,15 @@ gpui_kit::actions!(
 /// row sizes on its id.
 static NEXT_DASHBOARD_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1 << 40);
 
+/// How long typing rests before the cells are checked against the edit.
+const RECHECK_AFTER: std::time::Duration = std::time::Duration::from_millis(400);
+
 /// A SQL cell's last run, from the run record: shown above its result until
-/// it runs in this window.
+/// it runs in this window, and again once that run no longer holds.
 struct LastRunView {
     holds: Holds,
     since: Vec<Reason>,
+    needs: Needs,
     /// `2026-12-10 14:03`.
     ran_at: String,
     failed: bool,
@@ -92,10 +97,20 @@ struct LastRunView {
     text: String,
 }
 
+impl LastRunView {
+    /// The cell says something else now than when this was worked out.
+    fn edited(&self, cell: &NotebookCell, cx: &App) -> bool {
+        cell.editor.read(cx).value() != self.text
+    }
+}
+
 /// What a run leaves to write once its result is on screen: the record's
 /// entry and the result to cache.
 struct RunToKeep {
-    notebook: PathBuf,
+    /// `None` for an untitled notebook, whose record stays in memory.
+    notebook: Option<PathBuf>,
+    /// That record, before this run.
+    unsaved: Option<serde_json::Value>,
     doc: Document,
     run: run::CellRun,
     sql: String,
@@ -104,16 +119,25 @@ struct RunToKeep {
 
 impl RunToKeep {
     /// Write the record, then cache the result. Neither may fail the run, or
-    /// pass unnoticed.
-    fn write(self) {
-        if let Err(error) = run::save(&self.notebook, &self.doc, vec![self.run]) {
+    /// pass unnoticed. An untitled notebook has nowhere to write either: its
+    /// record comes back with this run in it.
+    fn write(self) -> Option<serde_json::Value> {
+        let Some(notebook) = &self.notebook else {
+            return Some(run::merged(
+                self.unsaved.as_ref(),
+                &self.doc,
+                vec![self.run],
+            ));
+        };
+        if let Err(error) = run::save(notebook, &self.doc, vec![self.run]) {
             tracing::warn!("Run record not written: {error}");
         }
         if let Some(rows) = &self.rows {
-            if let Err(error) = cache::store(&self.notebook, &self.sql, rows) {
+            if let Err(error) = cache::store(notebook, &self.sql, rows) {
                 tracing::debug!("Result not cached: {error}");
             }
         }
+        None
     }
 }
 
@@ -208,7 +232,11 @@ pub struct Notebook {
     load_error: Option<String>,
     /// Each SQL cell's last run from the record, by cell id.
     last_runs: HashMap<u64, LastRunView>,
+    /// The run record of an untitled notebook, until it is saved.
+    unsaved_record: Option<serde_json::Value>,
     _last_runs_task: Option<Task<()>>,
+    /// Checking the last runs again, after a run or a pause in typing.
+    _recheck_task: Option<Task<()>>,
     _worker: Option<Task<()>>,
 }
 
@@ -238,7 +266,9 @@ impl Notebook {
             focus_handle: cx.focus_handle(),
             load_error: None,
             last_runs: HashMap::new(),
+            unsaved_record: None,
             _last_runs_task: None,
+            _recheck_task: None,
             _worker: None,
         };
         let doc = match &path {
@@ -271,37 +301,27 @@ impl Notebook {
             cell.editing = false;
         }
         this.selected = this.cells.first().map(|cell| cell.id);
-        this.load_last_runs(true, window, cx);
+        this.load_last_runs(window, cx);
         this
     }
 
-    /// Read the run record again and work out whether each cell's last run
-    /// holds; with `results`, also show each SQL cell that has no result yet
-    /// its cached one. In the background: fingerprints read files.
-    fn load_last_runs(&mut self, results: bool, window: &mut Window, cx: &mut Context<Self>) {
+    /// Work out whether each cell's last run holds, and show each SQL cell
+    /// its cached result. In the background: fingerprints read files.
+    fn load_last_runs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(path) = self.path.clone() else {
             return;
         };
-        let doc = self.document(cx);
-        let ids: Vec<u64> = self.cells.iter().map(|cell| cell.id).collect();
         let wanted: Vec<(u64, String)> = self
             .cells
             .iter()
-            .filter(|cell| results && cell.kind == CellKind::Sql && cell.results.is_none())
+            .filter(|cell| cell.kind == CellKind::Sql && cell.results.is_none())
             .map(|cell| (cell.id, cell.editor.read(cx).value().to_string()))
             .filter(|(_, sql)| !sql.trim().is_empty())
             .collect();
+        let check = self.check(cx);
         self._last_runs_task = Some(cx.spawn_in(window, async move |this, cx| {
-            let notebook = path.clone();
-            let views = smol::unblock(move || last_run_views(&notebook, &doc)).await;
-            let shown = this.update(cx, |this, cx| {
-                this.last_runs = ids
-                    .into_iter()
-                    .zip(views)
-                    .filter_map(|(id, view)| Some((id, view?)))
-                    .collect();
-                cx.notify();
-            });
+            let views = smol::unblock(move || check.views()).await;
+            let shown = this.update(cx, |this, cx| this.show_last_runs(views, cx));
             if shown.is_err() {
                 return;
             }
@@ -360,6 +380,63 @@ impl Notebook {
         cell.result_version += 1;
         self.plots_dirty = true;
         cx.notify();
+    }
+
+    /// What it takes to say whether the cells' last runs hold as they stand.
+    fn check(&self, cx: &App) -> Check {
+        Check {
+            path: self.path.clone(),
+            unsaved: self.unsaved_record.clone(),
+            doc: self.document(cx),
+            ids: self.cells.iter().map(|cell| cell.id).collect(),
+            ran_here: self
+                .cells
+                .iter()
+                .map(|cell| cell.run_number.is_some())
+                .collect(),
+        }
+    }
+
+    fn show_last_runs(&mut self, views: HashMap<u64, LastRunView>, cx: &mut Context<Self>) {
+        self.last_runs = views;
+        cx.notify();
+    }
+
+    /// Check the last runs again once `after` passes with nothing else
+    /// asking: an edit reaches the cells below it, not only its own.
+    fn recheck(&mut self, after: std::time::Duration, cx: &mut Context<Self>) {
+        self._recheck_task = Some(cx.spawn(async move |this, cx| {
+            if !after.is_zero() {
+                cx.background_executor().timer(after).await;
+            }
+            let Ok(check) = this.update(cx, |this, cx| this.check(cx)) else {
+                return;
+            };
+            let views = smol::unblock(move || check.views()).await;
+            this.update(cx, |this, cx| this.show_last_runs(views, cx))
+                .ok();
+        }));
+    }
+
+    /// The SQL cells to run for every result shown to hold again.
+    fn stale_cells(&self) -> Vec<u64> {
+        let runs: Vec<_> = self
+            .cells
+            .iter()
+            .map(|cell| {
+                let view = self.last_runs.get(&cell.id)?;
+                Some((view.holds, &view.needs))
+            })
+            .collect();
+        run::to_rerun(&runs, |ix| self.cells[ix].run_number.is_some())
+            .into_iter()
+            .map(|ix| self.cells[ix].id)
+            .collect()
+    }
+
+    /// How many cells [`Self::run_stale`] would run.
+    pub fn stale_count(&self) -> usize {
+        self.stale_cells().len()
     }
 
     pub fn is_running(&self) -> bool {
@@ -468,6 +545,9 @@ impl Notebook {
                         this.dirty = true;
                         if kind == CellKind::Plot {
                             this.plots_dirty = true;
+                        }
+                        if kind == CellKind::Sql && !this.last_runs.is_empty() {
+                            this.recheck(RECHECK_AFTER, cx);
                         }
                         cx.notify();
                     }
@@ -911,6 +991,7 @@ impl Notebook {
         self.cells.remove(ix);
         self.dirty = true;
         self.plots_dirty = true;
+        self.recheck(RECHECK_AFTER, cx);
         // The cell that took its place is selected; a SQL one takes the
         // cursor, a Markdown one stays rendered.
         let next = &self.cells[ix.min(self.cells.len() - 1)];
@@ -934,6 +1015,7 @@ impl Notebook {
             self.cells.swap(ix, to);
             self.dirty = true;
             self.plots_dirty = true;
+            self.recheck(RECHECK_AFTER, cx);
             cx.notify();
         }
     }
@@ -1008,13 +1090,27 @@ impl Notebook {
         if self.is_running() {
             return;
         }
-        self.stop_on_failure = true;
         let ids: Vec<u64> = self
             .cells
             .iter()
             .filter(|cell| cell.kind == CellKind::Sql)
             .map(|cell| cell.id)
             .collect();
+        self.run_in_order(ids, window, cx);
+    }
+
+    /// Run the cells whose results no longer hold, and what they need, top
+    /// to bottom, stopping at the first that fails.
+    pub fn run_stale(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let ids = self.stale_cells();
+        if self.is_running() || ids.is_empty() {
+            return;
+        }
+        self.run_in_order(ids, window, cx);
+    }
+
+    fn run_in_order(&mut self, ids: Vec<u64>, window: &mut Window, cx: &mut Context<Self>) {
+        self.stop_on_failure = true;
         for id in ids {
             self.enqueue(id, cx);
         }
@@ -1083,25 +1179,24 @@ impl Notebook {
                 return;
             };
             let run_sql = sql.clone();
-            // An untitled notebook has nowhere to keep a record.
             let (executed, kept) = smol::unblock(move || {
                 let executed =
                     crate::workspace::ui::run::execute_searching(folder.as_deref(), &run_sql);
-                let kept = notebook.map(|notebook| {
-                    let entry = run::window_run(
-                        &run_sql,
-                        &executed.script,
-                        run::base_of(&notebook),
-                        database.as_deref(),
-                    );
-                    let rows = match executed.primary() {
-                        Some((_, Ok(crate::compute::query::QueryOutcome::Rows(result)))) => {
-                            Some(result.clone())
-                        }
-                        _ => None,
-                    };
-                    (notebook, entry, rows)
-                });
+                let entry = run::window_run(
+                    &run_sql,
+                    &executed.script,
+                    notebook.as_deref().map_or(Path::new(""), run::base_of),
+                    database.as_deref(),
+                );
+                let rows = match executed.primary() {
+                    Some((_, Ok(crate::compute::query::QueryOutcome::Rows(result))))
+                        if notebook.is_some() =>
+                    {
+                        Some(result.clone())
+                    }
+                    _ => None,
+                };
+                let kept = (notebook, entry, rows);
                 (executed, kept)
             })
             .await;
@@ -1113,9 +1208,13 @@ impl Notebook {
                 Ok(Some(keep)) => {
                     // One at a time, in the worker: two writes of the record
                     // must not interleave.
-                    smol::unblock(move || keep.write()).await;
-                    let refreshed = this.update_in(cx, |this, window, cx| {
-                        this.load_last_runs(false, window, cx)
+                    let unsaved = smol::unblock(move || keep.write()).await;
+                    let refreshed = this.update(cx, |this, cx| {
+                        if unsaved.is_some() {
+                            this.unsaved_record = unsaved;
+                            this.settle_record();
+                        }
+                        this.recheck(std::time::Duration::ZERO, cx)
                     });
                     if refreshed.is_err() {
                         return;
@@ -1168,11 +1267,11 @@ impl Notebook {
         id: u64,
         sql: String,
         executed: crate::workspace::ui::run::Executed,
-        kept: Option<(
-            PathBuf,
+        kept: (
+            Option<PathBuf>,
             run::CellRun,
             Option<crate::compute::query::QueryResult>,
-        )>,
+        ),
         state: &Entity<AppState>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -1225,10 +1324,14 @@ impl Notebook {
             }
         }
         cx.notify();
-        let (notebook, mut run, rows) = kept?;
+        // What it said was of the run before; the new one is checked once it
+        // is on record.
+        self.last_runs.remove(&id);
+        let (notebook, mut run, rows) = kept;
         run.index = ix + 1;
         run.entry["index"] = serde_json::json!(ix + 1);
         Some(RunToKeep {
+            unsaved: self.unsaved_record.clone(),
             notebook,
             doc: self.document(cx),
             run,
@@ -1287,6 +1390,7 @@ impl Notebook {
             Ok(()) => {
                 self.dirty = false;
                 self.path = Some(path);
+                self.settle_record();
                 cx.notify();
                 true
             }
@@ -1299,6 +1403,19 @@ impl Notebook {
                     cx,
                 );
                 false
+            }
+        }
+    }
+
+    /// Put the record kept while the notebook was untitled beside its file,
+    /// once it has one.
+    fn settle_record(&mut self) {
+        let Some(path) = &self.path else {
+            return;
+        };
+        if let Some(record) = self.unsaved_record.take() {
+            if let Err(error) = run::write(path, &record) {
+                tracing::warn!("Run record not written: {error}");
             }
         }
     }
@@ -1523,10 +1640,14 @@ impl Notebook {
                 })
         };
         // Until the cell runs here, what its last run was and whether it
-        // still holds.
-        let last_run = (cell.kind == CellKind::Sql && cell.run_number.is_none())
-            .then(|| self.last_runs.get(&id))
-            .flatten()
+        // still holds; after that, only when it no longer does.
+        let last_run = self
+            .last_runs
+            .get(&id)
+            .filter(|_| cell.kind == CellKind::Sql && cell.run == RunState::Idle)
+            .filter(|view| {
+                cell.run_number.is_none() || view.holds == Holds::Changed || view.edited(cell, cx)
+            })
             .map(|view| render_last_run(view, cell, cx));
         let body = match cell.kind {
             CellKind::Sql => v_flex()
@@ -1931,14 +2052,44 @@ impl Render for Notebook {
     }
 }
 
-/// Where Save asks to put an untitled notebook first: the documents folder.
-/// Each cell's last run in the notebook at `notebook`'s record, as `doc`
-/// stands, for the cells to show.
-fn last_run_views(notebook: &Path, doc: &Document) -> Vec<Option<LastRunView>> {
-    let Some(record) = run::load(notebook) else {
-        return doc.cells.iter().map(|_| None).collect();
-    };
-    run::last_runs(doc, &record, run::base_of(notebook))
+/// The cells as they stand, to be checked against their last runs off the
+/// window's thread.
+struct Check {
+    path: Option<PathBuf>,
+    unsaved: Option<serde_json::Value>,
+    doc: Document,
+    ids: Vec<u64>,
+    ran_here: Vec<bool>,
+}
+
+impl Check {
+    /// Each cell's last run on record, by cell id.
+    fn views(self) -> HashMap<u64, LastRunView> {
+        let record = match &self.path {
+            Some(path) => run::load(path),
+            None => self.unsaved,
+        };
+        let Some(record) = record else {
+            return HashMap::new();
+        };
+        let base = self.path.as_deref().map_or(Path::new(""), run::base_of);
+        let views = last_run_views(&self.doc, &record, base, &self.ran_here);
+        self.ids
+            .into_iter()
+            .zip(views)
+            .filter_map(|(id, view)| Some((id, view?)))
+            .collect()
+    }
+}
+
+/// Each cell's last run in `record`, as `doc` stands, for the cells to show.
+fn last_run_views(
+    doc: &Document,
+    record: &serde_json::Value,
+    base: &Path,
+    ran_here: &[bool],
+) -> Vec<Option<LastRunView>> {
+    run::last_runs(doc, record, base, |ix| ran_here[ix])
         .into_iter()
         .zip(&doc.cells)
         .map(|(last, cell)| {
@@ -1953,6 +2104,7 @@ fn last_run_views(notebook: &Path, doc: &Document) -> Vec<Option<LastRunView>> {
             Some(LastRunView {
                 holds: last.holds,
                 since: last.since,
+                needs: last.needs,
                 ran_at: entry["ran_at"]
                     .as_str()
                     .unwrap_or_default()
@@ -1968,11 +2120,11 @@ fn last_run_views(notebook: &Path, doc: &Document) -> Vec<Option<LastRunView>> {
         .collect()
 }
 
-/// A cell's last run in a line: when, what it returned, whether it still
-/// holds and, when not, why.
+/// A cell's last run in a few words: what left it behind, or when it was.
+/// The tooltip has the rest: when, what it returned, and every reason.
 fn render_last_run(view: &LastRunView, cell: &NotebookCell, cx: &App) -> AnyElement {
     let theme = cx.theme();
-    let edited = cell.editor.read(cx).value() != view.text;
+    let edited = view.edited(cell, cx);
     let (holds, since): (Holds, Vec<String>) = if edited {
         (
             Holds::Changed,
@@ -1995,21 +2147,35 @@ fn render_last_run(view: &LastRunView, cell: &NotebookCell, cx: &App) -> AnyElem
         Holds::Changed => (tr("notebook.last_run.changed"), theme.warning),
         Holds::Unchecked => (tr("notebook.last_run.unchecked"), theme.muted_foreground),
     };
-    let mut line = format!(
-        "{} · {outcome} · {word}",
-        trf("notebook.last_run", &[&view.ran_at])
-    );
-    if let Some(first) = since.first() {
-        line.push_str(&format!(": {first}"));
-        if since.len() > 1 {
-            line.push_str(&format!(" (+{})", since.len() - 1));
-        }
-    }
+    let ran = trf("notebook.last_run", &[&view.ran_at]);
+    let line = if holds == Holds::Changed {
+        let brief = match view.since.first() {
+            Some(reason) if !edited => reason.brief(),
+            _ => tr("notebook.stale.edited").to_string(),
+        };
+        trf("notebook.stale", &[&brief])
+    } else if view.failed {
+        format!("{ran} · {outcome}")
+    } else {
+        format!("{ran} · {word}")
+    };
+    let mut full = vec![format!("{ran} · {outcome} · {word}")];
+    full.extend(since);
+    let full = SharedString::from(full.join("\n"));
     v_flex()
         .px_1()
         .gap_0p5()
         .text_xs()
-        .child(div().text_color(color).child(line))
+        .child(
+            h_flex().child(
+                div()
+                    .id(("last-run", cell.id))
+                    .aria_label(full.clone())
+                    .tooltip(move |window, cx| Tooltip::new(full.clone()).build(window, cx))
+                    .text_color(color)
+                    .child(line),
+            ),
+        )
         .when(cell.cached, |this| {
             this.child(
                 div()
@@ -2020,6 +2186,7 @@ fn render_last_run(view: &LastRunView, cell: &NotebookCell, cx: &App) -> AnyElem
         .into_any_element()
 }
 
+/// Where Save asks to put an untitled notebook first: the documents folder.
 fn start_directory() -> PathBuf {
     directories::UserDirs::new()
         .map(|dirs| {
@@ -2243,6 +2410,118 @@ mod tests {
             assert_eq!(view.holds, Holds::Changed);
             assert_eq!(view.since[0].english(), "o.csv has changed since");
         });
+    }
+
+    /// A cell edited and run again leaves the one reading its table out of
+    /// date, which says so though it ran in this window; running what is out
+    /// of date sets it right. With a file and without one.
+    #[gpui_kit::test]
+    fn a_result_left_behind_says_so_and_runs_again(cx: &mut TestAppContext) {
+        use gpui_kit::component::{Theme, ThemeMode};
+
+        cx.executor().allow_parking();
+        let _guard = crate::compute::db::connection_guard();
+        crate::compute::db::open_memory().unwrap();
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::workspace::ui::init(cx);
+            Theme::change(ThemeMode::Light, None, cx);
+        });
+        let dir: PathBuf =
+            std::env::temp_dir().join(format!("ducklocal_nb_stale_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let text = "-- %%\nCREATE OR REPLACE TABLE stale_t AS SELECT 1 AS n\n\n\
+            -- %%\nSELECT n FROM stale_t\n";
+
+        for untitled in [false, true] {
+            let path = dir.join(format!("n_{untitled}.sql"));
+            std::fs::write(&path, text).unwrap();
+            let (window, notebook) = open(cx, &path);
+            if untitled {
+                cx.update(|cx| notebook.update(cx, |notebook, _| notebook.path = None));
+            }
+            let shown = |cx: &gpui_kit::App| {
+                let cell = &notebook.read(cx).cells[1];
+                let rows = cell.results.as_ref()?.read(cx).primary_rows()?;
+                Some(rows.rows[0][0].clone())
+            };
+            let settled = |notebook: &super::Notebook, ran: u64| {
+                !notebook.is_running()
+                    && notebook.run_counter == ran
+                    && notebook.last_runs.len() == 2
+            };
+            cx.update_window(window, |_, window, cx| {
+                notebook.update(cx, |notebook, cx| notebook.run_all(window, cx))
+            })
+            .unwrap();
+            wait_for(cx, "the first run", |cx| settled(notebook.read(cx), 2));
+            cx.update(|cx| {
+                assert_eq!(shown(cx).as_deref(), Some("1"));
+                assert_eq!(notebook.read(cx).stale_count(), 0);
+            });
+
+            // The edit alone reaches the cell below, before anything runs.
+            let editor = cx.update(|cx| notebook.read(cx).cells[0].editor.clone());
+            cx.update_window(window, |_, window, cx| {
+                editor.update(cx, |editor, cx| {
+                    let at = editor.value().find("1 AS n").unwrap();
+                    editor.set_selected_range(at..at + 1, cx);
+                    editor.replace("7", window, cx);
+                })
+            })
+            .unwrap();
+            cx.executor().advance_clock(super::RECHECK_AFTER * 2);
+            wait_for(cx, "the edit to be noticed", |cx| {
+                notebook.read(cx).stale_count() == 2
+            });
+
+            cx.update_window(window, |_, window, cx| {
+                let first = notebook.read(cx).cells[0].id;
+                notebook.update(cx, |notebook, cx| notebook.run_cell(first, window, cx))
+            })
+            .unwrap();
+            wait_for(cx, "the first cell's run", |cx| {
+                settled(notebook.read(cx), 3)
+            });
+            cx.update(|cx| {
+                assert_eq!(shown(cx).as_deref(), Some("1"), "still the old result");
+                let notebook = notebook.read(cx);
+                assert_eq!(
+                    notebook.last_runs[&notebook.cells[0].id].holds,
+                    Holds::Unchanged
+                );
+                let view = &notebook.last_runs[&notebook.cells[1].id];
+                assert_eq!(view.holds, Holds::Changed);
+                assert!(view.since[0].english().contains("has run again since"));
+                assert_eq!(notebook.stale_count(), 1);
+            });
+
+            cx.update_window(window, |_, window, cx| {
+                notebook.update(cx, |notebook, cx| notebook.run_stale(window, cx))
+            })
+            .unwrap();
+            wait_for(cx, "the second cell's run", |cx| {
+                settled(notebook.read(cx), 4)
+            });
+            cx.update(|cx| {
+                assert_eq!(shown(cx).as_deref(), Some("7"));
+                assert_eq!(notebook.read(cx).stale_count(), 0);
+            });
+            let record = crate::workspace::notebook::run::record_path(&path);
+            assert_eq!(record.exists(), !untitled);
+            if untitled {
+                // Saved, it takes its record along.
+                cx.update_window(window, |_, window, cx| {
+                    notebook.update(cx, |notebook, cx| {
+                        assert!(notebook.write_to(path.clone(), window, cx))
+                    })
+                })
+                .unwrap();
+                assert!(record.exists());
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Exported after a run, the notebook carries its cells and what they

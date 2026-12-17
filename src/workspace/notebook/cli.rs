@@ -202,7 +202,7 @@ fn cells(args: &[OsString]) -> Result<String, CliError> {
     let record = super::run::load(&file);
     let last_runs = record
         .as_ref()
-        .map(|record| super::run::last_runs(&doc, record, super::run::base_of(&file)));
+        .map(|record| super::run::last_runs(&doc, record, super::run::base_of(&file), |_| false));
     let cells: Vec<Value> = doc
         .cells
         .iter()

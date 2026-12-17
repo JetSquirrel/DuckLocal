@@ -66,11 +66,12 @@ ducklocal examples/orders_dashboard/dashboard.dash
 ### ⌨️ SQL editor
 - Syntax highlighting that reads SQL the way DuckDB does: double-quoted names are names, not strings, and FROM-first queries are coloured too
 - Autocompletion and formatting
-- Multiple tabs; run with `Cmd+Enter` / `Ctrl+Enter`
+- Multiple tabs; `Cmd+Enter` / `Ctrl+Enter` runs the statement the cursor is in, and adding `Shift` runs them all
 - Errors underline the spot DuckDB points at, with a tip for common slips such as a string written in double quotes
 - `EXPLAIN` draws the query plan as a tree, and a profiler (`EXPLAIN ANALYZE`) that shows where time goes
 - Notebooks: a `.sql` file of SQL, Markdown, plot and dash cells (`-- %%` markers): each SQL cell with its own results, plot cells that chart them, and dash cells that hold a whole `.dash` dashboard with click-to-filter. Jupyter's keys work too: Esc, then <kbd>A</kbd> or <kbd>B</kbd> adds a cell
 - Export a notebook as HTML, a report without the SQL, a Jupyter notebook or Markdown. A saved one reopens with its last results, and says whether they still hold
+- Edit or rerun a cell and the results below that read its table are marked out of date; one button runs just those
 - Amazon Athena (experimental): connect a workgroup and run a query tab there. AWS bills the run
 
 </td>
@@ -79,7 +80,8 @@ ducklocal examples/orders_dashboard/dashboard.dash
 ### 🔍 Data exploration
 - One sidebar for your data and your work (dashboards, notebooks, semantic models): browse tables and columns, generate a `SELECT`, change column types
 - Results grid with filtering, copying, CSV/Parquet export and built-in charts
-- An Overview tab with per-column statistics: nulls, distinct values, range and distribution
+- Select cells as in a spreadsheet, by dragging, Shift-clicking or the row numbers, and copy them to paste into one
+- An Overview tab with per-column statistics: nulls, distinct values, range and distribution. Column stats shows them beside the table for the column you click
 - Query history
 
 </td>
@@ -129,7 +131,8 @@ ducklocal examples/orders_dashboard/dashboard.dash
 
 | Action | macOS | Windows and Linux |
 | --- | --- | --- |
-| Run the query, or the selection | <kbd>⌘</kbd> <kbd>↵</kbd> | <kbd>Ctrl</kbd> <kbd>Enter</kbd> |
+| Run the statement the cursor is in, or the selection | <kbd>⌘</kbd> <kbd>↵</kbd> | <kbd>Ctrl</kbd> <kbd>Enter</kbd> |
+| Run every statement, or every cell of a notebook | <kbd>⇧</kbd> <kbd>⌘</kbd> <kbd>↵</kbd> | <kbd>Ctrl</kbd> <kbd>Shift</kbd> <kbd>Enter</kbd> |
 | Take the selected completion | <kbd>Tab</kbd> or <kbd>↵</kbd> | <kbd>Tab</kbd> or <kbd>Enter</kbd> |
 | Show completions at the cursor | <kbd>⌃</kbd> <kbd>Space</kbd> | <kbd>Ctrl</kbd> <kbd>Space</kbd> |
 | Stop the running query | <kbd>⌘</kbd> <kbd>.</kbd> | <kbd>Ctrl</kbd> <kbd>.</kbd> |

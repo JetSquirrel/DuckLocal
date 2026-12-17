@@ -2053,6 +2053,7 @@ impl Dashboard {
                     .child(
                         DataTable::new(&table)
                             .small()
+                            .bordered(false)
                             .stripe(overflows)
                             .scrollbar_visible(true, false),
                     )

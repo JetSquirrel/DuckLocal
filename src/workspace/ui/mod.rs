@@ -1,6 +1,7 @@
 //! UI layer: title bar, sidebar, workspace, results, chart, status bar.
 
 pub mod agent_avatar;
+pub mod cell_range;
 pub mod chart;
 pub mod column_overview;
 pub mod completion;
@@ -53,6 +54,7 @@ gpui_kit::actions!(
     ducklocal,
     [
         RunQuery,
+        RunAll,
         StopQuery,
         SaveSpec,
         SaveDatabase,
@@ -92,6 +94,7 @@ pub const WORKSPACE_KEY_CONTEXT: &str = "DuckLocal";
 // `secondary` is ⌘ on macOS and Ctrl on Windows and Linux. `cmd` would be
 // the Windows key there, which left every shortcut unreachable.
 pub const RUN_QUERY_KEYSTROKE: &str = "secondary-enter";
+const RUN_ALL_KEYSTROKE: &str = "secondary-shift-enter";
 pub const SAVE_SPEC_KEYSTROKE: &str = "secondary-s";
 const SAVE_DATABASE_KEYSTROKE: &str = "secondary-shift-s";
 pub const TOGGLE_SIDEBAR_KEYSTROKE: &str = "secondary-b";
@@ -113,6 +116,7 @@ pub fn init(cx: &mut App) {
             Some(WORKSPACE_KEY_CONTEXT),
             cx,
         ),
+        bind(RUN_ALL_KEYSTROKE, RunAll, Some(WORKSPACE_KEY_CONTEXT), cx),
         bind(
             SAVE_SPEC_KEYSTROKE,
             SaveSpec,
@@ -156,6 +160,7 @@ pub fn init(cx: &mut App) {
     ];
     cx.bind_keys(bindings);
     cx.bind_keys(editor_keys::bindings(cx));
+    cx.bind_keys(results::bindings(cx));
     let tabs: Vec<_> = (1..=9)
         .map(|n| {
             let index = if n == 9 { usize::MAX } else { n - 1 };
@@ -313,6 +318,7 @@ pub fn set_menus(cx: &mut App) {
             "menu.query",
             vec![
                 MenuItem::action(tr("workspace.run"), RunQuery),
+                MenuItem::action(tr("workspace.run_all"), RunAll),
                 MenuItem::action(tr("workspace.stop"), StopQuery),
             ],
         ),

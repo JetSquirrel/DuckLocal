@@ -16,7 +16,10 @@
 //! whose sources cannot be looked at — a statement the parser cannot read, a
 //! remote file, a table function that may read anything — is **unchecked**,
 //! never unchanged. A cell reading a table an earlier cell made inherits that
-//! cell's verdict, so a changed file upstream reaches every cell downstream.
+//! cell's verdict, so a changed file upstream reaches every cell downstream;
+//! and it has changed when that cell ran again after it did, however well the
+//! later run holds: what it read is no longer what is there. Runs are told
+//! apart by a number the record gives each, not by the clock.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -50,6 +53,9 @@ pub(crate) struct Reading {
     sources: Vec<Value>,
     tables: Vec<String>,
     creates: Vec<String>,
+    /// Tables an `INSERT` added to that this cell had not made: what they
+    /// held before is part of what the cell leaves.
+    fills: Vec<String>,
     /// Every statement could be read for what it touches.
     known: bool,
     /// A statement may hold a credential, so it was not read.
@@ -100,6 +106,9 @@ impl Reading {
         }
         if let Some(made) = found.creates {
             if !self.made_here(&made) {
+                if found.fills {
+                    self.fills.push(made.clone());
+                }
                 self.creates.push(made);
             }
         }
@@ -191,6 +200,7 @@ pub(crate) fn cell_run(
         "sources": reading.sources,
         "tables": reading.tables,
         "creates": reading.creates,
+        "fills": reading.fills,
         "sources_known": reading.known,
         "withheld": reading.withheld,
         "reads_anything": reading.reads_anything,
@@ -322,13 +332,34 @@ pub(crate) fn entries_for<'a>(doc: &Document, record: &'a Value) -> Vec<Option<&
     found.into_iter().map(|e| e.map(|e| entries[e])).collect()
 }
 
-/// Write the record after a run: the cells that ran take their new entries,
-/// the rest keep their last one, and an entry no cell matches any more goes.
-/// The notebook itself is not touched.
+/// Write the record after a run; see [`merged`]. The notebook itself is not
+/// touched.
 pub(crate) fn save(notebook: &Path, doc: &Document, runs: Vec<CellRun>) -> Result<(), String> {
-    let old = load(notebook).unwrap_or(json!({}));
-    let kept = entries_for(doc, &old);
-    let mut runs: HashMap<usize, Value> = runs.into_iter().map(|r| (r.index, r.entry)).collect();
+    write(notebook, &merged(load(notebook).as_ref(), doc, runs))
+}
+
+/// `old` after `runs`, in the order they ran: the cells that ran take their
+/// new entries, the rest keep their last one, and an entry no cell matches
+/// any more goes.
+pub(crate) fn merged(old: Option<&Value>, doc: &Document, runs: Vec<CellRun>) -> Value {
+    let empty = json!({});
+    let old = old.unwrap_or(&empty);
+    let kept = entries_for(doc, old);
+    let last = old["cells"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(run_number)
+        .max()
+        .unwrap_or(0);
+    let mut runs: HashMap<usize, Value> = runs
+        .into_iter()
+        .zip(last + 1..)
+        .map(|(mut run, number)| {
+            run.entry["run"] = json!(number);
+            (run.index, run.entry)
+        })
+        .collect();
     let cells: Vec<Value> = kept
         .into_iter()
         .enumerate()
@@ -341,10 +372,20 @@ pub(crate) fn save(notebook: &Path, doc: &Document, runs: Vec<CellRun>) -> Resul
             })
         })
         .collect();
-    let record = json!({"ducklocal_run": VERSION, "cells": cells});
+    json!({"ducklocal_run": VERSION, "cells": cells})
+}
+
+/// Which run of the notebook an entry is, counting up. `None` in a record
+/// from before runs were numbered, which any numbered run came after.
+fn run_number(entry: &Value) -> Option<u64> {
+    entry["run"].as_u64()
+}
+
+/// Write `record` as the run record of the notebook at `notebook`.
+pub(crate) fn write(notebook: &Path, record: &Value) -> Result<(), String> {
     let path = record_path(notebook);
     let describe = |e: std::io::Error| format!("{}: {e}", path.display());
-    let text = serde_json::to_string_pretty(&record).map_err(|e| e.to_string())? + "\n";
+    let text = serde_json::to_string_pretty(record).map_err(|e| e.to_string())? + "\n";
     // Whole or not at all: a reader never sees half a record.
     let partial = path.with_extension("json.partial");
     std::fs::write(&partial, text).map_err(describe)?;
@@ -398,6 +439,18 @@ impl Reason {
     pub(crate) fn shown(&self) -> String {
         crate::i18n::trf(self.key, &self.args())
     }
+
+    /// What changed, in a few words: `orders updated`. A file goes by its
+    /// name; `shown` has the rest.
+    pub(crate) fn brief(&self) -> String {
+        match self.args.first() {
+            Some(what) => {
+                let name = Path::new(what).file_name().and_then(|name| name.to_str());
+                crate::i18n::trf("notebook.stale.updated", &[name.unwrap_or(what)])
+            }
+            None => crate::i18n::tr("notebook.stale.edited").to_string(),
+        }
+    }
 }
 
 /// A cell's last run, and whether it holds, with why not.
@@ -406,15 +459,72 @@ pub(crate) struct LastRun<'a> {
     pub holds: Holds,
     /// What changed, or could not be checked. Empty only when unchanged.
     pub since: Vec<Reason>,
+    pub needs: Needs,
+}
+
+/// Which earlier cells, from 0, a cell's run stood on.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Needs {
+    /// Those that made a table it read.
+    reads: Vec<usize>,
+    /// Those that made a table it added rows to.
+    fills: Vec<usize>,
+    /// It ran in memory, where a table is gone with the window that made it.
+    in_memory: bool,
+}
+
+/// The cells to run, in order, for every run in `runs` to hold again: the
+/// changed ones and all that read what those make. A cell they need comes
+/// along when its table is not there to read — `ran_here` says which cells
+/// this window has run — or when they would add their rows to it twice.
+/// Empty when nothing has changed.
+pub(crate) fn to_rerun(
+    runs: &[Option<(Holds, &Needs)>],
+    ran_here: impl Fn(usize) -> bool,
+) -> Vec<usize> {
+    let mut wanted: Vec<bool> = runs
+        .iter()
+        .map(|run| run.is_some_and(|(holds, _)| holds == Holds::Changed))
+        .collect();
+    loop {
+        let before = wanted.clone();
+        for (ix, run) in runs.iter().enumerate() {
+            let Some((_, needs)) = run else {
+                continue;
+            };
+            if wanted[ix] {
+                for &maker in &needs.fills {
+                    wanted[maker] = true;
+                }
+                for &maker in &needs.reads {
+                    wanted[maker] |= needs.in_memory && !ran_here(maker);
+                }
+            }
+            wanted[ix] |= needs
+                .reads
+                .iter()
+                .chain(&needs.fills)
+                .any(|&maker| wanted[maker]);
+        }
+        if wanted == before {
+            break;
+        }
+    }
+    (0..runs.len()).filter(|&ix| wanted[ix]).collect()
 }
 
 /// Each cell's last run in `record` and whether it still holds, read from
 /// the notebook's folder `base`. Cells are taken in order so a cell reading
 /// a table an earlier one made can take on that cell's verdict.
+///
+/// `ran_here` says which cells (from 0) ran in the window asking. It has had
+/// the database file open since, so what changed the file was its own cells
+/// writing to it, which their tables tell more exactly than the file does.
 pub(crate) fn last_runs<'a>(
     doc: &Document,
     record: &'a Value,
     base: &Path,
+    ran_here: impl Fn(usize) -> bool,
 ) -> Vec<Option<LastRun<'a>>> {
     #[derive(PartialEq, Eq, Hash)]
     struct SourceKey<'a> {
@@ -488,7 +598,7 @@ pub(crate) fn last_runs<'a>(
             }
         }
         let database = entry.get("database").filter(|d| !d.is_null());
-        if let Some(database) = database {
+        if let Some(database) = database.filter(|_| !ran_here(ix)) {
             let path = database["path"].as_str().unwrap_or("");
             let now = db_prints
                 .entry(path)
@@ -497,15 +607,33 @@ pub(crate) fn last_runs<'a>(
                 changed.push(Reason::new("notebook.since.database_changed", &[path]));
             }
         }
-        for table in entry["tables"].as_array().into_iter().flatten() {
-            let Some(table) = table.as_str() else {
-                continue;
-            };
+        let mut needs = Needs {
+            in_memory: database.is_none(),
+            ..Default::default()
+        };
+        let names = |field: &str| {
+            let names = entry[field].as_array().into_iter().flatten();
+            names.filter_map(Value::as_str).collect::<Vec<_>>()
+        };
+        let (read, filled) = (names("tables"), names("fills"));
+        let touched = read.iter().map(|table| (*table, false));
+        for (table, fills) in touched.chain(filled.iter().map(|table| (*table, true))) {
             match makers.get(&table.to_lowercase()) {
                 Some(&maker) => {
+                    let of = if fills {
+                        &mut needs.fills
+                    } else {
+                        &mut needs.reads
+                    };
+                    of.push(maker - 1);
                     let cell = maker.to_string();
                     let args = [table, cell.as_str()];
-                    match runs[maker - 1].as_ref().map(|run| run.holds) {
+                    let made = runs[maker - 1].as_ref();
+                    if made.is_some_and(|made| run_number(made.entry) > run_number(entry)) {
+                        changed.push(Reason::new("notebook.since.maker_ran_again", &args));
+                        continue;
+                    }
+                    match made.map(|run| run.holds) {
                         Some(Holds::Changed) => {
                             changed.push(Reason::new("notebook.since.maker_changed", &args))
                         }
@@ -539,6 +667,7 @@ pub(crate) fn last_runs<'a>(
             entry,
             holds,
             since: changed,
+            needs,
         }));
     }
     runs
@@ -549,7 +678,14 @@ pub(crate) fn last_runs<'a>(
 pub(crate) fn report(run: &LastRun) -> Value {
     let mut shown = run.entry.clone();
     if let Some(map) = shown.as_object_mut() {
-        for field in ["index", "sql_hash", "withheld", "reads_anything"] {
+        for field in [
+            "index",
+            "run",
+            "sql_hash",
+            "fills",
+            "withheld",
+            "reads_anything",
+        ] {
             map.remove(field);
         }
     }
@@ -602,7 +738,7 @@ mod tests {
     fn verdicts(dir: &Path, notebook: &Path, text: &str) -> Vec<Option<(Holds, Vec<String>)>> {
         let doc = super::super::parse(text);
         let record = load(notebook).expect("a record");
-        last_runs(&doc, &record, dir)
+        last_runs(&doc, &record, dir, |_| false)
             .into_iter()
             .map(|run| run.map(|run| (run.holds, run.since.iter().map(Reason::english).collect())))
             .collect()
@@ -637,6 +773,139 @@ mod tests {
         let (holds, since) = now[2].clone().unwrap();
         assert_eq!(holds, Holds::Changed);
         assert!(since[0].contains("made by cell 2"), "{since:?}");
+    }
+
+    /// Run cells `only` of `text`, in that order, into the record.
+    fn run_cells(dir: &Path, notebook: &Path, text: &str, only: &[usize]) {
+        let (doc, runs) = ran(dir, text);
+        let mut runs: Vec<CellRun> = runs
+            .into_iter()
+            .filter(|run| only.contains(&run.index))
+            .collect();
+        runs.sort_by_key(|run| only.iter().position(|&ix| ix == run.index));
+        save(notebook, &doc, runs).unwrap();
+    }
+
+    fn rerun(dir: &Path, notebook: &Path, text: &str, ran_here: &[usize]) -> Vec<usize> {
+        let record = load(notebook).expect("a record");
+        let doc = super::super::parse(text);
+        let runs = last_runs(&doc, &record, dir, |_| false);
+        let runs: Vec<_> = runs
+            .iter()
+            .map(|run| run.as_ref().map(|run| (run.holds, &run.needs)))
+            .collect();
+        to_rerun(&runs, |ix| ran_here.contains(&(ix + 1)))
+            .into_iter()
+            .map(|ix| ix + 1)
+            .collect()
+    }
+
+    /// A table made, filled, read, and a result of its own beside them.
+    const CHAIN: &str = "-- %%\nCREATE OR REPLACE TABLE o AS SELECT 1 AS n;\n\n\
+        -- %%\nINSERT INTO o VALUES (2);\n\n\
+        -- %%\nSELECT sum(n) FROM o;\n\n\
+        -- %%\nSELECT 42;\n";
+
+    #[test]
+    fn a_cell_run_again_leaves_what_read_it_behind() {
+        let dir = scratch("ran_again");
+        let notebook = dir.join("n.sql");
+        run_cells(&dir, &notebook, CHAIN, &[1, 2, 3, 4]);
+        let all = |text: &str| -> Vec<Holds> {
+            let now = verdicts(&dir, &notebook, text);
+            now.into_iter().map(|run| run.unwrap().0).collect()
+        };
+        assert_eq!(all(CHAIN), [Holds::Unchanged; 4]);
+
+        // Edited and run alone: it holds, and those after it do not, though
+        // all of it happened within one second of the clock.
+        let edited = CHAIN.replace("SELECT 1 AS n", "SELECT 100 AS n");
+        run_cells(&dir, &notebook, &edited, &[1]);
+        assert_eq!(
+            all(&edited),
+            [
+                Holds::Unchanged,
+                Holds::Changed,
+                Holds::Changed,
+                Holds::Unchanged
+            ]
+        );
+        let (_, since) = verdicts(&dir, &notebook, &edited)[1].clone().unwrap();
+        assert_eq!(
+            since,
+            ["it uses o, made by cell 1, which has run again since"]
+        );
+
+        run_cells(&dir, &notebook, &edited, &[2, 3]);
+        assert_eq!(all(&edited), [Holds::Unchanged; 4]);
+    }
+
+    /// The window's own cells write to the database file it has open: that is
+    /// no change to what they found, unless a table they read was made again.
+    #[test]
+    fn cells_run_here_do_not_take_their_own_writes_for_a_change() {
+        let dir = scratch("own_writes");
+        let notebook = dir.join("n.sql");
+        let database = dir.join("d.duckdb");
+        std::fs::write(&database, "before").unwrap();
+        let (doc, mut runs) = ran(&dir, CHAIN);
+        for run in &mut runs {
+            run.entry["database"] = json!({
+                "path": database.to_string_lossy(),
+                "seen": lineage::fingerprint(&database),
+            });
+        }
+        save(&notebook, &doc, runs).unwrap();
+        std::fs::write(&database, "written to since").unwrap();
+        let record = load(&notebook).unwrap();
+        let holds = |here: bool| -> Vec<Holds> {
+            last_runs(&doc, &record, &dir, |_| here)
+                .into_iter()
+                .map(|run| run.unwrap().holds)
+                .collect()
+        };
+        assert_eq!(holds(false), [Holds::Changed; 4]);
+        assert_eq!(holds(true), [Holds::Unchanged; 4]);
+    }
+
+    #[test]
+    fn a_record_without_run_numbers_still_tells_a_later_run() {
+        let dir = scratch("unnumbered");
+        let notebook = dir.join("n.sql");
+        run_cells(&dir, &notebook, CHAIN, &[1, 2, 3, 4]);
+        let mut old = load(&notebook).unwrap();
+        for cell in old["cells"].as_array_mut().unwrap() {
+            let cell = cell.as_object_mut().unwrap();
+            cell.remove("run");
+            cell.remove("fills");
+        }
+        write(&notebook, &old).unwrap();
+        let now = verdicts(&dir, &notebook, CHAIN);
+        assert!(now.iter().flatten().all(|run| run.0 == Holds::Unchanged));
+        run_cells(&dir, &notebook, CHAIN, &[2]);
+        let now = verdicts(&dir, &notebook, CHAIN);
+        assert_eq!(now[2].as_ref().unwrap().0, Holds::Changed);
+    }
+
+    #[test]
+    fn running_what_changed_takes_along_what_it_needs() {
+        let dir = scratch("rerun");
+        let notebook = dir.join("n.sql");
+        run_cells(&dir, &notebook, CHAIN, &[1, 2, 3, 4]);
+        assert!(rerun(&dir, &notebook, CHAIN, &[]).is_empty());
+
+        // The reader was edited: its table is there, or has to be made.
+        let reader = CHAIN.replace("sum(n)", "max(n)");
+        assert_eq!(rerun(&dir, &notebook, &reader, &[1, 2, 3, 4]), [3]);
+        assert_eq!(rerun(&dir, &notebook, &reader, &[]), [1, 2, 3]);
+
+        // The insert was edited: on the same table it would add its rows
+        // beside the old ones, so the table is made again first.
+        let insert = CHAIN.replace("(2)", "(3)");
+        assert_eq!(rerun(&dir, &notebook, &insert, &[1, 2, 3, 4]), [1, 2, 3]);
+
+        let alone = CHAIN.replace("42", "43");
+        assert_eq!(rerun(&dir, &notebook, &alone, &[]), [4]);
     }
 
     #[test]
