@@ -445,6 +445,16 @@ static STRINGS: &[(&str, &str, &str)] = &[
     ("results.export", "导出", "Export"),
     ("results.export.csv", "CSV", "CSV"),
     ("results.export.parquet", "Parquet", "Parquet"),
+    (
+        "results.export.encrypted_s3",
+        "加密后上传到 S3…",
+        "Encrypt and upload to S3…",
+    ),
+    (
+        "results.failed.locked_hint",
+        "这个文件已加密，本次会话还没有解锁。请在侧栏的 S3 里点击它并输入密码，然后重新运行。",
+        "This file is encrypted and has not been unlocked in this session. Click it under S3 in the sidebar, enter its password, then run the query again.",
+    ),
     ("results.running", "正在运行查询…", "Running query…"),
     ("results.truncated", "结果已截断到 {} 行。", "Results truncated to {} rows."),
     ("results.affected", "完成：{} 行受影响，耗时 {}", "Done: {} rows affected, took {}"),
@@ -533,6 +543,49 @@ static STRINGS: &[(&str, &str, &str)] = &[
     ("notify.export.empty_path", "导出路径不能为空。", "Export path cannot be empty."),
     ("notify.export.success", "已导出到 {}", "Exported to {}."),
     ("notify.export.failed", "导出失败：{}", "Export failed: {}"),
+    ("dialog.encrypted_upload.title", "加密后上传到 S3", "Encrypt and upload to S3"),
+    (
+        "dialog.encrypted_upload.description",
+        "完整查询结果先在本机加密成 Parquet，再上传。S3 只会收到密文，行数据、列名和密码都不会发送。之后要读取这个文件，必须输入相同的密码。DuckLocal 不保存密码，忘记后无法恢复数据。",
+        "The whole result is encrypted into a Parquet file on this machine, then uploaded. S3 receives only ciphertext: never the rows, the column names or the password. Reading the file takes the same password. DuckLocal does not keep it, and the data cannot be recovered without it.",
+    ),
+    ("dialog.encrypted_upload.address", "S3 地址", "S3 address"),
+    ("dialog.encrypted_upload.password_again", "再次输入密码", "Password again"),
+    ("dialog.encrypted_upload.confirm", "加密并上传", "Encrypt and upload"),
+    ("dialog.encrypted.password", "密码", "Password"),
+    ("dialog.encrypted_open.title", "输入密码", "Enter the password"),
+    (
+        "dialog.encrypted_open.description",
+        "这个文件已加密。输入加密时用的密码即可查询；解锁只在当前数据库连接内有效。",
+        "This file is encrypted. Enter the password it was encrypted with to query it. It stays unlocked for this database connection only.",
+    ),
+    ("dialog.encrypted_open.confirm", "解锁", "Unlock"),
+    (
+        "notify.encrypted.s3_not_configured",
+        "请先在“打开数据”里配置 S3。",
+        "Configure S3 first, from Open data.",
+    ),
+    (
+        "notify.encrypted.short_password",
+        "密码至少需要 {} 个字符。",
+        "The password needs at least {} characters.",
+    ),
+    (
+        "notify.encrypted.passwords_differ",
+        "两次输入的密码不一致。",
+        "The two passwords are different.",
+    ),
+    (
+        "notify.encrypted.uploaded",
+        "已加密并上传到 {}",
+        "Encrypted and uploaded to {}",
+    ),
+    ("notify.encrypted.failed", "加密上传失败：{}", "Encrypted upload failed: {}"),
+    (
+        "notify.encrypted.other_key",
+        "这个文件不是 DuckLocal 加密的，无法用密码打开。",
+        "This file was not encrypted by DuckLocal, so a password cannot open it.",
+    ),
 
     // ── src/workspace/ui/title_bar.rs ─────────────────────────────────────────────
     ("title_bar.open_data", "打开数据", "Open data"),
@@ -1389,6 +1442,33 @@ static STRINGS: &[(&str, &str, &str)] = &[
         "error.s3.request_failed",
         "S3 请求失败（HTTP {}）：{}",
         "S3 request failed (HTTP {}): {}",
+    ),
+    (
+        "error.s3.object_exists",
+        "{} 已经存在。请换一个名字，DuckLocal 不会覆盖 bucket 里的文件。",
+        "{} already exists. Choose another name: DuckLocal does not replace files in a bucket.",
+    ),
+    (
+        "error.s3.too_large",
+        "加密后的文件有 {} GB，超过了单次上传的 5 GB 上限。请拆成几个查询分别上传。",
+        "The encrypted file is {} GB, over the 5 GB one upload can take. Split the query and upload the parts.",
+    ),
+
+    // ── src/compute/encrypted.rs ────────────────────────────────────────────────
+    (
+        "error.encrypted.address",
+        "“{}”不是 S3 文件地址，应为 s3://bucket/路径/文件.parquet",
+        "\"{}\" is not the address of an S3 file. It looks like s3://bucket/path/file.parquet",
+    ),
+    (
+        "error.encrypted.not_parquet",
+        "文件名需以 .parquet 结尾。",
+        "The file's name has to end in .parquet.",
+    ),
+    (
+        "error.encrypted.wrong_password",
+        "密码不对，无法打开这个文件。",
+        "Wrong password: it does not open this file.",
     ),
 
     (

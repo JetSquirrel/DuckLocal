@@ -68,6 +68,10 @@ pub(crate) fn may_hold_credentials(text: &str) -> bool {
         "apikey",
         "token",
         "credential",
+        // DuckDB's own keys, for encrypted Parquet and database files.
+        "add_parquet_key",
+        "footer_key_value",
+        "encryption_key",
     ]
     .iter()
     .any(|word| lower.contains(word))
@@ -567,6 +571,8 @@ mod tests {
             "SELECT * FROM read_csv('s3://b/x?X-Amz-Security-Token=abc')",
             "SET s3_access_key_id = 'AKIA'",
             "SELECT password FROM users",
+            "PRAGMA add_parquet_key('k', 'MDEyMzQ1')",
+            "ATTACH 'x.duckdb' AS x (ENCRYPTION_KEY 'hush')",
         ] {
             assert!(may_hold_credentials(sql), "{sql}");
             assert_eq!(safe_hash(sql), None, "{sql}");

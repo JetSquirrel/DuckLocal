@@ -18,6 +18,7 @@ use duckdb::Connection;
 #[cfg(test)]
 pub use explain::profile_of;
 pub use explain::{explain, format_seconds, profile, Explained, PlanNode, QueryProfile};
+pub(crate) use export::encrypted_export_of;
 pub use export::{export, ExportFormat};
 pub use format::{format_markdown, plain_text, value_ref_to_string, value_to_string};
 pub(crate) use format::{is_numeric_arrow, markdown_cell};

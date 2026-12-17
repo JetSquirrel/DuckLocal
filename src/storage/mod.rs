@@ -7,6 +7,7 @@
 #[cfg(feature = "athena")]
 pub(crate) mod aws;
 pub(crate) mod duckdb_file;
+pub(crate) mod encrypted_parquet;
 pub(crate) mod files;
 pub(crate) mod history;
 pub(crate) mod s3;

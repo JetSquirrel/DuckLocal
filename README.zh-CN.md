@@ -102,6 +102,7 @@ ducklocal examples/orders_dashboard/dashboard.dash
 - 在已打开的数据库旁附加更多 DuckDB 或 SQLite 数据库
 - 在侧栏的扩展页安装、加载和更新扩展，包括 `mssql`（SQL Server）等社区扩展。加载过的扩展，之后每次打开数据库都会自动加载
 - 通过 httpfs 支持 S3（凭据只在当前会话有效）
+- [S3 加密文件](docs/encrypted-s3.md)：查询结果在本机加密后上传，只有输入相同的密码才能读取
 - 数据库文件打不开时会说明原因：需要更新版本的 DuckDB、存储格式过旧，或者文件其实是 SQLite
 
 </td>

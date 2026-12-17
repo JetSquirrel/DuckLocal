@@ -93,7 +93,7 @@ use crate::workspace::recents::{RecentDocument, RecentKind};
 use crate::workspace::semantic::ModelEntry;
 use crate::workspace::state::{
     format_rows, AppState, AttachedFilesChanged, CatalogChanged, ConnectionChanged, HistoryChanged,
-    RecentsChanged, S3ConfigChanged,
+    RecentsChanged, S3ConfigChanged, S3ObjectAdded,
 };
 use crate::workspace::ui::workspace::TabKind;
 use crate::workspace::ui::workspace::Workspace;
@@ -255,6 +255,9 @@ impl Sidebar {
                     .as_ref()
                     .map(|_| S3Browse::default());
                 this.schedule_tree_rebuild(cx);
+            }),
+            cx.subscribe(&state, |this, _, S3ObjectAdded(uri), cx| {
+                this.relist_s3_folder_of(uri, cx);
             }),
             cx.subscribe(&tree_state, |this, _, event: &TreeEvent, cx| {
                 this.on_tree_event(event, cx);
@@ -907,6 +910,7 @@ impl Sidebar {
                                 })
                                 .when_some(s3_uri, |this, uri| {
                                     let workspace = workspace.clone();
+                                    let state = state.clone();
                                     this.cursor_pointer()
                                         .hover(|this| this.text_color(cx.theme().primary))
                                         .active(|this| {
@@ -920,6 +924,15 @@ impl Sidebar {
                                                     cx,
                                                 );
                                             });
+                                            if uri.to_lowercase().ends_with(".parquet") {
+                                                crate::workspace::ui::encrypted::open_if_encrypted(
+                                                    &state,
+                                                    workspace.clone(),
+                                                    uri.clone(),
+                                                    window,
+                                                    cx,
+                                                );
+                                            }
                                         })
                                 })
                                 .when_some(metric.clone(), |this, metric| {

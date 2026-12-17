@@ -10,6 +10,7 @@ pub(crate) mod athena;
 pub(crate) mod catalog;
 pub(crate) mod databases;
 pub(crate) mod db;
+pub(crate) mod encrypted;
 pub(crate) mod engine;
 pub(crate) mod excel;
 pub(crate) mod execution;

@@ -31,6 +31,11 @@ pub struct AttachedFilesChanged;
 #[derive(Clone, Debug)]
 pub struct S3ConfigChanged;
 
+/// DuckLocal uploaded this `s3://` file: a listing of its folder is out of
+/// date.
+#[derive(Clone, Debug)]
+pub struct S3ObjectAdded(pub String);
+
 #[derive(Clone, Debug)]
 pub struct OpenStateChanged;
 
@@ -98,6 +103,7 @@ impl EventEmitter<HistoryChanged> for AppState {}
 impl EventEmitter<QueryStatsChanged> for AppState {}
 impl EventEmitter<AttachedFilesChanged> for AppState {}
 impl EventEmitter<S3ConfigChanged> for AppState {}
+impl EventEmitter<S3ObjectAdded> for AppState {}
 impl EventEmitter<OpenStateChanged> for AppState {}
 impl EventEmitter<RecentsChanged> for AppState {}
 impl EventEmitter<SidebarToggled> for AppState {}
@@ -269,6 +275,10 @@ impl AppState {
         self.s3_config = config;
         cx.emit(S3ConfigChanged);
         cx.notify();
+    }
+
+    pub fn s3_object_added(&mut self, uri: String, cx: &mut Context<Self>) {
+        cx.emit(S3ObjectAdded(uri));
     }
 
     /// Replace just the catalog (e.g. after a query that may have run DDL).

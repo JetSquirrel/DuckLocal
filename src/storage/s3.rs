@@ -1,9 +1,13 @@
-//! S3 bucket/object listing over plain HTTPS with hand-rolled SigV4 signing.
+//! S3 over plain HTTPS with hand-rolled SigV4 signing: listing buckets and
+//! objects, reading the end of one, and uploading a new one.
 //!
 //! DuckDB's httpfs can read `s3://` files but cannot enumerate them, so the
 //! sidebar talks to the S3 REST API directly (ListBuckets / ListObjectsV2).
+//! Nor can it send a file as it is, which an encrypted one has to be
+//! (`storage::encrypted_parquet`).
 //! All functions here are blocking; UI code must call them via `smol::unblock`.
 
+use std::io::Read;
 use std::time::Duration;
 
 use anyhow::{anyhow, Result};
@@ -160,51 +164,235 @@ fn parse_endpoint(raw: &str) -> Result<Endpoint> {
     })
 }
 
+/// Whether a bucket cannot be a subdomain of `endpoint`: a server on this
+/// machine, or one reached by its IP address. DuckDB puts it there unless
+/// told otherwise.
+pub fn needs_path_style(endpoint: &str) -> bool {
+    let Ok(endpoint) = parse_endpoint(endpoint) else {
+        return false;
+    };
+    let host = endpoint.host.as_str();
+    let name = match host.rsplit_once(':') {
+        Some((name, port)) if port.bytes().all(|b| b.is_ascii_digit()) => name,
+        _ => host,
+    };
+    name == "localhost"
+        || name
+            .trim_matches(['[', ']'])
+            .parse::<std::net::IpAddr>()
+            .is_ok()
+}
+
+/// A request the server answered with an error.
+#[derive(Debug)]
+struct Refused {
+    status: u16,
+    message: String,
+}
+
+impl std::fmt::Display for Refused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for Refused {}
+
+/// The status of an answer that was an error; `None` when none came.
+fn refused_with(error: &anyhow::Error) -> Option<u16> {
+    error
+        .downcast_ref::<Refused>()
+        .map(|refused| refused.status)
+}
+
+/// `s3://bucket/key`, taken apart.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct S3Address {
+    pub bucket: String,
+    pub key: String,
+}
+
+impl S3Address {
+    pub fn parse(uri: &str) -> Option<Self> {
+        let (bucket, key) = uri.strip_prefix("s3://")?.split_once('/')?;
+        (!bucket.is_empty() && !key.is_empty() && !key.ends_with('/')).then(|| Self {
+            bucket: bucket.to_string(),
+            key: key.to_string(),
+        })
+    }
+}
+
+/// The most S3 takes in one PUT.
+const MAX_PUT_BYTES: u64 = 5 * 1024 * 1024 * 1024;
+
+/// Whether there is an object at `at`. A key that may not read answers `false`
+/// for one it is not told about; [`put_new_file`] has the server check again.
+pub fn object_exists(config: &S3Config, at: &S3Address) -> Result<bool> {
+    exists_in(config, &mut config.region.clone(), at)
+}
+
+fn exists_in(config: &S3Config, region: &mut String, at: &S3Address) -> Result<bool> {
+    let first_byte = Request {
+        range: Some("bytes=0-0".to_string()),
+        max_bytes: 1,
+        ..Request::object(at)
+    };
+    match send(config, region, &first_byte) {
+        Ok(_) => Ok(true),
+        Err(error) => match refused_with(&error) {
+            // No such range: the object is there, and empty.
+            Some(416) => Ok(true),
+            // 403 is also what a missing object reads as without the right
+            // to list the bucket.
+            Some(403 | 404) => Ok(false),
+            _ => Err(error),
+        },
+    }
+}
+
+/// Up to `max` bytes of an object, starting `from_end` before its end.
+pub fn read_end(config: &S3Config, at: &S3Address, from_end: u64, max: usize) -> Result<Vec<u8>> {
+    let end = Request {
+        range: Some(format!("bytes=-{from_end}")),
+        max_bytes: max as u64,
+        ..Request::object(at)
+    };
+    send(config, &mut config.region.clone(), &end)
+}
+
+/// Upload the file at `path` as a new object. Refused when there is one
+/// already: nothing here replaces what someone else keeps in the bucket.
+pub fn put_new_file(config: &S3Config, at: &S3Address, path: &std::path::Path) -> Result<()> {
+    let taken = || {
+        anyhow!(trf(
+            "error.s3.object_exists",
+            &[&format!("s3://{}/{}", at.bucket, at.key)]
+        ))
+    };
+    let size = std::fs::metadata(path)?.len();
+    if size > MAX_PUT_BYTES {
+        return Err(anyhow!(trf(
+            "error.s3.too_large",
+            &[&format!("{:.1}", size as f64 / (1u64 << 30) as f64)]
+        )));
+    }
+    // Asked here as well, for the bucket's region: a PUT sent to the wrong
+    // one is cut off while its body is still going out.
+    let mut region = config.region.clone();
+    if exists_in(config, &mut region, at)? {
+        return Err(taken());
+    }
+    let mut hasher = Sha256::new();
+    std::io::copy(&mut std::fs::File::open(path)?, &mut hasher)?;
+    let put = Request {
+        upload: Some(Upload {
+            path,
+            sha256: hex(&hasher.finalize()),
+        }),
+        ..Request::object(at)
+    };
+    send(config, &mut region, &put)
+        .map(drop)
+        .map_err(|error| match refused_with(&error) {
+            Some(412) => taken(),
+            _ => error,
+        })
+}
+
 /// Signed GET against the bucket (`None` = service-level ListBuckets) and
-/// return the response body. S3 error responses carry the reason in XML.
+/// return the response body.
+fn s3_get(config: &S3Config, bucket: Option<&str>, query: &[(String, String)]) -> Result<String> {
+    let request = Request {
+        bucket,
+        query,
+        ..Request::default()
+    };
+    let body = send(config, &mut config.region.clone(), &request)?;
+    Ok(String::from_utf8(body)?)
+}
+
+/// The longest listing or error body read.
+const MAX_BODY_BYTES: u64 = 10 * 1024 * 1024;
+
+struct Request<'a> {
+    bucket: Option<&'a str>,
+    /// The object, or `None` for the bucket itself.
+    key: Option<&'a str>,
+    query: &'a [(String, String)],
+    range: Option<String>,
+    /// A GET without one, and a PUT of a new object with.
+    upload: Option<Upload<'a>>,
+    /// The answer is read this far; what is left of it is dropped.
+    max_bytes: u64,
+}
+
+struct Upload<'a> {
+    path: &'a std::path::Path,
+    sha256: String,
+}
+
+impl Default for Request<'_> {
+    fn default() -> Self {
+        Self {
+            bucket: None,
+            key: None,
+            query: &[],
+            range: None,
+            upload: None,
+            max_bytes: MAX_BODY_BYTES,
+        }
+    }
+}
+
+impl<'a> Request<'a> {
+    fn object(at: &'a S3Address) -> Self {
+        Self {
+            bucket: Some(&at.bucket),
+            key: Some(&at.key),
+            ..Self::default()
+        }
+    }
+}
+
+/// Send `request` signed for `region`, and return the response body. S3 error
+/// responses carry the reason in XML.
 ///
 /// A bucket outside the configured region answers 301/400 with its actual
 /// region in the `x-amz-bucket-region` header (and `<Region>` in the body) —
-/// retry once signed for that region.
-fn s3_get(config: &S3Config, bucket: Option<&str>, query: &[(String, String)]) -> Result<String> {
-    let mut region = config.region.clone();
+/// retry once signed for that region, and leave it in `region`.
+fn send(config: &S3Config, region: &mut String, request: &Request) -> Result<Vec<u8>> {
     let mut retried = false;
     loop {
-        match s3_get_once(config, &region, bucket, query)? {
+        match send_once(config, region, request)? {
             S3Response::Ok(body) => return Ok(body),
             S3Response::Failed {
-                message,
+                refused,
                 region_hint,
             } => {
                 if !retried {
-                    if let Some(actual) = region_hint.filter(|hint| *hint != region) {
-                        region = actual;
+                    if let Some(actual) = region_hint.filter(|hint| hint != region) {
+                        *region = actual;
                         retried = true;
                         continue;
                     }
                 }
-                return Err(anyhow!(message));
+                return Err(refused.into());
             }
         }
     }
 }
 
 enum S3Response {
-    Ok(String),
+    Ok(Vec<u8>),
     Failed {
-        message: String,
+        refused: Refused,
         region_hint: Option<String>,
     },
 }
 
-fn s3_get_once(
-    config: &S3Config,
-    region: &str,
-    bucket: Option<&str>,
-    query: &[(String, String)],
-) -> Result<S3Response> {
+fn send_once(config: &S3Config, region: &str, request: &Request) -> Result<S3Response> {
     let endpoint = parse_endpoint(&config.endpoint)?;
-    let (host, path) = match bucket {
+    let (host, mut path) = match request.bucket {
         Some(bucket) if endpoint.virtual_hosted => {
             anyhow::ensure!(
                 !bucket.is_empty()
@@ -227,65 +415,124 @@ fn s3_get_once(
         ),
         None => (endpoint.host, format!("{}/", endpoint.prefix)),
     };
+    if let Some(key) = request.key {
+        if !path.ends_with('/') {
+            path.push('/');
+        }
+        // A key's slashes are part of the path; everything else is encoded.
+        path.push_str(&uri_encode(key).replace("%2F", "/"));
+    }
     let url = format!(
         "{}://{}{}{}",
         endpoint.scheme,
         host,
         path,
-        encode_query(query)
+        encode_query(request.query)
     );
     let amz_date = chrono::Utc::now().format("%Y%m%dT%H%M%SZ").to_string();
-    let headers = vec![
-        ("host".to_string(), host),
+    let payload_hash = request
+        .upload
+        .as_ref()
+        .map_or("UNSIGNED-PAYLOAD", |upload| &upload.sha256);
+    let mut headers = vec![
+        ("x-amz-content-sha256".to_string(), payload_hash.to_string()),
         ("x-amz-date".to_string(), amz_date.clone()),
     ];
+    if let Some(range) = &request.range {
+        headers.push(("range".to_string(), range.clone()));
+    }
+    if request.upload.is_some() {
+        // The server's own check, for an object that arrived meanwhile.
+        headers.push(("if-none-match".to_string(), "*".to_string()));
+    }
+    let mut signed = headers.clone();
+    signed.push(("host".to_string(), host));
     let auth = sigv4_authorization(
         "s3",
         region,
         &config.key_id,
         &config.secret,
-        "GET",
+        if request.upload.is_some() {
+            "PUT"
+        } else {
+            "GET"
+        },
         &path,
-        query,
-        &headers,
+        request.query,
+        &signed,
         &amz_date,
-        "UNSIGNED-PAYLOAD",
+        payload_hash,
     );
+    headers.push(("authorization".to_string(), auth));
 
     static HTTP: std::sync::LazyLock<ureq::Agent> = std::sync::LazyLock::new(|| {
         ureq::Agent::config_builder()
             .http_status_as_error(false)
+            // A bucket elsewhere answers 301 without saying where in a
+            // `Location`, which the client would fail on; `send` reads the
+            // region from it. A signed request is for one host anyway.
+            .max_redirects(0)
             .timeout_connect(Some(Duration::from_secs(15)))
             .timeout_global(Some(Duration::from_secs(120)))
             .build()
             .into()
     });
-    let mut response = HTTP
-        .get(&url)
-        .header("x-amz-date", &amz_date)
-        .header("x-amz-content-sha256", "UNSIGNED-PAYLOAD")
-        .header("Authorization", &auth)
-        .call()?;
+    let mut response = match &request.upload {
+        None => {
+            let mut get = HTTP.get(&url);
+            for (name, value) in &headers {
+                get = get.header(name, value);
+            }
+            get.call()?
+        }
+        Some(upload) => {
+            let mut put = HTTP.put(&url);
+            for (name, value) in &headers {
+                put = put.header(name, value);
+            }
+            // However long the file takes; only the answer is waited for
+            // with a limit.
+            put.config()
+                .timeout_global(None)
+                .timeout_recv_response(Some(Duration::from_secs(120)))
+                .build()
+                .send(&std::fs::File::open(upload.path)?)?
+        }
+    };
     let status = response.status();
     let region_hint = response
         .headers()
         .get("x-amz-bucket-region")
         .and_then(|value| value.to_str().ok())
         .map(str::to_string);
-    let body = response.body_mut().read_to_string()?;
+    let limit = if status.is_success() {
+        request.max_bytes
+    } else {
+        MAX_BODY_BYTES
+    };
+    let mut body = Vec::new();
+    response
+        .body_mut()
+        .as_reader()
+        .take(limit)
+        .read_to_end(&mut body)?;
     if status.is_success() {
         return Ok(S3Response::Ok(body));
     }
+    let body = String::from_utf8_lossy(&body);
     let parsed = quick_xml::de::from_str::<ErrorResponse>(&body).ok();
     let reason = parsed
         .as_ref()
         .and_then(|e| e.message.clone())
         .unwrap_or_else(|| body.chars().take(200).collect());
     Ok(S3Response::Failed {
-        message: trf(
-            "error.s3.request_failed",
-            &[&status.as_u16().to_string(), &reason],
-        ),
+        refused: Refused {
+            status: status.as_u16(),
+            message: trf(
+                "error.s3.request_failed",
+                &[&status.as_u16().to_string(), &reason],
+            ),
+        },
         region_hint: region_hint.or_else(|| parsed.and_then(|e| e.region)),
     })
 }
@@ -325,7 +572,7 @@ fn uri_encode(s: &str) -> String {
     out
 }
 
-fn hex(bytes: &[u8]) -> String {
+pub(crate) fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
@@ -523,6 +770,21 @@ mod tests {
     }
 
     #[test]
+    fn only_a_server_without_subdomains_needs_path_style() {
+        for endpoint in [
+            "http://localhost:9000",
+            "127.0.0.1",
+            "10.0.0.4:9000",
+            "http://[::1]:9000",
+        ] {
+            assert!(needs_path_style(endpoint), "{endpoint}");
+        }
+        for endpoint in ["s3.amazonaws.com", "minio.example.com:9000", "ftp://x", ""] {
+            assert!(!needs_path_style(endpoint), "{endpoint}");
+        }
+    }
+
+    #[test]
     fn encode_query_builds_sorted_agnostic_pairs() {
         let query = vec![
             ("list-type".to_string(), "2".to_string()),
@@ -605,6 +867,128 @@ mod tests {
             <Error><Code>PermanentRedirect</Code><Message>redirect</Message><Region>ap-east-1</Region></Error>"#;
         let parsed: ErrorResponse = quick_xml::de::from_str(xml).unwrap();
         assert_eq!(parsed.region.as_deref(), Some("ap-east-1"));
+    }
+
+    /// A request's line and headers, and its body.
+    type Asked = (String, Vec<u8>);
+
+    /// Answer each request with the next of `answers`, and hand back what was
+    /// asked.
+    fn server(answers: Vec<&'static str>) -> (S3Config, std::thread::JoinHandle<Vec<Asked>>) {
+        use std::io::{BufRead, BufReader, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let config = S3Config {
+            endpoint: format!("http://{}", listener.local_addr().unwrap()),
+            ..test_config()
+        };
+        let asked = std::thread::spawn(move || {
+            answers
+                .into_iter()
+                .map(|answer| {
+                    let (stream, _) = listener.accept().unwrap();
+                    let mut reader = BufReader::new(stream);
+                    let mut head = String::new();
+                    while !head.ends_with("\r\n\r\n") {
+                        reader.read_line(&mut head).unwrap();
+                    }
+                    let length = head
+                        .to_lowercase()
+                        .split("content-length: ")
+                        .nth(1)
+                        .map_or(0, |rest| rest.lines().next().unwrap().parse().unwrap());
+                    let mut body = vec![0; length];
+                    reader.read_exact(&mut body).unwrap();
+                    reader.get_mut().write_all(answer.as_bytes()).unwrap();
+                    (head, body)
+                })
+                .collect()
+        });
+        (config, asked)
+    }
+
+    const NOT_FOUND: &str = "HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n";
+    const OK: &str = "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+    const TAKEN: &str =
+        "HTTP/1.1 412 Precondition Failed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+
+    fn upload_file(name: &str) -> std::path::PathBuf {
+        let path = std::env::temp_dir().join(format!("ducklocal_{name}_{}", std::process::id()));
+        std::fs::write(&path, b"ciphertext").unwrap();
+        path
+    }
+
+    #[test]
+    fn an_upload_is_signed_whole_and_only_for_a_new_object() {
+        let path = upload_file("put");
+        let at = S3Address::parse("s3://logs/a b/日志.parquet").unwrap();
+
+        let (config, asked) = server(vec![NOT_FOUND, OK]);
+        put_new_file(&config, &at, &path).unwrap();
+        let asked = asked.join().unwrap();
+        assert!(asked[0].0.contains("range: bytes=0-0\r\n"));
+        let (head, body) = &asked[1];
+        assert!(
+            head.starts_with("PUT /logs/a%20b/%E6%97%A5%E5%BF%97.parquet "),
+            "{head}"
+        );
+        assert!(head.contains("if-none-match: *\r\n"), "{head}");
+        assert!(head.contains(&format!(
+            "x-amz-content-sha256: {}\r\n",
+            sha256_hex(b"ciphertext")
+        )));
+        assert!(head.contains("SignedHeaders=host;if-none-match;x-amz-content-sha256;x-amz-date,"));
+        assert_eq!(body, b"ciphertext");
+
+        // There already: nothing is sent.
+        let (config, asked) = server(vec![OK]);
+        let error = put_new_file(&config, &at, &path).unwrap_err().to_string();
+        assert!(error.contains("s3://logs/a b/日志.parquet"), "{error}");
+        assert_eq!(asked.join().unwrap().len(), 1);
+        // It arrived in between: the server's answer says the same.
+        let (config, asked) = server(vec![NOT_FOUND, TAKEN]);
+        assert_eq!(
+            put_new_file(&config, &at, &path).unwrap_err().to_string(),
+            error
+        );
+        asked.join().unwrap();
+        std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn the_upload_goes_to_the_region_the_bucket_is_in() {
+        let path = upload_file("region");
+        let at = S3Address::parse("s3://logs/a.parquet").unwrap();
+        let moved = "HTTP/1.1 301 Moved\r\nx-amz-bucket-region: ap-east-1\r\n\
+                     Content-Length: 0\r\nConnection: close\r\n\r\n";
+        let (config, asked) = server(vec![moved, NOT_FOUND, OK]);
+        put_new_file(&config, &at, &path).unwrap();
+        let asked = asked.join().unwrap();
+        assert!(asked[0].0.contains("/us-east-1/s3/"));
+        assert!(asked[1].0.contains("/ap-east-1/s3/"));
+        assert!(asked[2].0.starts_with("PUT ") && asked[2].0.contains("/ap-east-1/s3/"));
+        std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn the_end_of_an_object_is_read_no_further_than_asked() {
+        let (config, asked) = server(vec![
+            "HTTP/1.1 206 Partial Content\r\nContent-Length: 10\r\nConnection: close\r\n\r\n\
+             0123456789",
+        ]);
+        let at = S3Address::parse("s3://logs/a.parquet").unwrap();
+        assert_eq!(read_end(&config, &at, 10, 4).unwrap(), b"0123");
+        let asked = asked.join().unwrap();
+        assert!(asked[0].0.starts_with("GET /logs/a.parquet "));
+        assert!(asked[0].0.contains("range: bytes=-10\r\n"));
+    }
+
+    #[test]
+    fn an_address_names_a_bucket_and_a_file() {
+        let at = S3Address::parse("s3://b/x/y.parquet").unwrap();
+        assert_eq!((at.bucket.as_str(), at.key.as_str()), ("b", "x/y.parquet"));
+        for other in ["", "b/x", "s3://b", "s3://b/", "s3:///x", "s3://b/x/"] {
+            assert_eq!(S3Address::parse(other), None, "{other}");
+        }
     }
 
     #[test]

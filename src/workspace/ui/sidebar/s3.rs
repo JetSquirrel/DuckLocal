@@ -262,6 +262,37 @@ impl Sidebar {
         self.rebuild_tree(cx);
         self.start_s3_load(S3LoadTarget::Root, cx);
     }
+
+    /// List again the folder `uri` was added to, when it is open; or, when
+    /// the folder is new, the nearest one above it that is.
+    pub(super) fn relist_s3_folder_of(&mut self, uri: &str, cx: &mut Context<Self>) {
+        let Some(browse) = &self.s3_browse else {
+            return;
+        };
+        let listed = folder_ids(uri)
+            .into_iter()
+            .find_map(|id| find_s3_node(&browse.children, &id));
+        if let Some(node) = listed.filter(|node| matches!(node.children, S3Children::Loaded(_))) {
+            let target = S3LoadTarget::Node(node.id.clone());
+            self.start_s3_load(target, cx);
+        }
+    }
+}
+
+/// The node ids of the folders an `s3://` file is in, the innermost first and
+/// its bucket last.
+fn folder_ids(uri: &str) -> Vec<String> {
+    let Some(at) = crate::storage::s3::S3Address::parse(uri) else {
+        return Vec::new();
+    };
+    let mut ids: Vec<String> = at
+        .key
+        .match_indices('/')
+        .map(|(end, _)| format!("s3:prefix:{}/{}", at.bucket, &at.key[..=end]))
+        .collect();
+    ids.reverse();
+    ids.push(format!("s3:bucket:{}", at.bucket));
+    ids
 }
 
 fn find_s3_node<'a>(children: &'a S3Children, id: &str) -> Option<&'a S3Node> {
@@ -361,7 +392,8 @@ mod tests {
     // import chain drags gpui's `test` attribute macro into scope and shadows
     // the built-in `#[test]`.
     use super::{
-        expand_for_load, find_s3_node, format_size, S3Children, S3LoadTarget, S3Node, S3NodeKind,
+        expand_for_load, find_s3_node, folder_ids, format_size, S3Children, S3LoadTarget, S3Node,
+        S3NodeKind,
     };
 
     #[test]
@@ -407,6 +439,20 @@ mod tests {
         assert!(find_s3_node(&tree, "s3:file:b/missing.csv").is_none());
         // Unloaded subtrees are opaque to the search.
         assert!(find_s3_node(&S3Children::NotLoaded, "s3:bucket:b").is_none());
+    }
+
+    #[test]
+    fn folder_ids_are_the_tree_s_own_innermost_first() {
+        assert_eq!(
+            folder_ids("s3://logs/2024/09/a.parquet"),
+            [
+                S3Node::prefix_node("logs", "2024/09/".into()).id,
+                S3Node::prefix_node("logs", "2024/".into()).id,
+                S3Node::bucket_node("logs".into()).id,
+            ]
+        );
+        assert_eq!(folder_ids("s3://logs/a.parquet"), ["s3:bucket:logs"]);
+        assert!(folder_ids("s3://logs/").is_empty());
     }
 
     #[test]

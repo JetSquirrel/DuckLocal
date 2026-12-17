@@ -754,7 +754,11 @@ fn path_picker_row(
 }
 
 /// Form row: a muted label above the control.
-fn labeled_field(label: &'static str, control: AnyElement, cx: &App) -> impl IntoElement {
+pub(super) fn labeled_field(
+    label: &'static str,
+    control: AnyElement,
+    cx: &App,
+) -> impl IntoElement {
     v_flex()
         .gap_1()
         .child(

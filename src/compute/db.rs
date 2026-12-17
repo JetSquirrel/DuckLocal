@@ -469,12 +469,17 @@ pub fn forget_file(view_name: &str, file_id: i64) -> Result<()> {
 /// secret every `s3://` read uses.
 pub fn set_s3_secret(config: &crate::storage::s3::S3Config) -> Result<()> {
     use crate::sql::literal;
+    let url_style = if crate::storage::s3::needs_path_style(&config.endpoint) {
+        ", URL_STYLE 'path'"
+    } else {
+        ""
+    };
     with_connection(|conn| {
         conn.execute_batch(&format!(
             "INSTALL httpfs; LOAD httpfs;
              CREATE OR REPLACE SECRET ducklocal_s3 (
                  TYPE s3, PROVIDER config,
-                 KEY_ID {}, SECRET {}, REGION {}, ENDPOINT {}
+                 KEY_ID {}, SECRET {}, REGION {}, ENDPOINT {}{url_style}
              )",
             literal(&config.key_id),
             literal(&config.secret),

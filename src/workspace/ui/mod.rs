@@ -6,6 +6,7 @@ pub mod column_overview;
 pub mod completion;
 pub mod editor_keys;
 pub mod encoding;
+pub mod encrypted;
 pub mod geo;
 #[cfg(test)]
 mod language_toggle_tests;

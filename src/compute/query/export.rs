@@ -36,16 +36,32 @@ impl ExportFormat {
 }
 
 pub fn export_of(conn: &Connection, sql: &str, path: &str, format: ExportFormat) -> Result<()> {
+    let options = format!("FORMAT {}{}", format.duckdb_format(), format.copy_options());
+    copy_of(conn, sql, path, &options)
+}
+
+/// Export a query as Parquet encrypted with the key `conn` knows as
+/// `key_name`.
+pub(crate) fn encrypted_export_of(
+    conn: &Connection,
+    sql: &str,
+    path: &str,
+    key_name: &str,
+) -> Result<()> {
+    let options = format!(
+        "FORMAT PARQUET, ENCRYPTION_CONFIG {{footer_key: {}}}",
+        crate::sql::literal(key_name)
+    );
+    copy_of(conn, sql, path, &options)
+}
+
+fn copy_of(conn: &Connection, sql: &str, path: &str, options: &str) -> Result<()> {
     let body = single_statement(sql)?;
     // Expanded before it is quoted: a home folder can hold a quote too.
     let target = crate::sql::literal(&crate::storage::files::expand_tilde(path));
     // On its own line: a trailing `-- comment` stays a comment instead of
     // swallowing the closing `)`.
-    conn.execute_batch(&format!(
-        "COPY ({body}\n) TO {target} (FORMAT {}{})",
-        format.duckdb_format(),
-        format.copy_options()
-    ))?;
+    conn.execute_batch(&format!("COPY ({body}\n) TO {target} ({options})"))?;
     Ok(())
 }
 

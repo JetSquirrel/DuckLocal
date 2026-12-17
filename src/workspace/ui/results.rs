@@ -1572,6 +1572,24 @@ impl ResultsPanel {
                         // One Export menu rather than a button per format: the
                         // header stays narrow and new formats slot in below.
                         let view = cx.entity().downgrade();
+                        let encrypted = {
+                            let view = view.clone();
+                            move || {
+                                let view = view.clone();
+                                PopupMenuItem::new(tr("results.export.encrypted_s3")).on_click(
+                                    move |_, window, cx| {
+                                        let sql = view
+                                            .upgrade()
+                                            .and_then(|view| view.read(cx).rows_sql.clone());
+                                        if let Some(sql) = sql {
+                                            crate::workspace::ui::encrypted::open_upload_dialog(
+                                                sql, window, cx,
+                                            );
+                                        }
+                                    },
+                                )
+                            }
+                        };
                         let item = move |label: &'static str, format: ExportFormat| {
                             let view = view.clone();
                             PopupMenuItem::new(tr(label)).on_click(move |_, window, cx| {
@@ -1607,6 +1625,8 @@ impl ResultsPanel {
                                                     "results.export.parquet",
                                                     ExportFormat::Parquet,
                                                 ))
+                                                .separator()
+                                                .item(encrypted())
                                         }),
                                 ),
                             )
@@ -1679,7 +1699,7 @@ impl ResultsPanel {
                 .size_full()
                 .p_3()
                 .child(
-                    Alert::error("query-error", with_date_part_hint(message))
+                    Alert::error("query-error", with_hint(message))
                         .title(tr("results.failed.title")),
                 )
                 .into_any_element(),
@@ -2497,8 +2517,13 @@ fn running_state(cx: &mut Context<ResultsPanel>) -> AnyElement {
 
 /// A failed query's message, with a line on quoting the date part when
 /// the failure was SQL Server's `date_trunc(month, …)` habit, or on single
-/// quotes when a string was written in double ones.
-fn with_date_part_hint(message: &str) -> String {
+/// quotes when a string was written in double ones. For an encrypted file
+/// still locked, what to do in place of DuckDB's message, which asks for a
+/// key no one has seen.
+fn with_hint(message: &str) -> String {
+    if crate::compute::encrypted::is_locked_error(message) {
+        return tr("results.failed.locked_hint").to_string();
+    }
     if let Some(part) = crate::compute::query::unquoted_date_part(message) {
         return format!(
             "{message}\n\n{}",

@@ -102,6 +102,7 @@ ducklocal examples/orders_dashboard/dashboard.dash
 - Attach other DuckDB or SQLite databases next to the ones you have open
 - Install, load and update extensions from the sidebar's Extensions page, including community ones such as `mssql` (SQL Server). One you load is loaded again each time DuckLocal opens a database
 - S3 support through httpfs (credentials last only for the session)
+- [Encrypted files on S3](docs/encrypted-s3.md): a result encrypted on your machine, uploaded, and readable only with its password
 - When a database file won't open, DuckDB explains why: the file needs a newer version, uses an old format, or is SQLite
 
 </td>

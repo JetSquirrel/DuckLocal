@@ -45,6 +45,11 @@ pub fn register_state(state: Entity<AppState>, cx: &mut App) {
     cx.set_global(WindowState(state));
 }
 
+/// The window's state, for a view that is not given it.
+pub fn window_state(cx: &App) -> Option<Entity<AppState>> {
+    cx.try_global::<WindowState>().map(|held| held.0.clone())
+}
+
 /// Run `f` in the window, once whatever is dispatching has let go of it: an
 /// app-wide action handler runs while the window is lent out, and updating
 /// it from there fails. Answers through `otherwise` when there is no window.
@@ -54,7 +59,7 @@ fn in_window(
     otherwise: impl FnOnce(&mut App) + 'static,
 ) {
     cx.defer(move |cx| {
-        let state = cx.try_global::<WindowState>().map(|held| held.0.clone());
+        let state = window_state(cx);
         let window = cx.active_window().or_else(|| cx.windows().first().copied());
         let (Some(state), Some(window)) = (state, window) else {
             return otherwise(cx);
