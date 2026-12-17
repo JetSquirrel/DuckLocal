@@ -35,6 +35,7 @@
 //! rather than a silent overwrite; with a clean buffer it just reloads.
 
 mod chart;
+mod glide;
 mod presence;
 mod review;
 mod table;
@@ -75,6 +76,7 @@ use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::table::{DataTable, TableEvent, TableState};
 use gpui_kit::component::{h_flex, v_flex, ActiveTheme, Icon, IconName, Sizable, WindowExt};
 use gpui_kit::prelude::FluentBuilder;
+use gpui_kit::TestSupportExt as _;
 use gpui_kit::*;
 
 use crate::compute::query::{QueryOutcome, QueryResult};
@@ -116,6 +118,11 @@ const TEXT_MIN: f32 = 40.;
 /// The space between two plots' cards, and between the cards and the tab's
 /// edges.
 const PAGE_GAP: f32 = 4.;
+/// The margin either side of a tab's grid. The tab's scrollbar stands in the
+/// right one: over the panels it took the presses meant for their corners.
+const PAGE_MARGIN: f32 = 12.;
+/// How near a panel's right or bottom edge the pointer takes hold of it.
+const EDGE_HOLD: f32 = 6.;
 /// The room an embedded dashboard takes while it has no rows to measure:
 /// loading, empty, or a spec that did not read.
 const EMBEDDED_MIN_HEIGHT: f32 = 160.;
@@ -289,14 +296,40 @@ pub struct Dashboard {
     layout_edit: Option<Vec<(String, Slot)>>,
     /// The panel being moved or resized.
     drag: Option<GridDrag>,
+    /// Panels on their way to where a drag put them.
+    glides: glide::Glides,
     /// The grid's bounds as last laid out, to read columns off a drag.
     grid_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
 }
 
-/// A panel on the move, or being resized by its corner.
+/// What a held panel is held by, and so what the pointer changes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Hold {
+    /// Its grip: where it stands.
+    Grip,
+    /// Its bottom-right corner: both its width and its height.
+    Corner,
+    /// Its right edge: its width.
+    Right,
+    /// Its bottom edge: its height.
+    Bottom,
+}
+
+impl Hold {
+    fn cursor(self) -> CursorStyle {
+        match self {
+            Hold::Grip => CursorStyle::ClosedHand,
+            Hold::Corner => CursorStyle::ResizeUpLeftDownRight,
+            Hold::Right => CursorStyle::ResizeLeftRight,
+            Hold::Bottom => CursorStyle::ResizeUpDown,
+        }
+    }
+}
+
+/// A panel on the move, or being resized by its corner or an edge.
 struct GridDrag {
     ix: usize,
-    resize: bool,
+    hold: Hold,
     /// The pointer where it went down, and how far the stack was scrolled.
     start: Point<Pixels>,
     start_scroll: Pixels,
@@ -310,6 +343,29 @@ struct GridDrag {
     delta: Point<Pixels>,
     /// The layout letting go now would leave, in placement order.
     preview: Vec<(usize, Slot)>,
+}
+
+impl GridDrag {
+    /// Where the held panel is drawn: as far as the pointer took it, not
+    /// snapped. `column` is a column's width in pixels.
+    fn spot(&self, column: f32, min_height: f32) -> glide::Spot {
+        let mut spot = glide::Spot::from(self.from);
+        let across = if column > 0. {
+            self.delta.x.as_f32() / column
+        } else {
+            0.
+        };
+        let down = self.delta.y.as_f32();
+        if self.hold == Hold::Grip {
+            spot.x += across;
+            spot.y += down;
+        } else {
+            let room = model::GRID_COLUMNS as f32 - spot.x;
+            spot.w = (spot.w + across).clamp(1., room);
+            spot.h = (spot.h + down).max(min_height);
+        }
+        spot
+    }
 }
 
 /// What a dashboard asks of the workspace around it.
@@ -424,6 +480,7 @@ impl Dashboard {
             placed: Vec::new(),
             layout_edit: None,
             drag: None,
+            glides: glide::Glides::default(),
             grid_bounds: Rc::new(Cell::new(None)),
         }
     }
@@ -1304,6 +1361,7 @@ impl Dashboard {
         let handle = |id: &'static str, cx: &mut Context<Self>| {
             hover_only(div(), held)
                 .id((id, ix))
+                .test_support()
                 .absolute()
                 .top_0()
                 .left_0()
@@ -1316,7 +1374,7 @@ impl Dashboard {
                     MouseButton::Left,
                     cx.listener(move |this, event: &MouseDownEvent, _, cx| {
                         cx.stop_propagation();
-                        this.begin_drag(ix, false, event.position, cx);
+                        this.begin_drag(ix, Hold::Grip, event.position, cx);
                     }),
                 )
         };
@@ -1469,11 +1527,21 @@ impl Dashboard {
     /// dashboard's last laid-out width, less its padding.
     fn card_value_size(&self, ix: usize, columns: u8) -> f32 {
         let plot = &self.plots[ix];
-        let room = self.wheel.viewport().get().map(|viewport| {
-            viewport.size.width.as_f32() * columns as f32 / model::GRID_COLUMNS as f32
-                - CARD_PADDING
-        });
+        let room = self
+            .grid_width()
+            .map(|width| width * columns as f32 / model::GRID_COLUMNS as f32 - CARD_PADDING);
         card_value_size(plot.card.as_deref().unwrap_or_default(), room)
+    }
+
+    /// How wide the grid is, as far as the last frame tells.
+    fn grid_width(&self) -> Option<f32> {
+        let margins = if self.inline.is_none() {
+            2. * PAGE_MARGIN
+        } else {
+            0.
+        };
+        let viewport = self.wheel.viewport().get()?;
+        Some(viewport.size.width.as_f32() - margins)
     }
 
     /// The height a row of text panels needs for its title and words at the
@@ -1481,7 +1549,7 @@ impl Dashboard {
     /// a second line, and every line at a larger size.
     fn text_row_height(&self, row: &[usize]) -> f32 {
         let scale = f32::from(crate::workspace::ui::scale::design(1.));
-        let viewport = self.wheel.viewport().get().map(|v| v.size.width.as_f32());
+        let viewport = self.grid_width();
         row.iter()
             .map(|&ix| {
                 let plot = &self.plots[ix];
@@ -1671,71 +1739,71 @@ impl Dashboard {
         let column = self.grid_bounds.get().map_or(0., |bounds| {
             bounds.size.width.as_f32() / model::GRID_COLUMNS as f32
         });
-        let carried = self
-            .drag
-            .as_ref()
-            .filter(|drag| !drag.resize)
-            .map(|drag| (drag.ix, drag.from, drag.delta));
-        let share = |columns: u8| relative(columns as f32 / model::GRID_COLUMNS as f32);
+        let now = cx.background_executor().now();
+        // The held panel stays under the pointer, over an outline of the slot
+        // it would drop into; the others slide out of its way, and let go it
+        // slides into the slot.
+        let held = self.drag.as_ref().map(|drag| {
+            let spot = drag.spot(column, self.min_height(drag.ix));
+            (drag.ix, spot)
+        });
+        if let Some((ix, spot)) = held {
+            self.glides.hold(ix, spot, now);
+        }
+        let settling = self.glides.settling(now);
+        let moving = (held.is_some() || settling.is_some()) && !cx.reduce_motion();
+        let share = |columns: f32| relative(columns / model::GRID_COLUMNS as f32);
+        let stand = |cell: Div, spot: glide::Spot| {
+            cell.left(share(spot.x))
+                .top(px(spot.y))
+                .w(share(spot.w))
+                .h(px(spot.h))
+        };
         let mut cells = Vec::with_capacity(self.placed.len() + 1);
         let mut lifted = None;
         for (ix, rect) in self.placed.clone() {
-            match carried {
-                Some((dragged, from, delta)) if dragged == ix => {
-                    cells.push(
-                        div()
-                            .absolute()
-                            .left(share(rect.x))
-                            .top(px(rect.y))
-                            .w(share(rect.w))
-                            .h(px(rect.h))
-                            .p(px(PAGE_GAP / 2.))
-                            .child(
-                                div()
-                                    .size_full()
-                                    .rounded(px(PANEL_RADIUS))
-                                    .border_1()
-                                    .border_color(cx.theme().primary.alpha(0.6))
-                                    .bg(cx.theme().primary.alpha(0.08)),
-                            )
-                            .into_any_element(),
-                    );
-                    lifted = Some(
-                        self.render_cell(ix, editable, window, cx)
-                            .left(px(from.x as f32 * column + delta.x.as_f32()))
-                            .top(px(from.y + delta.y.as_f32()))
-                            .w(px(from.w as f32 * column))
-                            .h(px(from.h))
-                            .opacity(0.9)
-                            .shadow_lg()
-                            .into_any_element(),
-                    );
-                }
-                _ => cells.push(
-                    self.render_cell(ix, editable, window, cx)
-                        .left(share(rect.x))
-                        .top(px(rect.y))
-                        .w(share(rect.w))
-                        .h(px(rect.h))
+            let slot = glide::Spot::from(rect);
+            if let Some((_, spot)) = held.filter(|&(held, _)| held == ix) {
+                let outline = div().absolute().p(px(PAGE_GAP / 2.)).child(
+                    div()
+                        .size_full()
+                        .rounded(px(PANEL_RADIUS))
+                        .border_1()
+                        .border_color(cx.theme().drag_border)
+                        .bg(cx.theme().drop_target),
+                );
+                cells.push(stand(outline, slot).into_any_element());
+                let cell = self.render_cell(ix, editable, window, cx);
+                lifted = Some(
+                    stand(cell, spot)
+                        .opacity(0.9)
+                        .shadow_lg()
                         .into_any_element(),
-                ),
+                );
+                continue;
             }
+            let spot = self.glides.spot(ix, slot, moving, now);
+            let cell = self.render_cell(ix, editable, window, cx);
+            let cell = stand(cell, spot).into_any_element();
+            if settling == Some(ix) {
+                lifted = Some(cell);
+            } else {
+                cells.push(cell);
+            }
+        }
+        if moving && self.glides.under_way(now) {
+            window.request_animation_frame();
         }
         let bounds = self.grid_bounds.clone();
         let dragging = self.drag.is_some();
-        let resizing = self.drag.as_ref().is_some_and(|drag| drag.resize);
+        let hold = self.drag.as_ref().map(|drag| drag.hold);
         let view = cx.entity().downgrade();
         div()
             .w_full()
             .h(px(stack))
             .p(px(PAGE_GAP / 2.))
-            .when(dragging, |this| {
-                this.cursor(if resizing {
-                    CursorStyle::ResizeUpLeftDownRight
-                } else {
-                    CursorStyle::ClosedHand
-                })
-            })
+            .when(editable, |this| this.px(px(PAGE_MARGIN)))
+            .when_some(hold, |this, hold| this.cursor(hold.cursor()))
             .child(
                 div()
                     .relative()
@@ -1799,7 +1867,13 @@ impl Dashboard {
     ) -> Div {
         let boxed = self.plots[ix].kind != "text";
         let group = SharedString::from(format!("dashboard-cell-{ix}"));
-        let corner = editable.then(|| self.render_resize_corner(ix, group.clone(), cx));
+        let handles = editable.then(|| {
+            [
+                self.render_resize_edge(ix, Hold::Right, cx),
+                self.render_resize_edge(ix, Hold::Bottom, cx),
+                self.render_resize_corner(ix, group.clone(), cx),
+            ]
+        });
         div()
             .absolute()
             .p(px(PAGE_GAP / 2.))
@@ -1820,7 +1894,41 @@ impl Dashboard {
                     .children(self.record_card_bounds(ix)),
             )
             .children(self.render_presence_tag(ix, cx))
-            .children(corner)
+            .children(handles.into_iter().flatten())
+    }
+
+    /// A panel's right or bottom edge, which resizes it one way.
+    fn render_resize_edge(&self, ix: usize, hold: Hold, cx: &mut Context<Self>) -> AnyElement {
+        let right = hold == Hold::Right;
+        div()
+            .id((
+                if right {
+                    "dashboard-resize-right"
+                } else {
+                    "dashboard-resize-bottom"
+                },
+                ix,
+            ))
+            .test_support()
+            .absolute()
+            .right_0()
+            .bottom_0()
+            .map(|this| {
+                if right {
+                    this.top_0().w(px(EDGE_HOLD))
+                } else {
+                    this.left_0().h(px(EDGE_HOLD))
+                }
+            })
+            .cursor(hold.cursor())
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                    cx.stop_propagation();
+                    this.begin_drag(ix, hold, event.position, cx);
+                }),
+            )
+            .into_any_element()
     }
 
     /// The mark in a panel's bottom-right corner that resizes it, in sight
@@ -1834,13 +1942,15 @@ impl Dashboard {
         let resizing = self
             .drag
             .as_ref()
-            .is_some_and(|drag| drag.ix == ix && drag.resize);
+            .is_some_and(|drag| drag.ix == ix && drag.hold != Hold::Grip);
         div()
+            .id(("dashboard-resize", ix))
+            .test_support()
             .absolute()
             .right_0()
             .bottom_0()
-            .size(px(18.))
-            .cursor(CursorStyle::ResizeUpLeftDownRight)
+            .size(px(20.))
+            .cursor(Hold::Corner.cursor())
             .when(!resizing, |this| {
                 this.opacity(0.)
                     .group_hover(group, |style| style.opacity(1.))
@@ -1860,20 +1970,20 @@ impl Dashboard {
                 MouseButton::Left,
                 cx.listener(move |this, event: &MouseDownEvent, _, cx| {
                     cx.stop_propagation();
-                    this.begin_drag(ix, true, event.position, cx);
+                    this.begin_drag(ix, Hold::Corner, event.position, cx);
                 }),
             )
             .into_any_element()
     }
 
-    /// Take hold of panel `ix` — by its grip to move it, by its corner to
-    /// resize it. Every panel's height is rounded to whole grid rows and its
+    /// Take hold of panel `ix` — by its grip to move it, by its corner or an
+    /// edge to resize it. Every panel's height is rounded to whole grid rows and its
     /// column fixed, as letting go will write them, so what moves while the
     /// panel is held is what will be saved.
     fn begin_drag(
         &mut self,
         ix: usize,
-        resize: bool,
+        hold: Hold,
         pointer: Point<Pixels>,
         cx: &mut Context<Self>,
     ) {
@@ -1913,7 +2023,7 @@ impl Dashboard {
         };
         self.drag = Some(GridDrag {
             ix,
-            resize,
+            hold,
             start: pointer,
             start_scroll: self.wheel.stack().offset().y,
             from: base_rects[at],
@@ -1952,9 +2062,14 @@ impl Dashboard {
             event.position.x - drag.start.x,
             event.position.y - drag.start.y + (drag.start_scroll - offset),
         );
+        let delta = match drag.hold {
+            Hold::Right => point(delta.x, px(0.)),
+            Hold::Bottom => point(px(0.), delta.y),
+            Hold::Grip | Hold::Corner => delta,
+        };
         drag.delta = delta;
         let from = drag.from;
-        if drag.resize {
+        if drag.hold != Hold::Grip {
             let right = (from.x + from.w) as f32 + delta.x.as_f32() / column;
             let width = (right.round() - from.x as f32)
                 .clamp(1., (model::GRID_COLUMNS - from.x) as f32) as u8;
@@ -2020,6 +2135,7 @@ impl Dashboard {
         let Some(drag) = self.drag.take() else {
             return;
         };
+        self.glides.release(drag.ix, cx.background_executor().now());
         cx.notify();
         if drag.preview == drag.base {
             return;
@@ -3830,7 +3946,12 @@ plot "c" { type = "text" title = "Notes" }
             let start = point(px(200.), px(200.));
             cx.update_window(window, |_, window, cx| {
                 view.update(cx, |this, cx| {
-                    this.begin_drag(ix, resize, start, cx);
+                    let hold = if resize {
+                        super::super::Hold::Corner
+                    } else {
+                        super::super::Hold::Grip
+                    };
+                    this.begin_drag(ix, hold, start, cx);
                     let event = MouseMoveEvent {
                         position: start + by,
                         pressed_button: Some(MouseButton::Left),
@@ -3864,6 +3985,93 @@ plot "c" { type = "text" title = "Notes" }
                     })
                     .collect()
             })
+        }
+
+        /// By the pointer alone, at the edge of a tab that scrolls: the
+        /// scrollbar is not over the handles, and let go a plot slides home.
+        #[gpui_kit::test]
+        fn the_pointer_resizes_and_carries_plots_in_a_tab_that_scrolls(cx: &mut TestAppContext) {
+            use gpui_kit::test::TestWindowExt as _;
+            use gpui_kit::{point, px, AppContext as _};
+            cx.executor().allow_parking();
+            let _guard = crate::compute::db::connection_guard();
+            crate::storage::history::with_test_history(|| {
+                crate::compute::db::open_memory().unwrap();
+                let dir = std::env::temp_dir()
+                    .join(format!("ducklocal_grid_pointer_{}", std::process::id()));
+                let _ = std::fs::remove_dir_all(&dir);
+                std::fs::create_dir_all(&dir).unwrap();
+                let spec = dir.join("grid.dash");
+                std::fs::write(
+                    &spec,
+                    r#"query "q" { sql = "SELECT range AS n FROM range(30)" }
+plot "wide" { type = "line" query = query.q x = n y = n width = 12 }
+plot "left" { type = "bar" query = query.q x = n y = n width = 4 }
+plot "rows" { type = "table" query = query.q width = 8 }
+plot "last" { type = "bar" query = query.q x = n y = n width = 6 }
+"#,
+                )
+                .unwrap();
+                let (window, view) = open(cx, &spec);
+                settled(cx, &view);
+                frame(cx, window);
+                frame(cx, window);
+                let column = cx
+                    .read(|cx| view.read(cx).grid_bounds.get().unwrap().size.width.as_f32() / 12.);
+                let pull = |cx: &mut TestAppContext, id: (&'static str, usize), x: f32, y: f32| {
+                    cx.update_window(window, |_, window, cx| {
+                        window.render_frame(cx);
+                        let from = window.find(id).bounds().center();
+                        window.drag(from, from + point(px(x * column), px(y * 30.)), cx);
+                    })
+                    .unwrap();
+                    // Settled, the handles are where the plots are again.
+                    cx.executor()
+                        .advance_clock(std::time::Duration::from_millis(400));
+                    frame(cx, window);
+                };
+                // (left, width, top, height) of a plot.
+                let at = |cx: &TestAppContext, name: &str| {
+                    let all = stands(cx, &view);
+                    let s = all.iter().find(|s| s.0 == name).unwrap();
+                    (s.1, s.2, s.3, s.4)
+                };
+
+                let (_, _, _, tall) = at(cx, "wide");
+                pull(cx, ("dashboard-resize", 0), -4., -2.);
+                assert_eq!(at(cx, "wide"), (0, 8, 0, tall - 2), "by the corner");
+                pull(cx, ("dashboard-resize-right", 0), 4., 3.);
+                assert_eq!(at(cx, "wide"), (0, 12, 0, tall - 2), "width alone");
+                pull(cx, ("dashboard-resize-bottom", 0), -3., -1.);
+                assert_eq!(at(cx, "wide"), (0, 12, 0, tall - 3), "height alone");
+
+                // Carried left of where it was, the table goes first on the
+                // row, and is drawn on its way there once let go.
+                let (_, width, top, _) = at(cx, "rows");
+                cx.update_window(window, |_, window, cx| {
+                    let from = window.find(("dashboard-move", 2usize)).bounds().center();
+                    window.drag(from, from + point(px(-4. * column), px(-10.)), cx);
+                })
+                .unwrap();
+                assert_eq!(at(cx, "rows").0, 0);
+                let drawn = |cx: &mut TestAppContext| {
+                    cx.update_window(window, |_, window, cx| {
+                        window.render_frame(cx);
+                        window.find(("dashboard-move", 2usize)).bounds().origin
+                    })
+                    .unwrap()
+                };
+                let released = drawn(cx);
+                cx.executor()
+                    .advance_clock(std::time::Duration::from_millis(400));
+                let home = drawn(cx);
+                assert!(released != home, "slides rather than jumps");
+                assert_eq!(drawn(cx), home);
+                let rows = at(cx, "rows");
+                assert_eq!((rows.0, rows.1, rows.2), (0, width, top));
+                assert!(cx.read(|cx| view.read(cx).is_dirty(cx)));
+                let _ = std::fs::remove_dir_all(&dir);
+            });
         }
 
         #[gpui_kit::test]
