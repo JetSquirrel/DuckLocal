@@ -982,6 +982,7 @@ static STRINGS: &[(&str, &str, &str)] = &[
     ),
     ("workspace.stop.tooltip", "中断正在运行的查询", "Interrupt the running query"),
     ("workspace.format.tooltip", "格式化当前 SQL", "Format current SQL"),
+    ("notify.format.kept", "SQL 保持原样：重新排版会改变它的含义。", "SQL left as it was: laying it out again would change what it means."),
     ("workspace.explain.tooltip", "查看查询计划", "View query plan"),
     (
         "workspace.profile.tooltip",
