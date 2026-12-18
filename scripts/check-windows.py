@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Verify the shipped Windows GUI subsystem, duck icon and redirected CLI.
+"""Verify the shipped Windows GUI subsystem, linked-in C runtime, duck icon and CLI.
 
 Run on Windows: python scripts/check-windows.py target/release/ducklocal.exe
 Only Python's standard library is needed; no GUI is launched.
@@ -14,6 +14,30 @@ import subprocess
 import sys
 
 
+def imported_dlls(data, pe):
+    """Lowercased names of the DLLs in a PE32+ file's import directory."""
+    optional = pe + 24
+    assert struct.unpack_from("<H", data, optional)[0] == 0x20B, "Expected a PE32+ executable"
+    import_rva = struct.unpack_from("<I", data, optional + 112 + 8)[0]
+    sections_count = struct.unpack_from("<H", data, pe + 6)[0]
+    sections = optional + struct.unpack_from("<H", data, pe + 20)[0]
+
+    def offset(rva):
+        for i in range(sections_count):
+            size, address, raw_size, raw = struct.unpack_from("<IIII", data, sections + i * 40 + 8)
+            if address <= rva < address + max(size, raw_size):
+                return raw + rva - address
+        raise AssertionError(f"RVA {rva:#x} is in no section")
+
+    names = []
+    descriptor = offset(import_rva)
+    while name_rva := struct.unpack_from("<I", data, descriptor + 12)[0]:
+        start = offset(name_rva)
+        names.append(data[start:data.index(b"\0", start)].decode("ascii").lower())
+        descriptor += 20
+    return names
+
+
 def verify(exe):
     data = exe.read_bytes()
     assert data[:2] == b"MZ", "Missing DOS header"
@@ -21,6 +45,11 @@ def verify(exe):
     assert data[pe:pe + 4] == b"PE\0\0", "Missing PE header"
     subsystem = struct.unpack_from("<H", data, pe + 24 + 68)[0]
     assert subsystem == 2, f"Expected Windows GUI subsystem (2), got {subsystem}"
+    # The C/C++ runtime is linked in (.cargo/config.toml): an old system copy
+    # of MSVCP140.dll crashed DuckDB on startup (issue #158).
+    runtime = [dll for dll in imported_dlls(data, pe)
+               if dll.startswith(("msvcp140", "vcruntime140", "api-ms-win-crt-"))]
+    assert not runtime, f"Executable loads the C/C++ runtime from the system: {runtime}"
 
     kernel = ctypes.WinDLL("kernel32", use_last_error=True)
     kernel.LoadLibraryExW.argtypes = [wintypes.LPCWSTR, ctypes.c_void_p, wintypes.DWORD]

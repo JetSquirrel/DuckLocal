@@ -8,3 +8,11 @@
 [env]
 MACOSX_DEPLOYMENT_TARGET = "12.0"
 
+
+# Link the C and C++ runtime into the Windows executable instead of loading
+# MSVCP140.dll and VCRUNTIME140.dll from the system. DuckDB's C++ is built
+# with the runner's newer MSVC, and an older runtime that another program
+# installed crashes it on startup (issue #158). `cc` builds DuckDB with /MT
+# to match. scripts/check-windows.py fails the build if those DLLs come back.
+[target.'cfg(all(windows, target_env = "msvc"))']
+rustflags = ["-C", "target-feature=+crt-static"]
