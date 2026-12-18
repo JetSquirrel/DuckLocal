@@ -127,3 +127,7 @@ opt-level = 3
 
 [profile.dev.package."*"]
 opt-level = 3
+
+# Keep X11 input working with fcitx 4 COMPOUND_TEXT. See vendor/README.md.
+[patch.crates-io]
+zed-xim = { path = "vendor/zed-xim" }
