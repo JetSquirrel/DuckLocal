@@ -120,6 +120,8 @@ pub struct PreparedPlot {
     pub geo: Option<Arc<GeoData>>,
     /// A `timeline`'s events.
     pub timeline: Option<Arc<super::timeline::Timeline>>,
+    /// A `shape`'s panels of geometry.
+    pub shapes: Option<Arc<super::shape::Shapes>>,
     /// A `card`'s value, ready to show.
     pub card: Option<SharedString>,
     /// A `card`'s change, when it names a `delta` and its row holds a number.
@@ -194,6 +196,60 @@ fn histogram(result: &QueryResult, x_ix: usize, base: PreparedPlot) -> PreparedP
         label_name: column.name.clone(),
         series_names: vec![crate::i18n::tr("chart.histogram.rows").to_string()],
         points,
+        notice: crate::i18n::join_all(&notices),
+        ..base
+    }
+}
+
+/// A shape plot of the query's rows: its geometry, colours and facets, and
+/// what was left out of it.
+fn shape_plot(plot: &Plot, result: &QueryResult, base: PreparedPlot) -> PreparedPlot {
+    let find = |name: &str| {
+        result
+            .columns
+            .iter()
+            .position(|column| column.name.eq_ignore_ascii_case(name))
+            .ok_or_else(|| missing_column(name, result))
+    };
+    let columns = (|| -> Result<_, String> {
+        let geometry = plot.geometry.as_deref().map(find).transpose()?;
+        let xy = match (geometry, plot.y.as_deref()) {
+            (None, Some(y)) if !plot.x.is_empty() => Some((find(&plot.x)?, find(y)?)),
+            _ => None,
+        };
+        Ok(super::shape::Columns {
+            geometry,
+            xy,
+            color: plot.color.as_deref().map(find).transpose()?,
+            facet: plot.facet.as_deref().map(find).transpose()?,
+            tooltip: plot
+                .tooltip
+                .iter()
+                .flatten()
+                .map(|name| find(name))
+                .collect::<Result<Vec<_>, _>>()?,
+        })
+    })();
+    let columns = match columns {
+        Ok(columns) => columns,
+        Err(message) => {
+            return PreparedPlot {
+                failure: Some(message),
+                ..base
+            }
+        }
+    };
+    let shapes = super::shape::build(result, &columns, plot.contours.unwrap_or(0), plot.bandwidth);
+    let mut notices = Vec::new();
+    if result.truncated {
+        notices.push(truncated_notice(result));
+    }
+    notices.extend(shapes.notices());
+    if let Some(name) = &shapes.color_name {
+        notices.push(trf("shape.colored_by", &[name]));
+    }
+    PreparedPlot {
+        shapes: Some(Arc::new(shapes)),
         notice: crate::i18n::join_all(&notices),
         ..base
     }
@@ -387,6 +443,7 @@ pub(crate) fn prepare<R: std::borrow::Borrow<QueryResult>>(
         pie: Vec::new(),
         geo: None,
         timeline: None,
+        shapes: None,
         card: None,
         delta: None,
         note: None,
@@ -431,6 +488,9 @@ pub(crate) fn prepare<R: std::borrow::Borrow<QueryResult>>(
     };
     if plot.kind == "timeline" {
         return timeline_plot(plot, result, base(None));
+    }
+    if plot.kind == "shape" {
+        return shape_plot(plot, result, base(None));
     }
     if plot.kind == "card" {
         let ix = match plot.value.as_deref() {
@@ -874,6 +934,7 @@ pub(crate) fn prepare<R: std::borrow::Borrow<QueryResult>>(
         pie,
         geo: None,
         timeline: None,
+        shapes: None,
         card: None,
         delta: None,
         note: None,
@@ -1245,13 +1306,25 @@ impl PreparedPlot {
             "table" | "card" | "text" => None,
             "pie" => Some(self.pie.len()),
             "map" => Some(self.geo.as_ref().map_or(0, |geo| geo.point_count())),
+            // Every item drawn, across the facets.
+            "shape" => Some(self.shapes.as_ref().map_or(0, |shapes| {
+                shapes.panels.iter().map(|panel| panel.items.len()).sum()
+            })),
+            "timeline" => Some(
+                self.timeline
+                    .as_ref()
+                    .map_or(0, |timeline| timeline.events.len()),
+            ),
             _ => Some(self.points.len()),
         };
         serde_json::json!({
             "source_rows": result.map(|result| result.rows.len()),
             "query_truncated": result.map(|result| result.truncated),
             "plotted_points": plotted,
-            "series": self.series_names.len(),
+            "series": match self.kind.as_str() {
+                "shape" => self.shapes.as_ref().map_or(0, |shapes| shapes.panels.len()),
+                _ => self.series_names.len(),
+            },
             "x_scale": match (&self.x_values, self.x_is_time) {
                 (Some(_), true) => "time",
                 (Some(_), false) => "number",
@@ -1714,6 +1787,10 @@ mod tests {
             delta_format: None,
             down_is_good: false,
             caption: None,
+            geometry: None,
+            facet: None,
+            contours: None,
+            bandwidth: None,
             text: None,
             width: None,
             left: None,

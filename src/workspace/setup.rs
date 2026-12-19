@@ -455,6 +455,10 @@ pub fn agent_prompt() -> String {
          - See what there is to query, with columns, before writing SQL: \
          `{command} schema ./data/` (or `--database file.duckdb`).\n\
          - Profile what you will chart or summarize: `{command} schema data.csv --stats`.\n\
+         - To chart, map or build a dashboard, make it in DuckLocal: write a `.dash` spec \
+         (bar, line, scatter, heatmap, map, shapes, table, card…), validate it with \
+         `{command} check FILE`, which also documents the blocks, then show it to me with \
+         `{command} open FILE`.\n\
          - To see what I have open in the DuckLocal window: `{command} open --state`.\n\
          - Compute totals in SQL, not from sample rows; check `truncated` in the output.\n\
          - Use `--format md` for a table to show me, JSON when you parse it.\n\

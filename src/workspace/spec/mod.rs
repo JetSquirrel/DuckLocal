@@ -49,6 +49,7 @@ pub mod plot;
 pub mod prepare;
 pub mod presence;
 pub mod proposal;
+pub mod shape;
 pub mod source;
 pub mod syntax;
 pub mod tabs;

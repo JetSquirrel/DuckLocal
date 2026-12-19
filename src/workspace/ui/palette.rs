@@ -81,6 +81,20 @@ const RAMP: [u32; 13] = [
     0x1c5cab, 0x184f95, 0x104281, 0x0d366b,
 ];
 
+/// The light ramp's colour at `t`, as `0xrrggbb`: for drawings written out,
+/// such as the HTML export's SVG, which have no theme to ask.
+pub(crate) fn sequential_light_hex(t: f32) -> u32 {
+    let t = if t.is_finite() { t.clamp(0., 1.) } else { 0. };
+    let at = t * (RAMP.len() - 1) as f32;
+    let (lo, hi) = (at.floor() as usize, at.ceil() as usize);
+    let mix = at - lo as f32;
+    [16u32, 8, 0].into_iter().fold(0, |out, shift| {
+        let a = ((RAMP[lo] >> shift) & 0xff) as f32;
+        let b = ((RAMP[hi] >> shift) & 0xff) as f32;
+        out | (((a + (b - a) * mix).round() as u32) << shift)
+    })
+}
+
 /// A magnitude's colour, `t` from 0 (the least) to 1 (the most), and the ink
 /// a value written on it reads in. More is darker on a light surface and
 /// lighter on a dark one, so the least always recedes into the surface

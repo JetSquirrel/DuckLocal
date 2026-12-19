@@ -66,6 +66,7 @@ pub(crate) const PLOT_TYPES: &[&str] = &[
     "heatmap",
     "histogram",
     "map",
+    "shape",
     "timeline",
     "table",
     "card",
@@ -75,6 +76,22 @@ pub(crate) const PLOT_TYPES: &[&str] = &[
 /// The attributes a `timeline` takes besides type, query, title, description
 /// and width.
 const TIMELINE_ATTRS: &[&str] = &["x", "series", "caption", "tooltip"];
+
+/// The attributes a `shape` takes besides type, query, title, description
+/// and the grid's.
+const SHAPE_ATTRS: &[&str] = &[
+    "geometry",
+    "x",
+    "y",
+    "color",
+    "facet",
+    "contours",
+    "bandwidth",
+    "tooltip",
+];
+
+/// The attributes only a `shape` takes.
+const SHAPE_ONLY_ATTRS: &[&str] = &["geometry", "facet", "contours", "bandwidth"];
 
 /// The attributes only a `map` takes.
 const MAP_ATTRS: &[&str] = &["lat", "lng", "color", "size", "size_scale", "tooltip"];
@@ -242,6 +259,14 @@ pub(crate) struct Plot {
     pub size_scale: Option<String>,
     /// The columns a `map`'s tooltip lists; `None` picks the numbers.
     pub tooltip: Option<Vec<String>>,
+    /// A `shape`'s WKT column; without it, `x` and `y` place points.
+    pub geometry: Option<String>,
+    /// The column a `shape` splits into small multiples by.
+    pub facet: Option<String>,
+    /// How many density bands a `shape` draws under its points; 0 for none.
+    pub contours: Option<u32>,
+    /// The density's smoothing, in the geometry's own units.
+    pub bandwidth: Option<f64>,
     /// The column a `card` shows; `None` shows the first.
     pub value: Option<String>,
     /// The line under a `card`'s value.
@@ -1279,6 +1304,10 @@ fn plot(block: &Block, diagnostics: &mut Vec<Diagnostic>) -> Plot {
     let mut down_is_good = false;
     let mut text = None;
     let mut caption = None;
+    let mut geometry = None;
+    let mut facet = None;
+    let mut contours = None;
+    let mut bandwidth = None;
     let mut width = None;
     let mut left = None;
     let mut height = None;
@@ -1373,6 +1402,33 @@ fn plot(block: &Block, diagnostics: &mut Vec<Diagnostic>) -> Plot {
                 _ => text = string(attr, diagnostics),
             },
             "caption" => caption = column(attr, diagnostics),
+            "geometry" => geometry = column(attr, diagnostics),
+            "facet" => facet = column(attr, diagnostics),
+            "contours" => match &attr.value {
+                Value::Number(text)
+                    if text
+                        .parse::<u32>()
+                        .is_ok_and(|n| n <= super::shape::MAX_CONTOURS) =>
+                {
+                    contours = text.parse::<u32>().ok()
+                }
+                _ => diagnostics.push(Diagnostic::at_attr(
+                    attr,
+                    format!(
+                        "contours is how many density bands to draw: a whole number from 0 to {}",
+                        super::shape::MAX_CONTOURS
+                    ),
+                )),
+            },
+            "bandwidth" => match &attr.value {
+                Value::Number(text) if text.parse::<f64>().is_ok_and(|h| h > 0.) => {
+                    bandwidth = text.parse::<f64>().ok()
+                }
+                _ => diagnostics.push(Diagnostic::at_attr(
+                    attr,
+                    "bandwidth is how far the density smooths each point, a positive number in the geometry's units",
+                )),
+            },
             "width" => width = grid_width(attr, diagnostics),
             "left" => {
                 left = grid_number(attr, 0, GRID_COLUMNS - 1, diagnostics, || {
@@ -1396,7 +1452,7 @@ fn plot(block: &Block, diagnostics: &mut Vec<Diagnostic>) -> Plot {
             other => diagnostics.push(Diagnostic::at_attr(
                 attr,
                 format!(
-                    "A plot block holds type, query, x, y, series, title, description, width, left, height, format, for a map lat, lng, color, size, size_scale, tooltip, for a card value, note, tone, delta, delta_format, down_is_good, for a timeline caption, and for a text panel text; unknown attribute: {other}{}",
+                    "A plot block holds type, query, x, y, series, title, description, width, left, height, format, for a map lat, lng, color, size, size_scale, tooltip, for a card value, note, tone, delta, delta_format, down_is_good, for a timeline caption, for a shape geometry, facet, contours, bandwidth, and for a text panel text; unknown attribute: {other}{}",
                     did_you_mean(other, super::complete::PLOT_ATTRS)
                 ),
             )),
@@ -1407,6 +1463,7 @@ fn plot(block: &Block, diagnostics: &mut Vec<Diagnostic>) -> Plot {
     let is_card = kind_name == "card";
     let is_text = kind_name == "text";
     let is_timeline = kind_name == "timeline";
+    let is_shape = kind_name == "shape";
     // Attributes the type has no use for are mistakes, not no-ops: a map's
     // `x` or a line's `lat` says the author expects something that will not
     // happen.
@@ -1436,6 +1493,20 @@ fn plot(block: &Block, diagnostics: &mut Vec<Diagnostic>) -> Plot {
                     "A timeline places events by x (a time column), in lanes by series, captioned by caption, with tooltip columns; it takes no {name}"
                 )
             })
+        } else if is_shape {
+            (!matches!(
+                name,
+                "type" | "query" | "title" | "description" | "width" | "left" | "height"
+            ) && !SHAPE_ATTRS.contains(&name))
+            .then(|| {
+                format!(
+                    "A shape draws geometry (or x and y points), coloured by color, split by facet, with contours and tooltip columns; it takes no {name}"
+                )
+            })
+        } else if !kind_name.is_empty() && SHAPE_ONLY_ATTRS.contains(&name) {
+            Some(format!(
+                "{name} is for shape plots; this plot is a {kind_name}"
+            ))
         } else if name == "caption" && !kind_name.is_empty() {
             Some(format!(
                 "caption is for timeline plots; this plot is a {kind_name}"
@@ -1498,7 +1569,7 @@ fn plot(block: &Block, diagnostics: &mut Vec<Diagnostic>) -> Plot {
     // A table shows every column its query returns: it has no axis to name.
     let required: &[&str] = if is_text {
         &["type"]
-    } else if is_map || is_card || kind_name == "table" {
+    } else if is_map || is_card || is_shape || kind_name == "table" {
         &["type", "query"]
     } else {
         &["type", "query", "x"]
@@ -1508,6 +1579,32 @@ fn plot(block: &Block, diagnostics: &mut Vec<Diagnostic>) -> Plot {
             diagnostics.push(Diagnostic::at_block(
                 block,
                 format!("plot block {:?} requires {name}", block.name),
+            ));
+        }
+    }
+    if is_shape && !seen.contains("geometry") && !(seen.contains("x") && seen.contains("y")) {
+        diagnostics.push(Diagnostic::at_block(
+            block,
+            format!(
+                "shape plot {:?} draws nothing: set geometry to a WKT column, or x and y to numeric columns",
+                block.name
+            ),
+        ));
+    }
+    if is_shape && seen.contains("geometry") && (seen.contains("x") || seen.contains("y")) {
+        diagnostics.push(Diagnostic::at_block(
+            block,
+            format!(
+                "shape plot {:?} sets both geometry and x/y: geometry places every row, so drop x and y",
+                block.name
+            ),
+        ));
+    }
+    if is_shape && seen.contains("bandwidth") && contours.unwrap_or(0) == 0 {
+        if let Some(attr) = block.attrs.iter().find(|a| a.name == "bandwidth") {
+            diagnostics.push(Diagnostic::at_attr(
+                attr,
+                "bandwidth smooths the density contours draw; set contours too",
             ));
         }
     }
@@ -1527,7 +1624,7 @@ fn plot(block: &Block, diagnostics: &mut Vec<Diagnostic>) -> Plot {
     if !kind.is_empty()
         && !matches!(
             kind.as_str(),
-            "table" | "map" | "card" | "text" | "histogram" | "timeline"
+            "table" | "map" | "card" | "text" | "histogram" | "timeline" | "shape"
         )
         && y.is_none()
     {
@@ -1560,6 +1657,10 @@ fn plot(block: &Block, diagnostics: &mut Vec<Diagnostic>) -> Plot {
         down_is_good,
         text,
         caption,
+        geometry,
+        facet,
+        contours,
+        bandwidth,
         width,
         left,
         height,
@@ -1928,6 +2029,8 @@ pub(crate) fn check_columns(spec: &Spec, columns: &ColumnLookup) -> Vec<Diagnost
             ("value", plot.value.as_deref()),
             ("delta", plot.delta.as_deref()),
             ("caption", plot.caption.as_deref()),
+            ("geometry", plot.geometry.as_deref()),
+            ("facet", plot.facet.as_deref()),
             (
                 "note",
                 match &plot.note {
@@ -2000,6 +2103,41 @@ pub(crate) fn check_columns(spec: &Spec, columns: &ColumnLookup) -> Vec<Diagnost
                         "histogram {:?} bins x = {:?} ({ty}), which is not numeric",
                         plot.name, plot.x
                     )));
+                }
+            }
+        }
+        // A shape reads WKT text, or two numbers per point.
+        if plot.kind == "shape" {
+            if let Some(column) = &plot.geometry {
+                if let Some((_, ty)) = available
+                    .iter()
+                    .find(|(c, _)| c.eq_ignore_ascii_case(column))
+                {
+                    let upper = ty.to_ascii_uppercase();
+                    if upper.contains("GEOMETRY") || upper == "BLOB" || upper == "WKB_BLOB" {
+                        diagnostics.push(plot.diagnostic(format!(
+                            "shape {:?} reads geometry = {column:?} ({ty}) as WKT text; return ST_AsText({column}) AS {column}",
+                            plot.name
+                        )));
+                    } else if is_numeric(ty) {
+                        diagnostics.push(plot.diagnostic(format!(
+                            "shape {:?} reads geometry = {column:?} ({ty}), a number; geometry is WKT text such as 'POLYGON ((0 0, 1 0, 1 1, 0 0))'",
+                            plot.name
+                        )));
+                    }
+                }
+            }
+            if !plot.x.is_empty() {
+                if let Some((_, ty)) = available
+                    .iter()
+                    .find(|(c, _)| c.eq_ignore_ascii_case(&plot.x))
+                {
+                    if !is_numeric(ty) {
+                        diagnostics.push(plot.diagnostic(format!(
+                            "shape {:?} places points by x = {:?} ({ty}), which is not numeric",
+                            plot.name, plot.x
+                        )));
+                    }
                 }
             }
         }
@@ -2675,6 +2813,69 @@ plot "raw" {
   x     = timestamp
 }
 "#;
+
+    #[test]
+    fn a_shape_takes_geometry_or_x_and_y_and_its_own_attributes() {
+        let source = r#"
+query "q" { sql = "SELECT wkt, shift, n FROM t" }
+plot "park" {
+  type      = "shape"
+  query     = query.q
+  geometry  = wkt
+  facet     = shift
+  color     = n
+  contours  = 6
+  bandwidth = 70
+  tooltip   = [n]
+  height    = 20
+}
+"#;
+        let spec = validate_ok(source);
+        let plot = &spec.plots[0];
+        assert_eq!(
+            (plot.geometry.as_deref(), plot.facet.as_deref()),
+            (Some("wkt"), Some("shift"))
+        );
+        assert_eq!((plot.contours, plot.bandwidth), (Some(6), Some(70.)));
+        let has = |source: &str, words: &str| {
+            let found = validate_err(source);
+            assert!(found.iter().any(|d| d.message.contains(words)), "{found:?}");
+        };
+        has(
+            &source.replace("  geometry  = wkt\n", ""),
+            "draws nothing: set geometry",
+        );
+        assert!(
+            validate_ok(&source.replace("  geometry  = wkt\n", "  x = a\n  y = b\n")).plots[0]
+                .geometry
+                .is_none()
+        );
+        has(
+            &source.replace("  geometry  = wkt\n", "  geometry  = wkt\n  x = a\n"),
+            "sets both geometry and x/y",
+        );
+        has(
+            &source.replace("  contours  = 6\n", ""),
+            "bandwidth smooths the density",
+        );
+        has(
+            &source.replace("contours  = 6", "contours  = 40"),
+            "contours is how many density bands",
+        );
+        has(
+            &source.replace("  tooltip   = [n]\n", "  series = n\n"),
+            "A shape draws geometry",
+        );
+        has(
+            &source
+                .replace("\"shape\"", "\"bar\"")
+                .replace("  geometry  = wkt\n", "  x = wkt\n  y = n\n")
+                .replace("  contours  = 6\n  bandwidth = 70\n", "")
+                .replace("  color     = n\n", "")
+                .replace("  tooltip   = [n]\n", ""),
+            "facet is for shape plots",
+        );
+    }
 
     #[test]
     fn a_timeline_takes_a_time_lanes_a_caption_and_a_tooltip() {

@@ -19,7 +19,7 @@ Usage:
   ducklocal query [OPTIONS]     Run one SQL statement, print JSON
   ducklocal schema [PATH ...]   Relations and columns; --stats per column
   ducklocal open [OPTIONS]      Show work in the window; --state reads it back
-  ducklocal check FILE          Validate a .dash dashboard spec
+  ducklocal check FILE          Check a .dash dashboard: charts, maps, shapes, tables
   ducklocal notebook run FILE   Run a .sql notebook's cells; `cells` lists them
   ducklocal metrics [MODEL]     A semantic model's metrics; compile or query them
   ducklocal comments FILE       Read and answer review comments on a dashboard

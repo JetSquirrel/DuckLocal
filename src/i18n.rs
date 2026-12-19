@@ -1781,6 +1781,23 @@ static STRINGS: &[(&str, &str, &str)] = &[
         "{} rows have a time that can't be read and are not drawn",
     ),
     (
+        "shape.skipped",
+        "{} 行的几何无法读取（需要 WKT 文本或数值 x/y），未画出",
+        "{} rows have no geometry it can read (WKT text, or numeric x and y), left out",
+    ),
+    (
+        "shape.capped",
+        "行数过多，只画前 {} 行（共 {} 行）",
+        "Too many rows: the first {} of {} drawn",
+    ),
+    (
+        "shape.facets_left_out",
+        "最多 {} 个分面，另有 {} 个未画出",
+        "At most {} facets: {} more left out",
+    ),
+    ("shape.row", "第 {} 行", "Row {}"),
+    ("shape.colored_by", "按 {} 着色", "Coloured by {}"),
+    (
         "timeline.thinned",
         "事件过多，按时间均匀显示 {} 个（共 {} 个）",
         "Too many events: {} of {} shown, evenly over the time",

@@ -85,6 +85,13 @@ pub(super) fn chart_element(plot_ix: usize, plot: &PreparedPlot, cx: &App) -> An
             Some(timeline) => crate::workspace::spec::timeline::render(&plot.name, timeline, cx),
             None => empty_chart(cx),
         },
+        "shape" => match &plot.shapes {
+            Some(shapes) => {
+                crate::workspace::spec::shape::ShapePlot::new(named_id(), shapes.clone())
+                    .into_any_element()
+            }
+            None => empty_chart(cx),
+        },
         // Every bar draws on the hand-built chart, one series or several: it
         // colours by series, and lays a category axis on its side rather than
         // drop the labels that do not fit.
@@ -357,6 +364,7 @@ pub(crate) fn standalone_plot(key: usize, plot: &PreparedPlot, cx: &App) -> AnyE
     }
     let is_empty = match plot.kind.as_str() {
         "map" => plot.geo.as_ref().is_none_or(|geo| geo.point_count() == 0),
+        "shape" => plot.shapes.as_ref().is_none_or(|shapes| shapes.is_empty()),
         "timeline" => plot
             .timeline
             .as_ref()
@@ -391,6 +399,11 @@ pub(crate) fn standalone_plot(key: usize, plot: &PreparedPlot, cx: &App) -> AnyE
                 .1;
             }
             "heatmap" => legend = heat_key(&plot.points, plot.format, cx),
+            "shape" => {
+                if let Some(shapes) = &plot.shapes {
+                    legend = crate::workspace::spec::shape::legend(shapes, cx);
+                }
+            }
             _ if plot.series_names.len() > 1 => {
                 legend = plot
                     .series_names

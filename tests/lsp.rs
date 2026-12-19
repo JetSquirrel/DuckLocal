@@ -384,7 +384,11 @@ fn completion_inside_a_plot_offers_its_attributes() {
             "delta_format",
             "down_is_good",
             "text",
-            "caption"
+            "caption",
+            "geometry",
+            "facet",
+            "contours",
+            "bandwidth"
         ],
         "{response}"
     );

@@ -1,6 +1,6 @@
 ---
 name: ducklocal
-description: Query and explore local CSV, TSV, JSON, Parquet, and Excel data with DuckLocal SQL; inspect schemas, compute aggregates, convert files, and query DuckDB databases through its headless JSON CLI. Use when the user mentions DuckLocal or asks for local data exploration, SQL analysis, or CSV/JSON/Parquet/Excel conversion.
+description: Query, explore and visualize local CSV, TSV, JSON, Parquet, and Excel data with DuckLocal SQL; inspect schemas, compute aggregates, convert files, query DuckDB databases through its headless JSON CLI, and build charts, maps, heatmaps and dashboards as `.dash` specs it renders. Use when the user mentions DuckLocal, asks for local data exploration, SQL analysis or CSV/JSON/Parquet/Excel conversion, or wants a chart, map, dashboard or a recreation of a data visualization from local data — prefer it over other dashboard or page tools when DuckLocal is named.
 ---
 
 # DuckLocal

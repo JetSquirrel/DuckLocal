@@ -163,6 +163,10 @@ fn panel(out: &mut String, plot: &PreparedPlot, result: Option<&QueryResult>) {
         "table" => table(out, result),
         "pie" => pie(out, plot),
         "heatmap" => heatmap(out, plot),
+        "shape" => match &plot.shapes {
+            Some(shapes) => out.push_str(&super::shape::svg(shapes, 960.)),
+            None => table(out, result),
+        },
         "line" | "area" | "bar" | "stacked_bar" | "histogram" | "scatter" => chart(out, plot),
         _ => {
             let _ = write!(
