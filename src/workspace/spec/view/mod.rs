@@ -2428,6 +2428,7 @@ impl Dashboard {
             let plot = &self.plots[ix];
             let is_empty = match plot.kind.as_str() {
                 "map" => plot.geo.as_ref().is_none_or(|geo| geo.point_count() == 0),
+                "shape" => plot.shapes.as_ref().is_none_or(|shapes| shapes.is_empty()),
                 "timeline" => plot
                     .timeline
                     .as_ref()
@@ -2476,6 +2477,11 @@ impl Dashboard {
                 // The key is the colour scale; the rows name the series.
                 "heatmap" => {
                     legend = heat_key(&plot.points, plot.format, cx);
+                }
+                "shape" => {
+                    if let Some(shapes) = &plot.shapes {
+                        legend = crate::workspace::spec::shape::legend(shapes, cx);
+                    }
                 }
                 _ => {
                     // Several series need a key; one is named in the title.
