@@ -27,6 +27,10 @@ jobs:
 
       - name: Cache cargo artifacts
         uses: Swatinem/rust-cache@v2
+        with:
+          # Pull requests restore main's cache but do not save their own: the
+          # repository's 10 GB of cache space goes to main and to releases.
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       # Before the build, because a mixed revision fails as a wall of trait
       # errors that names no cause, and this names it in a second.
@@ -94,6 +98,7 @@ jobs:
         uses: Swatinem/rust-cache@v2
         with:
           cache-on-failure: true
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       # The packages gpui-kit's own CI installs for its Linux build.
       - name: Install system libraries

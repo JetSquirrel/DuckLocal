@@ -31,7 +31,10 @@ jobs:
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@v2
         with:
-          key: aarch64-apple-darwin
+          # Restores what release-cache.yml saves on main: a tag cannot read
+          # another tag's cache, so saving one here would only take space.
+          shared-key: release-aarch64-apple-darwin
+          save-if: false
 
       - name: Build release binary
         run: cargo build --release --locked --target aarch64-apple-darwin
@@ -115,7 +118,10 @@ jobs:
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@v2
         with:
-          key: x86_64-unknown-linux-gnu
+          # Restores what release-cache.yml saves on main: a tag cannot read
+          # another tag's cache, so saving one here would only take space.
+          shared-key: release-x86_64-unknown-linux-gnu
+          save-if: false
 
       - name: Install system libraries
         run: |
@@ -157,7 +163,10 @@ jobs:
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@v2
         with:
-          key: x86_64-pc-windows-msvc
+          # Restores what release-cache.yml saves on main: a tag cannot read
+          # another tag's cache, so saving one here would only take space.
+          shared-key: release-x86_64-pc-windows-msvc
+          save-if: false
 
       - name: Build release binary
         run: cargo build --release --locked

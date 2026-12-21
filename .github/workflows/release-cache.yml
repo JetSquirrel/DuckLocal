@@ -1,0 +1,75 @@
+name: Release cache
+
+# Release builds run on a tag, and a run can read only the caches of its own
+# ref and of main. A cache one tag saves is invisible to the next tag, so
+# every release compiled DuckDB's C++ from scratch (10 to 19 minutes a job).
+# This builds the release profile on main whenever the dependencies change,
+# and release.yml restores what it saves through the same shared-key.
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - Cargo.lock
+      - Cargo.toml
+      - '**/Cargo.toml'
+      - .cargo/config.toml
+      - .github/workflows/release-cache.yml
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: true
+
+jobs:
+  warm:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Keys, runners and build commands match release.yml job by job.
+          - os: macos-15
+            key: release-aarch64-apple-darwin
+            target: aarch64-apple-darwin
+          - os: ubuntu-22.04
+            key: release-x86_64-unknown-linux-gnu
+          - os: windows-latest
+            key: release-x86_64-pc-windows-msvc
+    runs-on: ${{ matrix.os }}
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: ${{ matrix.key }}
+
+      - name: Install system libraries
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            gcc g++ clang libfontconfig-dev libwayland-dev \
+            libxkbcommon-x11-dev libx11-xcb-dev libssl-dev libzstd-dev \
+            libvulkan1
+
+      - name: Build release binary
+        if: matrix.target == ''
+        run: cargo build --release --locked
+
+      # The Quick Look engine too: package-macos.sh builds it in the release,
+      # and its dependencies belong in the same cache.
+      - name: Build release binary and Quick Look engine
+        if: matrix.target != ''
+        run: |
+          cargo build --release --locked --target ${{ matrix.target }}
+          cargo build --release --locked -p ducklocal-quicklook --target ${{ matrix.target }}
