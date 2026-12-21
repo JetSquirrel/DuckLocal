@@ -46,6 +46,11 @@ jobs:
       - name: Clippy
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
 
+      # The scroll bench builds only with its feature, so nothing above
+      # compiles it; it broke unnoticed once when an API it used changed.
+      - name: Clippy with the scroll bench
+        run: cargo clippy --locked --bin ducklocal --features scroll-bench -- -D warnings
+
       # --workspace: the Quick Look engine (quicklook/) is a crate of its
       # own, and a plain `cargo test` covers only the app.
       - name: Run tests
