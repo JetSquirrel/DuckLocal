@@ -1176,6 +1176,39 @@ pub struct ResultsPanel {
 }
 
 impl ResultsPanel {
+    /// The grid's vertical and horizontal scroll offsets, for the scroll
+    /// bench to tell whether a wheel event moved it.
+    #[cfg(feature = "scroll-bench")]
+    pub(crate) fn scroll_position(&self, cx: &App) -> (f32, f32) {
+        let table = self.table.read(cx);
+        let y = table
+            .vertical_scroll_handle
+            .0
+            .borrow()
+            .base_handle
+            .offset()
+            .y;
+        let x = table.horizontal_scroll_handle.base_handle().offset().x;
+        (f32::from(y), f32::from(x))
+    }
+
+    /// Scroll the grid back to its start on the axes named.
+    #[cfg(feature = "scroll-bench")]
+    pub(crate) fn scroll_back(&mut self, x: bool, y: bool, cx: &mut Context<Self>) {
+        self.table.update(cx, |table, cx| {
+            if y {
+                table
+                    .vertical_scroll_handle
+                    .scroll_to_item(0, ScrollStrategy::Top);
+            }
+            if x {
+                let handle = table.horizontal_scroll_handle.base_handle();
+                handle.set_offset(point(px(0.), handle.offset().y));
+            }
+            cx.notify();
+        });
+    }
+
     /// What the panel shows, for `ducklocal open --state`: the result's shape and
     /// its first rows, or the error, or what the run changed.
     pub fn summary(&self) -> serde_json::Value {
