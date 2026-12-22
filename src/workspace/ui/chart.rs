@@ -1,9 +1,9 @@
 //! Chart tab of the results panel: renders the current row set as a chart.
 //! The kind is picked by the user, or by `ChartKind::Auto`: a latitude and a
 //! longitude column → a map ([`crate::workspace::ui::geo`]); first column temporal →
-//! multi-series area chart (time series, one series per numeric column);
+//! multi-series line chart (time series, one series per numeric column);
 //! otherwise bar chart — first column as the band label, numeric columns as
-//! the values. Line, scatter and pie are a click away.
+//! the values. Area, scatter and pie are a click away.
 //!
 //! Deriving chart data walks every result row, so it happens once per result
 //! set (`ChartData::prepare`) and is cached by the results panel. The panel
@@ -639,7 +639,7 @@ impl ChartData {
     }
 
     /// The concrete kind `kind` draws for this result: `Auto` picks the map
-    /// when there are coordinates, an area chart over time, bars otherwise;
+    /// when there are coordinates, a line chart over time, bars otherwise;
     /// a kind this result cannot draw (a map without coordinates, kept from a
     /// previous result) falls back to `Auto`'s pick.
     pub fn resolve(&self, kind: ChartKind) -> ChartKind {
@@ -649,7 +649,7 @@ impl ChartData {
         if self.geo.is_some() {
             ChartKind::Map
         } else if self.is_time_series {
-            ChartKind::Area
+            ChartKind::Line
         } else {
             ChartKind::Bar
         }
@@ -1639,8 +1639,10 @@ mod tests {
             ]),
             Vec::from([Vec::from(["2026-09-09", "1.5"])]),
         ));
-        assert_eq!(data.resolve(ChartKind::Map), ChartKind::Area);
-        assert_eq!(data.resolve(ChartKind::Pie), ChartKind::Area);
+        assert_eq!(data.resolve(ChartKind::Auto), ChartKind::Line);
+        assert_eq!(data.resolve(ChartKind::Area), ChartKind::Area);
+        assert_eq!(data.resolve(ChartKind::Map), ChartKind::Line);
+        assert_eq!(data.resolve(ChartKind::Pie), ChartKind::Line);
         assert_eq!(data.resolve(ChartKind::Line), ChartKind::Line);
     }
 
@@ -1925,11 +1927,11 @@ mod tests {
             agg: Aggregate::Avg,
             series: Some("sensor".into()),
         };
-        // A pie cannot split; the time axis draws its Auto area instead.
+        // A pie cannot split; the time axis draws its Auto line instead.
         let data = encoded(statement, &encoding, ChartKind::Pie).unwrap();
         assert!(data.is_time_series);
         assert!(!data.available_kinds().contains(&ChartKind::Pie));
-        assert_eq!(data.resolve(ChartKind::Pie), ChartKind::Area);
+        assert_eq!(data.resolve(ChartKind::Pie), ChartKind::Line);
         assert_eq!(data.rows.len(), 3);
         assert_eq!(data.series_names.len(), MAX_SERIES);
         assert_eq!(data.series_names[0], "sensor 20");

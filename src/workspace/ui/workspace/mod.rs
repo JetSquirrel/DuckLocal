@@ -16,7 +16,7 @@ mod toolbar;
 pub use self::tabs::{
     destination_menu, DashboardTab, Destination, NotebookTab, TabKind, WorkspaceTab,
 };
-pub(crate) use self::tabs::{duplicate_titles, parent_name};
+pub(crate) use self::tabs::{document_hint, duplicate_titles, parent_name};
 
 use std::path::PathBuf;
 
@@ -66,6 +66,8 @@ pub struct Workspace {
     pub(super) state: Entity<AppState>,
     pub(super) tabs: Vec<WorkspaceTab>,
     pub(super) active: usize,
+    tab_scroll: ScrollHandle,
+    revealed_tab: Option<(u64, usize)>,
     pub(super) next_tab_id: u64,
     pub(super) query_save_revision: std::sync::Arc<std::sync::atomic::AtomicU64>,
     pub(super) running: bool,
@@ -113,6 +115,8 @@ impl Workspace {
             state: state.clone(),
             tabs: Vec::new(),
             active: 0,
+            tab_scroll: ScrollHandle::new(),
+            revealed_tab: None,
             next_tab_id: 1,
             query_save_revision: Default::default(),
             running: false,
@@ -758,10 +762,36 @@ mod tests {
     // `test` macro shadows the built-in `#[test]`.
     use super::documents::{sql_file_name, starter_dashboard};
     use super::tabs::{
-        active_after_close, default_title_number, duplicate_titles, editor_target, parent_name,
-        EditorTarget, TabKind,
+        active_after_close, default_title_number, document_hint, duplicate_titles, editor_target,
+        parent_name, EditorTarget, TabKind,
     };
     use super::{run_range, Scope};
+
+    #[test]
+    fn matching_parent_folders_need_a_longer_hint() {
+        let paths = [
+            "root/a/orders/report.dash",
+            "root/b/orders/report.dash",
+            "root/c/sales/report.dash",
+        ]
+        .map(Path::new);
+        assert_eq!(
+            document_hint(paths[0], paths.into_iter()),
+            Some(Path::new("a").join("orders").display().to_string())
+        );
+        assert_eq!(
+            document_hint(paths[2], paths.into_iter()).as_deref(),
+            Some("sales")
+        );
+        assert_eq!(
+            document_hint(
+                paths[0],
+                [Path::new("root/a/orders/other.dash")].into_iter()
+            )
+            .as_deref(),
+            Some("report.dash")
+        );
+    }
 
     /// A new dashboard is a spec that checks, whatever its hint says.
     #[test]
@@ -1493,6 +1523,43 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
         panic!("timed out waiting for the notebook's run");
+    }
+
+    #[gpui_kit::test]
+    fn new_and_activated_tabs_scroll_into_view(cx: &mut gpui_kit::TestAppContext) {
+        use gpui_kit::component::{Theme, ThemeMode};
+        use gpui_kit::{AppContext, WindowOptions};
+
+        let _guard = crate::compute::db::connection_guard();
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::workspace::ui::init(cx);
+            Theme::change(ThemeMode::Light, None, cx);
+        });
+        let (window, workspace) = cx
+            .update(|cx| {
+                gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+                    let state = cx.new(crate::workspace::state::AppState::new);
+                    cx.new(|cx| super::Workspace::new(state, window, cx))
+                })
+            })
+            .opened(cx)
+            .expect("open test window");
+        cx.update_window(window, |_, window, cx| {
+            let scroll = workspace.update(cx, |workspace, cx| {
+                for _ in 0..14 {
+                    workspace.add_query_tab(window, cx);
+                }
+                workspace.tab_scroll.clone()
+            });
+            window.draw(cx).clear(cx);
+            assert!(scroll.max_offset().x > gpui_kit::px(0.));
+            assert!(scroll.offset().x < gpui_kit::px(0.));
+            workspace.update(cx, |workspace, cx| workspace.activate_tab(0, window, cx));
+            window.draw(cx).clear(cx);
+            assert_eq!(scroll.offset().x, gpui_kit::px(0.));
+        })
+        .unwrap();
     }
 
     /// SQL the sidebar puts in the editor replaces what was typed there, and

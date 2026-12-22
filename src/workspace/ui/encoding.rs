@@ -345,7 +345,7 @@ impl Encoding {
 /// The `.dash` plot type a pick draws as `kind` (the chart tab's pick): a
 /// pie needs categories and one series, a heatmap a split for its rows, a
 /// map needs no pick at all; Auto
-/// draws an area over time and bars otherwise.
+/// draws a line over time and bars otherwise.
 pub(crate) fn dash_kind(kind: ChartKind, temporal: bool, split: bool) -> &'static str {
     match kind {
         ChartKind::Bar => "bar",
@@ -356,7 +356,7 @@ pub(crate) fn dash_kind(kind: ChartKind, temporal: bool, split: bool) -> &'stati
         ChartKind::Stacked if split => "stacked_bar",
         ChartKind::Heatmap if split => "heatmap",
         ChartKind::Histogram if !split => "histogram",
-        _ if temporal => "area",
+        _ if temporal => "line",
         _ => "bar",
     }
 }

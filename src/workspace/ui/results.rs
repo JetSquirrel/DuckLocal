@@ -360,6 +360,24 @@ pub fn filter_row_indices_probe(rows: &[Vec<String>], filter: &str) -> Option<Ve
     filter_row_indices(rows, filter)
 }
 
+/// Integer and fixed-point cells are printed as plain decimals. When two
+/// such values round to the same float, compare their magnitudes exactly.
+/// This also handles unsigned values beyond i128 without allocating.
+fn compare_fixed(a: &str, b: &str) -> std::cmp::Ordering {
+    fn magnitude(value: &str) -> (usize, &str, &str) {
+        let unsigned = value.trim_start_matches(['-', '+']);
+        let (whole, fraction) = unsigned.split_once('.').unwrap_or((unsigned, ""));
+        let whole = whole.trim_start_matches('0');
+        (whole.len(), whole, fraction.trim_end_matches('0'))
+    }
+    let order = magnitude(a).cmp(&magnitude(b));
+    if a.starts_with('-') {
+        order.reverse()
+    } else {
+        order
+    }
+}
+
 /// The rows of `result` ordered by column `col`: numerically for a number
 /// column, as text otherwise — ISO dates and times sort right as text. NULL
 /// sorts last either way, and equal cells keep the query's order.
@@ -372,6 +390,12 @@ pub(crate) fn sorted_rows(result: &QueryResult, col: usize, sort: ColumnSort) ->
         .columns
         .get(col)
         .is_some_and(|c| c.kind == ColumnKind::Numeric);
+    let fixed = result.columns.get(col).is_some_and(|c| {
+        ["Int", "UInt", "Decimal"]
+            .iter()
+            .any(|prefix| c.duck_type.starts_with(prefix))
+            || c.duck_type.ends_with("INT")
+    });
     let mut keys: Vec<_> = result
         .rows
         .iter()
@@ -394,6 +418,11 @@ pub(crate) fn sorted_rows(result: &QueryResult, col: usize, sort: ColumnSort) ->
             return b.1.is_some().cmp(&a.1.is_some());
         };
         let order = match (a.2, b.2) {
+            (Some(n), Some(m))
+                if fixed && n.to_bits() == m.to_bits() && n.is_finite() && x != y =>
+            {
+                compare_fixed(x, y)
+            }
             (Some(n), Some(m)) => n.total_cmp(&m),
             (Some(_), None) => Ordering::Less,
             (None, Some(_)) => Ordering::Greater,
@@ -3511,6 +3540,42 @@ mod tests {
     }
 
     #[test]
+    fn sorting_keeps_adjacent_large_ids_and_decimals_distinct() {
+        for (ty, higher, lower) in [
+            ("Int64", "9007199254740993", "9007199254740992"),
+            ("Int64", "-9007199254740992", "-9007199254740993"),
+            ("UInt64", "18446744073709551615", "18446744073709551614"),
+            (
+                "Decimal128(22, 2)",
+                "10000000000000000.00",
+                "9999999999999999.99",
+            ),
+        ] {
+            let result = QueryResult {
+                columns: vec![ColumnMeta {
+                    name: "id".into(),
+                    duck_type: ty.into(),
+                    kind: ColumnKind::Numeric,
+                }],
+                rows: [higher, lower, "NULL", lower]
+                    .map(|v| vec![v.to_string()])
+                    .into(),
+                elapsed_ms: 0,
+                truncated: false,
+                text_nulls: Default::default(),
+            };
+            assert_eq!(
+                super::sorted_rows(&result, 0, ColumnSort::Ascending),
+                [1, 3, 0, 2]
+            );
+            assert_eq!(
+                super::sorted_rows(&result, 0, ColumnSort::Descending),
+                [0, 1, 3, 2]
+            );
+        }
+    }
+
+    #[test]
     fn numeric_sort_orders_infinities_text_and_nulls() {
         let result = QueryResult {
             columns: vec![ColumnMeta {
@@ -3534,6 +3599,47 @@ mod tests {
             super::sorted_rows(&result, 0, ColumnSort::Descending),
             [1, 3, 0, 2, 4]
         );
+    }
+
+    #[gpui_kit::test]
+    fn header_clicks_sort_real_bigint_results(cx: &mut gpui_kit::TestAppContext) {
+        use gpui_kit::component::{Theme, ThemeMode};
+        use gpui_kit::test::TestWindowExt;
+        use gpui_kit::AppContext;
+
+        let (window, panel) = cx
+            .update(|cx| {
+                gpui_kit::init(cx);
+                Theme::change(ThemeMode::Light, None, cx);
+                gpui_kit::open_window(Default::default(), cx, |window, cx| {
+                    cx.new(|cx| super::ResultsPanel::new(window, cx))
+                })
+            })
+            .opened(cx)
+            .unwrap();
+        let sql = "SELECT * FROM (VALUES (1), (9007199254740993), (9007199254740992)) t(id)";
+        let crate::compute::query::QueryOutcome::Rows(result) =
+            crate::compute::query::run_of(&duckdb::Connection::open_in_memory().unwrap(), sql)
+                .unwrap()
+        else {
+            panic!("expected rows")
+        };
+        cx.update_window(window, |_, window, cx| {
+            panel.update(cx, |panel, cx| {
+                panel.show(&super::Shown::Rows(Rc::new(result)), sql, window, cx);
+            });
+            window.render_frame(cx);
+        })
+        .unwrap();
+        for expected in [[1, 2, 0], [0, 2, 1], [0, 1, 2]] {
+            cx.update_window(window, |_, window, cx| {
+                window.render_frame(cx);
+                window.click(("icon-sort", 1usize), cx);
+                let table = panel.read(cx).table.read(cx).delegate();
+                assert_eq!([0, 1, 2].map(|row| table.source_row(row)), expected);
+            })
+            .unwrap();
+        }
     }
 
     #[gpui_kit::test]
