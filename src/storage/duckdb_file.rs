@@ -39,6 +39,13 @@ pub(crate) fn config() -> duckdb::Result<duckdb::Config> {
         .with("storage_compatibility_version", "v1.0.0")
 }
 
+/// Whether a file would not open because another process has it. DuckDB says
+/// so in words only; the second are Windows' own, in English.
+pub(crate) fn is_in_use(error: &anyhow::Error) -> bool {
+    let said = format!("{error:#}");
+    said.contains("Could not set lock on file") || said.contains("being used by another process")
+}
+
 use crate::i18n::{trf_in, Language};
 use crate::sql::literal;
 

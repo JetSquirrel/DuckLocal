@@ -627,6 +627,17 @@ static STRINGS: &[(&str, &str, &str)] = &[
         "正在打开数据，请稍后再切换工作区。",
         "Data is still opening. Switch workspaces once it is done.",
     ),
+    ("workspaces.not_opened.title", "没能打开工作区“{}”", "Could not open the workspace \"{}\""),
+    (
+        "workspaces.not_opened.in_use",
+        "它正被另一个程序使用，多半是另一个 DuckLocal。请关闭那个程序，再重新打开 DuckLocal。这个窗口里的标签页、打开的数据和查询历史不会保存。",
+        "Another program is using it, most likely another DuckLocal. Close that one, then open DuckLocal again. This window's tabs, open data and query history are not saved.",
+    ),
+    (
+        "workspaces.not_opened.body",
+        "原来的文件没有改动。这个窗口里的标签页、打开的数据和查询历史不会保存。原因：{}",
+        "Its file was left as it is. This window's tabs, open data and query history are not saved. Reason: {}",
+    ),
     ("workspaces.switch.failed", "无法切换工作区：{}", "Could not switch workspaces: {}"),
     (
         "workspaces.unsaved.body",

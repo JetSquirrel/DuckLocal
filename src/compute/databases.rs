@@ -92,7 +92,13 @@ pub(crate) fn detach_database(alias: &str) -> anyhow::Result<()> {
 /// One whose file is gone is skipped quietly and keeps its registration —
 /// attaching it would create an empty database in its place — and so is one
 /// that is already open, as the main database or otherwise.
+///
+/// With no history store open there is nothing registered to read, which the
+/// launch has said by then.
 pub(crate) fn reattach_registered_databases() -> Vec<String> {
+    if !crate::storage::history::is_open() {
+        return Vec::new();
+    }
     crate::compute::db::with_connection(|conn| {
         let registered = crate::storage::history::attached_databases()?;
         if registered.is_empty() {
