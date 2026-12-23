@@ -330,7 +330,7 @@ static STRINGS: &[(&str, &str, &str)] = &[
     ("sidebar.s3.refresh_buckets", "刷新 bucket 列表", "Refresh bucket list"),
     ("sidebar.table.generate_select", "生成 SELECT 查询", "Generate SELECT query"),
     ("sidebar.column.edit_type", "修改数据类型", "Change data type"),
-    ("sidebar.search.placeholder", "搜索表、列、看板", "Search tables, columns, dashboards"),
+    ("sidebar.search.placeholder", "搜索表、列、仪表盘", "Search tables, columns, dashboards"),
     ("sidebar.search.no_match", "没有匹配的表或列", "No table or column matches"),
     ("sidebar.menu.copy_name", "复制名称", "Copy name"),
     ("sidebar.menu.copy_table_info", "复制表信息", "Copy table info"),
@@ -386,6 +386,25 @@ static STRINGS: &[(&str, &str, &str)] = &[
     ("results.tab.table", "结果", "Results"),
     ("results.tab.chart", "图表", "Chart"),
     ("results.tab.overview", "概览", "Overview"),
+    ("results.tab.plan", "计划", "Plan"),
+    (
+        "results.plan.empty",
+        "在编辑器中写一条查询，再点「计划」查看它会怎么执行",
+        "Write a query in the editor, then click Plan to see how it would run",
+    ),
+    (
+        "results.plan.local_only",
+        "只有在本机运行时才能查看计划",
+        "Plans are available when running on this machine",
+    ),
+    ("results.plan.estimated", "预估计划，没有运行查询", "Estimated plan, without running the query"),
+    ("results.plan.measure", "运行并测量耗时", "Run and time it"),
+    ("results.plan.measure_again", "重新测量", "Time it again"),
+    (
+        "results.plan.measure.tooltip",
+        "运行查询并查看每个算子的耗时（EXPLAIN ANALYZE）",
+        "Run the query and see what each operator cost (EXPLAIN ANALYZE)",
+    ),
     ("results.beside", "列统计", "Column stats"),
     (
         "results.beside.tooltip",
@@ -446,7 +465,7 @@ static STRINGS: &[(&str, &str, &str)] = &[
     ("results.overview.model", "语义模型 {} · {} 个指标", "Model {} · {} metrics"),
     (
         "results.overview.no_model",
-        "这份数据还没有语义模型。给列起名、标出度量和维度，agent 和看板就按同一套定义回答。",
+        "这份数据还没有语义模型。给列起名、标出度量和维度，agent 和仪表盘就按同一套定义回答。",
         "No semantic model describes this data yet. Name its columns and mark what adds up, and agents and dashboards answer by the same definitions.",
     ),
     ("results.overview.make_model", "为 {} 建模型", "Make a model for {}"),
@@ -517,7 +536,6 @@ static STRINGS: &[(&str, &str, &str)] = &[
     ("results.compute.remote", "计算：{}", "Compute: {}"),
     ("results.compute.remote.tooltip", "在 {} 上运行。", "Ran on {}."),
     ("results.compute.remote.id", "执行 ID：{}", "Execution id: {}"),
-    ("results.explain.elapsed", "EXPLAIN，耗时 {}", "EXPLAIN, took {}"),
     ("results.explain.estimated", "预估 {} 行", "est. {} rows"),
     (
         "results.profile.summary",
@@ -599,7 +617,7 @@ static STRINGS: &[(&str, &str, &str)] = &[
     ("workspaces.delete.title", "删除工作区“{}”？", "Delete the workspace \"{}\"?"),
     (
         "workspaces.delete.description",
-        "它的标签页和查询历史会被删除，无法恢复。你的数据文件、看板和笔记本文件不受影响。",
+        "它的标签页和查询历史会被删除，无法恢复。你的数据文件、仪表盘和笔记本文件不受影响。",
         "Its tabs and query history are deleted for good. Your data, dashboard and notebook files are not touched.",
     ),
     ("workspaces.delete.confirm", "删除", "Delete"),
@@ -608,6 +626,17 @@ static STRINGS: &[(&str, &str, &str)] = &[
         "workspaces.busy",
         "正在打开数据，请稍后再切换工作区。",
         "Data is still opening. Switch workspaces once it is done.",
+    ),
+    ("workspaces.not_opened.title", "没能打开工作区“{}”", "Could not open the workspace \"{}\""),
+    (
+        "workspaces.not_opened.in_use",
+        "它正被另一个程序使用，多半是另一个 DuckLocal。请关闭那个程序，再重新打开 DuckLocal。这个窗口里的标签页、打开的数据和查询历史不会保存。",
+        "Another program is using it, most likely another DuckLocal. Close that one, then open DuckLocal again. This window's tabs, open data and query history are not saved.",
+    ),
+    (
+        "workspaces.not_opened.body",
+        "原来的文件没有改动。这个窗口里的标签页、打开的数据和查询历史不会保存。原因：{}",
+        "Its file was left as it is. This window's tabs, open data and query history are not saved. Reason: {}",
     ),
     ("workspaces.switch.failed", "无法切换工作区：{}", "Could not switch workspaces: {}"),
     (
@@ -962,14 +991,14 @@ static STRINGS: &[(&str, &str, &str)] = &[
     ("tour.run.title", "写 SQL，然后运行", "Write SQL, then run it"),
     (
         "tour.run.body",
-        "在编辑器里写 SQL，按 {} 或点「运行」。格式化、EXPLAIN 和性能分析也在这一排。",
-        "Write SQL in the editor and press {} or click Run. Format, EXPLAIN and Profile sit on the same row.",
+        "在编辑器里写 SQL，按 {} 或点「运行」。格式化也在这一排。",
+        "Write SQL in the editor and press {} or click Run. Format sits on the same row.",
     ),
     ("tour.results.title", "结果在这里", "Results land here"),
     (
         "tour.results.body",
-        "结果表格可以过滤、点表头排序、右键复制。切到「图表」画图，切到「概览」看每一列的空值、去重数和分布。",
-        "Filter the results, sort by a header, right-click to copy. Switch to Chart to plot them, or Overview for every column's nulls, distinct values and spread.",
+        "结果表格可以过滤、点表头排序、右键复制。切到「图表」画图，切到「概览」看每一列的空值、去重数和分布，切到「计划」看查询怎么执行、慢在哪里。",
+        "Filter the results, sort by a header, right-click to copy. Switch to Chart to plot them, Overview for every column's nulls, distinct values and spread, or Plan for how the query runs and where its time goes.",
     ),
     ("tour.done.title", "就这些！", "That's it!"),
     (
@@ -1058,12 +1087,6 @@ static STRINGS: &[(&str, &str, &str)] = &[
     ("workspace.stop.tooltip", "中断正在运行的查询", "Interrupt the running query"),
     ("workspace.format.tooltip", "格式化当前 SQL", "Format current SQL"),
     ("notify.format.kept", "SQL 保持原样：重新排版会改变它的含义。", "SQL left as it was: laying it out again would change what it means."),
-    ("workspace.explain.tooltip", "查看查询计划", "View query plan"),
-    (
-        "workspace.profile.tooltip",
-        "运行查询并查看每个算子的耗时（EXPLAIN ANALYZE）",
-        "Run the query and see what each operator cost (EXPLAIN ANALYZE)",
-    ),
     ("workspace.save_sql.tooltip", "保存为 .sql 文件…", "Save as .sql file…"),
     ("notify.query_saved", "已保存到 {}", "Saved to {}"),
     ("notify.query_save_failed", "无法保存 {}：{}", "Could not save {}: {}"),
@@ -1540,10 +1563,10 @@ static STRINGS: &[(&str, &str, &str)] = &[
         "New query or notebook",
     ),
     ("workspace.new_notebook", "新建笔记本", "New notebook"),
-    ("workspace.new_dashboard", "新建看板…", "New dashboard…"),
+    ("workspace.new_dashboard", "新建仪表盘…", "New dashboard…"),
     (
         "dashboard.new.starter",
-        "加一个 source（数据从哪来）、一个 query（查什么）和一个 plot（怎么画），看板就有了第一块。",
+        "加一个 source（数据从哪来）、一个 query（查什么）和一个 plot（怎么画），仪表盘就有了第一块。",
         "Add a source (where the data is), a query (what to ask) and a plot (how to draw it) for the dashboard's first panel.",
     ),
     ("notebook.export", "导出", "Export"),
@@ -1555,7 +1578,7 @@ static STRINGS: &[(&str, &str, &str)] = &[
     ("notebook.export.rows", "{} 行", "{} rows"),
     ("notebook.export.rows_more", "前 {} 行", "First {} rows"),
     ("notebook.export.chart", "图表：{}（见 HTML 导出）", "Chart: {} (see the HTML export)"),
-    ("notebook.export.dashboard", "看板（见 HTML 导出）", "Dashboard (see the HTML export)"),
+    ("notebook.export.dashboard", "仪表盘（见 HTML 导出）", "Dashboard (see the HTML export)"),
     ("workspace.open_notebook", "打开笔记本…", "Open notebook…"),
 
     // ── src/workspace/ui/notebook.rs ────────────────────────────────────────────────
@@ -2000,6 +2023,15 @@ mod tests {
             assert!(seen.insert(key), "duplicate key: {key}");
             assert!(!zh.is_empty(), "empty zh for {key}");
             assert!(!en.is_empty(), "empty en for {key}");
+        }
+    }
+
+    #[test]
+    fn a_dashboard_has_one_name() {
+        for (key, zh, _) in super::STRINGS {
+            for other in ["看板", "仪表板"] {
+                assert!(!zh.contains(other), "{key}: write 仪表盘, not {other}");
+            }
         }
     }
 

@@ -108,6 +108,13 @@ pub fn init() -> Result<()> {
     Ok(())
 }
 
+/// Whether there is a store to read: not when the workspace would not open.
+pub(crate) fn is_open() -> bool {
+    HISTORY_CONNECTION
+        .lock()
+        .is_ok_and(|connection| connection.is_some())
+}
+
 /// Release the history database connection so another process (such as a
 /// freshly relaunched update) can open `history.duckdb` without lock conflicts.
 pub fn close() -> Result<()> {

@@ -82,6 +82,25 @@ use crate::workspace::ui::{
     OpenDashboard, OpenData, OpenNotebook, OpenSetup, PreviousTab, ToggleSidebar,
 };
 
+/// The notice that the window is not showing the workspace it should be. It
+/// stays until it is closed: what it says holds as long as the window is open.
+fn workspace_not_opened(error: &anyhow::Error) -> Notification {
+    use crate::storage::workspaces;
+    let current = workspaces::current();
+    let name = workspaces::list()
+        .into_iter()
+        .find(|workspace| workspace.id == current)
+        .map_or(current, |workspace| workspace.name);
+    let message = if crate::storage::duckdb_file::is_in_use(error) {
+        tr("workspaces.not_opened.in_use").to_string()
+    } else {
+        trf("workspaces.not_opened.body", &[&error.to_string()])
+    };
+    Notification::error(message)
+        .title(trf("workspaces.not_opened.title", &[&name]))
+        .autohide(false)
+}
+
 pub struct DuckLocalApp {
     state: Entity<AppState>,
     title_bar: Entity<TitleBarView>,
@@ -130,8 +149,9 @@ impl DuckLocalApp {
 
         let open_state = state.clone();
         cx.spawn_in(window, async move |this, cx| {
+            let not_opened =
+                crate::storage::epoch::unblock(|| crate::storage::history::init().err()).await;
             let (tabs, crashed, show_tour, result) = crate::storage::epoch::unblock(move || {
-                crate::storage::history::init().ok();
                 crate::storage::settings::init().ok();
                 // Read whatever the open below does: a launch whose data fails
                 // to open still gets its tabs back, and still hears about a
@@ -204,6 +224,12 @@ impl DuckLocalApp {
                             }),
                         cx,
                     );
+                }
+                // An empty window looks like lost work, and nothing done in it
+                // will be there next time.
+                if let Some(error) = not_opened {
+                    tracing::warn!("The workspace was not opened: {error:#}");
+                    window.push_notification(workspace_not_opened(&error), cx);
                 }
                 // The dashboards come back whether or not the data opened: a
                 // launch that failed to open a file must not lose them, and
@@ -1034,6 +1060,43 @@ mod tests {
                 assert_eq!(names.last().unwrap(), "Audit");
                 assert_ne!(workspaces::current(), workspaces::DEFAULT);
                 assert_ne!(settled(cx, window), app);
+                crate::compute::db::close().unwrap();
+            });
+        }
+
+        /// A launch whose workspace will not open says so, and leaves the
+        /// file as it was.
+        #[gpui_kit::test]
+        fn a_workspace_that_will_not_open_is_said_so(cx: &mut TestAppContext) {
+            use crate::storage::history;
+            use gpui_kit::component::WindowExt as _;
+            cx.executor().allow_parking();
+            let _guard = crate::compute::db::connection_guard();
+            history::with_test_data_dir(|_| {
+                crate::compute::db::open_memory().unwrap();
+                let (window, _app) = open_app(cx);
+                crate::storage::settings::set("guide_done", "1").unwrap();
+                crate::storage::settings::set("setup_offered", "1").unwrap();
+                let launch = |cx: &mut TestAppContext| {
+                    cx.update_window(window, |_, window, cx| {
+                        window.clear_notifications(cx);
+                        window.replace_root(cx, |window, cx| {
+                            let app = cx.new(|cx| DuckLocalApp::new(Vec::new(), window, cx));
+                            gpui_kit::base::Root::new(app, window, cx)
+                        });
+                    })
+                    .unwrap();
+                    settled(cx, window);
+                    cx.update_window(window, |_, window, cx| window.notifications(cx).len())
+                        .unwrap()
+                };
+                assert_eq!(launch(cx), 0);
+                history::close().unwrap();
+                let file = history::data_dir().unwrap().join("history.duckdb");
+                std::fs::write(&file, "not a database").unwrap();
+                // That, and nothing about what could not be read because of it.
+                assert_eq!(launch(cx), 1);
+                assert_eq!(std::fs::read(&file).unwrap(), b"not a database");
                 crate::compute::db::close().unwrap();
             });
         }

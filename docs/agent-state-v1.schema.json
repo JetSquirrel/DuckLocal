@@ -127,7 +127,7 @@
             "properties": {
               "status": { "enum": ["empty", "running", "rows", "affected", "failed", "explain", "profile"] },
               "view": {
-                "enum": ["table", "chart", "overview"],
+                "enum": ["table", "chart", "overview", "plan"],
                 "description": "The results panel's tab the person is on."
               },
               "columns": { "type": "array" },

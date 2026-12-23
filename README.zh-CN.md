@@ -69,7 +69,7 @@ ducklocal examples/orders_dashboard/dashboard.dash
 - 多 Tab；`Cmd+Enter` / `Ctrl+Enter` 运行光标所在的语句，加上 `Shift` 运行全部
 - 实时预览（默认关闭，点眼睛按钮开启）：边写边显示前几行结果，只运行读取本机数据的查询
 - 报错时在 DuckDB 指出的位置画下划线，常见失误（比如用双引号写字符串）会附一条提示
-- 用 `EXPLAIN` 查看执行计划（画成树状图），用“性能分析”（`EXPLAIN ANALYZE`）找出耗时的算子
+- 结果旁的“计划”标签把执行计划（`EXPLAIN`）画成树状图，也可以运行查询并测量耗时（`EXPLAIN ANALYZE`），找出慢的算子
 - 笔记本：用 `-- %%` 标记分隔 SQL、Markdown、Plot 和 Dash 单元格的 `.sql` 文件：每个 SQL 单元格有自己的结果，Plot 单元格把结果画成图，Dash 单元格里可以写整段 `.dash` 仪表盘（支持点击联动筛选）。也支持 Jupyter 快捷键：按 Esc 后，<kbd>A</kbd> 或 <kbd>B</kbd> 添加单元格
 - 笔记本可以导出为 HTML、不含 SQL 的报告、Jupyter 笔记本或 Markdown。保存过的笔记本重新打开时，上次的结果还在，并说明是否仍然有效
 - 修改或重新运行一个单元格后，下面读取它所建表的结果会标为已过期，点一下就只重新运行这些单元格

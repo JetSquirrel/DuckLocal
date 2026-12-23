@@ -88,6 +88,7 @@ enum ResultsTab {
     Table,
     Chart,
     Overview,
+    Plan,
 }
 
 /// The rows a column pick draws, grouped by DuckDB over the whole result.
@@ -105,9 +106,32 @@ enum ResultView {
     Rows(Rc<QueryResult>),
     Affected { count: u64, elapsed_ms: u128 },
     Failed(String),
-    Explain(Rc<Explained>),
-    Profile(Rc<QueryProfile>),
 }
+
+/// What the plan tab shows: of the statement at the cursor, and not of the
+/// result, which stays as it is under the other tabs.
+pub(crate) enum PlanView {
+    /// There was no statement to plan.
+    Empty,
+    /// Run is set to a remote target, whose plan this machine cannot tell.
+    RemoteOnly,
+    Running,
+    /// The plan as estimated; the query did not run.
+    Explained(Rc<Explained>),
+    /// The plan as it ran, with what each operator cost.
+    Profiled(Rc<QueryProfile>),
+    Failed(String),
+}
+
+/// The plan tab asks for a plan. Whoever holds the editor answers with
+/// [`ResultsPanel::start_plan`] and [`ResultsPanel::set_plan`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PlanRequest {
+    Explain,
+    Profile,
+}
+
+impl EventEmitter<PlanRequest> for ResultsPanel {}
 
 /// What one statement of a run script left to show.
 #[derive(Clone)]
@@ -1161,6 +1185,14 @@ pub struct ResultsPanel {
     /// Why the query being typed has no preview, by its string's key.
     preview_note: Option<&'static str>,
     tab: ResultsTab,
+    /// Whether there is a plan tab: whoever made the panel answers its
+    /// [`PlanRequest`]s.
+    offers_plan: bool,
+    plan: PlanView,
+    /// The statement `plan` is of.
+    plan_sql: String,
+    /// Counts the plans asked for, so one that lands late is dropped.
+    plan_request: u64,
     table: Entity<TableState<ResultTableDelegate>>,
     /// SQL that produced the current row set, kept for export.
     rows_sql: Option<String>,
@@ -1246,6 +1278,9 @@ impl ResultsPanel {
     /// its first rows, or the error, or what the run changed.
     pub fn summary(&self) -> serde_json::Value {
         use serde_json::json;
+        if let Some(plan) = self.plan_summary() {
+            return plan;
+        }
         let mut summary = match &self.view {
             ResultView::Empty => json!({"status": "empty"}),
             ResultView::Running => json!({"status": "running"}),
@@ -1271,33 +1306,12 @@ impl ResultsPanel {
                 "elapsed_ms": elapsed_ms,
             }),
             ResultView::Failed(message) => json!({"status": "failed", "error": message}),
-            ResultView::Explain(explained) => json!({
-                "status": "explain",
-                "plan": explained.lines,
-                "elapsed_ms": explained.elapsed_ms,
-            }),
-            ResultView::Profile(profile) => {
-                fn node(n: &PlanNode) -> serde_json::Value {
-                    json!({
-                        "operator": n.name,
-                        "seconds": n.seconds,
-                        "rows": n.rows,
-                        "estimated": n.estimated,
-                        "children": n.children.iter().map(node).collect::<Vec<_>>(),
-                    })
-                }
-                json!({
-                    "status": "profile",
-                    "plan": profile.roots.iter().map(node).collect::<Vec<_>>(),
-                    "operator_seconds": profile.operator_seconds,
-                    "elapsed_ms": profile.elapsed_ms,
-                })
-            }
         };
         summary["view"] = json!(match self.tab {
             ResultsTab::Table => "table",
             ResultsTab::Chart => "chart",
             ResultsTab::Overview => "overview",
+            ResultsTab::Plan => "plan",
         });
         if self.is_preview {
             summary["live_preview"] = json!(true);
@@ -1318,6 +1332,43 @@ impl ResultsPanel {
             });
         }
         summary
+    }
+
+    /// [`summary`](Self::summary) while the plan tab is the one shown and has
+    /// something to say.
+    fn plan_summary(&self) -> Option<serde_json::Value> {
+        use serde_json::json;
+        fn node(n: &PlanNode) -> serde_json::Value {
+            json!({
+                "operator": n.name,
+                "seconds": n.seconds,
+                "rows": n.rows,
+                "estimated": n.estimated,
+                "children": n.children.iter().map(node).collect::<Vec<_>>(),
+            })
+        }
+        if self.tab != ResultsTab::Plan {
+            return None;
+        }
+        let mut summary = match &self.plan {
+            PlanView::Empty | PlanView::RemoteOnly => return None,
+            PlanView::Running => json!({"status": "running"}),
+            PlanView::Explained(explained) => json!({
+                "status": "explain",
+                "plan": explained.lines,
+                "elapsed_ms": explained.elapsed_ms,
+            }),
+            PlanView::Profiled(profile) => json!({
+                "status": "profile",
+                "plan": profile.roots.iter().map(node).collect::<Vec<_>>(),
+                "operator_seconds": profile.operator_seconds,
+                "elapsed_ms": profile.elapsed_ms,
+            }),
+            PlanView::Failed(message) => json!({"status": "failed", "error": message}),
+        };
+        summary["view"] = json!("plan");
+        summary["sql"] = json!(self.plan_sql);
+        Some(summary)
     }
 
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
@@ -1358,6 +1409,10 @@ impl ResultsPanel {
         Self {
             view: ResultView::Empty,
             tab: ResultsTab::Table,
+            offers_plan: false,
+            plan: PlanView::Empty,
+            plan_sql: String::new(),
+            plan_request: 0,
             beside: cx.new(|cx| ColumnBeside::new(overview.clone(), cx)),
             beside_shown: false,
             overview,
@@ -1391,6 +1446,54 @@ impl ResultsPanel {
         self
     }
 
+    /// Has a plan tab. A query tab does, which can plan what is typed; a
+    /// notebook's cells do not.
+    pub(crate) fn offering_plan(mut self) -> Self {
+        self.offers_plan = true;
+        self
+    }
+
+    /// Whether the plan tab has, or is getting, the plan of `sql`.
+    pub(crate) fn has_plan_of(&self, sql: &str) -> bool {
+        self.plan_sql == sql
+            && matches!(
+                self.plan,
+                PlanView::Running | PlanView::Explained(_) | PlanView::Profiled(_)
+            )
+    }
+
+    /// A plan of `sql` is on its way: the number to hand
+    /// [`set_plan`](Self::set_plan) with it.
+    pub(crate) fn start_plan(&mut self, sql: &str, cx: &mut Context<Self>) -> u64 {
+        self.plan_sql = sql.to_string();
+        self.plan_request += 1;
+        self.plan = PlanView::Running;
+        cx.notify();
+        self.plan_request
+    }
+
+    /// Show the plan asked for as `request`. `false`, and nothing shown, when
+    /// another was asked for since.
+    pub(crate) fn set_plan(
+        &mut self,
+        request: u64,
+        plan: PlanView,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if request != self.plan_request {
+            return false;
+        }
+        self.plan = plan;
+        cx.notify();
+        true
+    }
+
+    /// Say why there is no plan to show.
+    pub(crate) fn set_no_plan(&mut self, why: PlanView, cx: &mut Context<Self>) {
+        let request = self.start_plan("", cx);
+        self.set_plan(request, why, cx);
+    }
+
     /// Puts what a run of `sql` just showed with the runs to go back to.
     fn keep_run(&mut self, sql: String, shown: Option<Shown>) {
         if !self.keeps_runs {
@@ -1420,6 +1523,7 @@ impl ResultsPanel {
         self.execution = run.execution.clone();
         self.placement = run.placement.clone();
         self.runs.show(ix);
+        self.leave_plan();
         self.script = script;
         match shown {
             Some(shown) => self.show(&shown, &sql, window, cx),
@@ -1489,7 +1593,15 @@ impl ResultsPanel {
         }
     }
 
+    /// To the rows, from the plan tab, which has none of what a run shows.
+    fn leave_plan(&mut self) {
+        if self.tab == ResultsTab::Plan {
+            self.tab = ResultsTab::Table;
+        }
+    }
+
     pub fn set_running(&mut self, cx: &mut Context<Self>) {
+        self.leave_plan();
         self.primary = None;
         self.execution = None;
         self.placement = None;
@@ -1999,38 +2111,6 @@ impl ResultsPanel {
         remote_compute_of(self.execution.as_ref()?)
     }
 
-    pub fn set_explain(
-        &mut self,
-        result: anyhow::Result<Explained>,
-        _window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.chart_data = None;
-        self.runs.show_none();
-        self.view = match result {
-            Ok(explained) => ResultView::Explain(Rc::new(explained)),
-            Err(e) => ResultView::Failed(e.to_string()),
-        };
-        self.tab = ResultsTab::Table;
-        cx.notify();
-    }
-
-    pub fn set_profile(
-        &mut self,
-        result: anyhow::Result<QueryProfile>,
-        _window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.chart_data = None;
-        self.runs.show_none();
-        self.view = match result {
-            Ok(profile) => ResultView::Profile(Rc::new(profile)),
-            Err(e) => ResultView::Failed(e.to_string()),
-        };
-        self.tab = ResultsTab::Table;
-        cx.notify();
-    }
-
     fn open_export_dialog(
         &mut self,
         format: ExportFormat,
@@ -2171,8 +2251,11 @@ impl ResultsPanel {
     }
 
     fn render_header(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
-        let has_rows = matches!(self.view, ResultView::Rows(_));
+        // What the header says of the result has no place over a plan.
+        let on_plan = self.tab == ResultsTab::Plan;
+        let has_rows = !on_plan && matches!(self.view, ResultView::Rows(_));
         let summary = match &self.view {
+            _ if on_plan => None,
             ResultView::Rows(result) => {
                 let delegate = self.table.read(cx).delegate();
                 let total = group_digits(result.row_count() as u64);
@@ -2212,85 +2295,98 @@ impl ResultsPanel {
                 ResultsTab::Table => 0,
                 ResultsTab::Chart => 1,
                 ResultsTab::Overview => 2,
+                ResultsTab::Plan => 3,
             })
             .on_click(cx.listener(|this, ix, _, cx| {
                 this.tab = match ix {
                     0 => ResultsTab::Table,
                     1 => ResultsTab::Chart,
-                    _ => ResultsTab::Overview,
+                    2 => ResultsTab::Overview,
+                    _ => ResultsTab::Plan,
                 };
-                if this.tab == ResultsTab::Overview {
-                    this.load_overview(cx);
+                match this.tab {
+                    ResultsTab::Overview => this.load_overview(cx),
+                    ResultsTab::Plan => cx.emit(PlanRequest::Explain),
+                    ResultsTab::Table | ResultsTab::Chart => {}
                 }
                 cx.notify();
             }))
             .child(Tab::new().label(tr("results.tab.table")))
             .child(Tab::new().label(tr("results.tab.chart")))
             .child(Tab::new().label(tr("results.tab.overview")))
+            .when(self.offers_plan, |bar| {
+                bar.child(Tab::new().label(tr("results.tab.plan")))
+            })
             .suffix(
                 h_flex()
                     .gap_3()
                     .items_center()
-                    .when_some(self.placement.clone(), |this, placement| {
-                        use crate::compute::execution::Target;
-                        let data = placement.data.join(", ");
-                        let (label, mut tip) = match self.execution.as_ref().map(|e| e.target) {
-                            Some(Target::Local) => (
-                                trf("results.placement", &[&data, tr("results.compute.local")]),
-                                trf("results.placement.tooltip", &[&data]),
-                            ),
-                            // The window opens no provider, so none has a label
-                            // of its own yet.
-                            #[cfg(feature = "athena")]
-                            Some(Target::Athena) => (
-                                trf("results.placement.data", &[&data]),
-                                trf("results.placement.tooltip.cached", &[&data]),
-                            ),
-                            #[cfg(test)]
-                            Some(Target::Mock) => (
-                                trf("results.placement.data", &[&data]),
-                                trf("results.placement.tooltip.cached", &[&data]),
-                            ),
-                            // Not run here: say where its data is, and no more.
-                            None => (
-                                trf("results.placement.data", &[&data]),
-                                trf("results.placement.tooltip.cached", &[&data]),
-                            ),
-                        };
-                        if placement.remote_database {
-                            tip.push(' ');
-                            tip.push_str(tr("results.placement.remote_database"));
-                        }
-                        this.child(
-                            div()
-                                .id("results-placement")
-                                .role(Role::Status)
-                                .aria_label(label.clone())
-                                .text_xs()
-                                .text_color(cx.theme().muted_foreground)
-                                .child(label)
-                                .tooltip(move |window, cx| {
-                                    gpui_kit::component::tooltip::Tooltip::new(tip.clone())
-                                        .build(window, cx)
-                                }),
-                        )
-                    })
-                    .when_some(self.remote_compute(), |this, (label, tip)| {
-                        this.child(
-                            div()
-                                .id("results-compute")
-                                .role(Role::Status)
-                                .aria_label(label.clone())
-                                .text_xs()
-                                .text_color(cx.theme().foreground)
-                                .child(label)
-                                .tooltip(move |window, cx| {
-                                    gpui_kit::component::tooltip::Tooltip::new(tip.clone())
-                                        .build(window, cx)
-                                }),
-                        )
-                    })
-                    .when_some(self.preview_note, |this, note| {
+                    .when_some(
+                        self.placement.clone().filter(|_| !on_plan),
+                        |this, placement| {
+                            use crate::compute::execution::Target;
+                            let data = placement.data.join(", ");
+                            let (label, mut tip) = match self.execution.as_ref().map(|e| e.target) {
+                                Some(Target::Local) => (
+                                    trf("results.placement", &[&data, tr("results.compute.local")]),
+                                    trf("results.placement.tooltip", &[&data]),
+                                ),
+                                // The window opens no provider, so none has a label
+                                // of its own yet.
+                                #[cfg(feature = "athena")]
+                                Some(Target::Athena) => (
+                                    trf("results.placement.data", &[&data]),
+                                    trf("results.placement.tooltip.cached", &[&data]),
+                                ),
+                                #[cfg(test)]
+                                Some(Target::Mock) => (
+                                    trf("results.placement.data", &[&data]),
+                                    trf("results.placement.tooltip.cached", &[&data]),
+                                ),
+                                // Not run here: say where its data is, and no more.
+                                None => (
+                                    trf("results.placement.data", &[&data]),
+                                    trf("results.placement.tooltip.cached", &[&data]),
+                                ),
+                            };
+                            if placement.remote_database {
+                                tip.push(' ');
+                                tip.push_str(tr("results.placement.remote_database"));
+                            }
+                            this.child(
+                                div()
+                                    .id("results-placement")
+                                    .role(Role::Status)
+                                    .aria_label(label.clone())
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(label)
+                                    .tooltip(move |window, cx| {
+                                        gpui_kit::component::tooltip::Tooltip::new(tip.clone())
+                                            .build(window, cx)
+                                    }),
+                            )
+                        },
+                    )
+                    .when_some(
+                        self.remote_compute().filter(|_| !on_plan),
+                        |this, (label, tip)| {
+                            this.child(
+                                div()
+                                    .id("results-compute")
+                                    .role(Role::Status)
+                                    .aria_label(label.clone())
+                                    .text_xs()
+                                    .text_color(cx.theme().foreground)
+                                    .child(label)
+                                    .tooltip(move |window, cx| {
+                                        gpui_kit::component::tooltip::Tooltip::new(tip.clone())
+                                            .build(window, cx)
+                                    }),
+                            )
+                        },
+                    )
+                    .when_some(self.preview_note.filter(|_| !on_plan), |this, note| {
                         this.child(
                             div()
                                 .id("results-preview-note")
@@ -2312,7 +2408,7 @@ impl ResultsPanel {
                                 .child(summary),
                         )
                     })
-                    .children(self.render_runs_menu(cx))
+                    .children((!on_plan).then(|| self.render_runs_menu(cx)).flatten())
                     .when(has_rows && self.tab == ResultsTab::Table, |this| {
                         this.child(
                             Button::new("results-beside")
@@ -2466,16 +2562,18 @@ impl ResultsPanel {
                     ],
                 )))
                 .into_any_element(),
-            ResultView::Failed(message) => div()
-                .size_full()
-                .p_3()
-                .child(
-                    Alert::error("query-error", with_date_part_hint(message))
-                        .title(tr("results.failed.title")),
-                )
-                .into_any_element(),
-            ResultView::Explain(explained) => render_explain(explained, cx),
-            ResultView::Profile(profile) => render_profile(profile, cx),
+            ResultView::Failed(message) => failed_state(message),
+        }
+    }
+
+    fn render_plan_content(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        match &self.plan {
+            PlanView::Empty => empty_state(tr("results.plan.empty"), None, cx),
+            PlanView::RemoteOnly => empty_state(tr("results.plan.local_only"), None, cx),
+            PlanView::Running => running_state(cx),
+            PlanView::Explained(explained) => render_explain(explained, cx),
+            PlanView::Profiled(profile) => render_profile(profile, cx),
+            PlanView::Failed(message) => failed_state(message),
         }
     }
 
@@ -2812,7 +2910,7 @@ impl ResultsPanel {
             return None;
         }
         let key = match self.tab {
-            ResultsTab::Table => return None,
+            ResultsTab::Table | ResultsTab::Plan => return None,
             ResultsTab::Chart => "results.filter.chart_scope",
             ResultsTab::Overview => "results.filter.overview_scope",
         };
@@ -2951,9 +3049,8 @@ impl ResultsPanel {
     /// The menu of this tab's results, the newest on top, once there is
     /// another to go to.
     fn render_runs_menu(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let no_run =
-            self.is_preview || matches!(self.view, ResultView::Explain(_) | ResultView::Profile(_));
-        if self.runs.len() < if no_run { 1 } else { 2 } {
+        // A preview is no run, so the last one is already another.
+        if self.runs.len() < if self.is_preview { 1 } else { 2 } {
             return None;
         }
         let count = self.runs.len().to_string();
@@ -3146,8 +3243,11 @@ impl Render for ResultsPanel {
                 crate::workspace::ui::tour::Target::Results,
             ))
             .child(self.render_header(cx))
-            .children(self.render_past_run(cx))
-            .children(self.render_script_steps(cx))
+            .when(self.tab != ResultsTab::Plan, |panel| {
+                panel
+                    .children(self.render_past_run(cx))
+                    .children(self.render_script_steps(cx))
+            })
             .when_some(self.analysis_scope(cx), |panel, message| {
                 panel.child(
                     div()
@@ -3166,6 +3266,7 @@ impl Render for ResultsPanel {
                 ResultsTab::Table => self.render_table_content(cx),
                 ResultsTab::Chart => self.render_chart_content(cx),
                 ResultsTab::Overview => self.render_overview_content(cx),
+                ResultsTab::Plan => self.render_plan_content(cx),
             }))
     }
 }
@@ -3180,8 +3281,16 @@ fn shown_of(outcome: anyhow::Result<QueryOutcome>) -> Shown {
 
 /// Widest a time bar gets: the operator that took every second of the query.
 const PROFILE_BAR_WIDTH: f32 = 96.;
-/// How far each level of the plan tree is indented.
-const PROFILE_INDENT: f32 = 16.;
+/// The time beside that bar.
+const PROFILE_TIME_WIDTH: f32 = 64.;
+/// How far apart the plan tree's columns stand: a branch is one further in.
+const PLAN_INDENT: f32 = 16.;
+/// The dot that stands for an operator, on its column's line.
+const PLAN_DOT: f32 = 6.;
+/// The space over and under a plan tree's row, and the height of its first
+/// line: the dot stands at that line's middle. In rems, as the text is.
+const PLAN_ROW_PAD: f32 = 0.375;
+const PLAN_TITLE_HEIGHT: f32 = 1.25;
 /// An estimate this many times off the real row count, either way, is
 /// flagged: that is the size of miss that makes a join build on the
 /// wrong side.
@@ -3191,10 +3300,7 @@ const MISESTIMATE_FACTOR: f64 = 10.;
 /// query, the rows it produced against the optimizer's estimate, and what
 /// it did (filters, keys, projections) beneath.
 fn render_profile(profile: &QueryProfile, cx: &mut Context<ResultsPanel>) -> AnyElement {
-    let mut lines = Vec::new();
-    for root in &profile.roots {
-        flatten_plan(root, 0, &mut lines);
-    }
+    let lines = plan_lines(&profile.roots);
     let total = profile.operator_seconds.max(f64::EPSILON);
     let hottest = profile.hottest().map(|n| n as *const PlanNode);
     let hottest_label = profile.hottest().map(|n| {
@@ -3204,7 +3310,9 @@ fn render_profile(profile: &QueryProfile, cx: &mut Context<ResultsPanel>) -> Any
         )
     });
 
-    let rows = lines.into_iter().enumerate().map(|(ix, (depth, node))| {
+    let measure = measure_button(tr("results.plan.measure_again"), cx);
+    let rows = lines.into_iter().enumerate().map(|(ix, line)| {
+        let node = line.node;
         let share = (node.seconds / total).clamp(0., 1.) as f32;
         let is_hottest = hottest == Some(node as *const PlanNode);
         let bar_color = if is_hottest {
@@ -3216,14 +3324,53 @@ fn render_profile(profile: &QueryProfile, cx: &mut Context<ResultsPanel>) -> Any
             let (a, b) = (est.max(1) as f64, node.rows.max(1) as f64);
             a / b > MISESTIMATE_FACTOR || b / a > MISESTIMATE_FACTOR
         });
-        v_flex()
+        let title = h_flex()
+            .h(rems(PLAN_TITLE_HEIGHT))
+            .gap_3()
+            .child(
+                div()
+                    .font_semibold()
+                    .when(is_hottest, |d| d.text_color(cx.theme().danger))
+                    .child(operator_label(&node.name)),
+            )
+            .child(
+                div()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(trf("results.profile.rows", &[&group_digits(node.rows)])),
+            )
+            .when_some(node.estimated, |row, est| {
+                row.child(
+                    div()
+                        .id(("profile-est", ix))
+                        .text_color(if misestimated {
+                            cx.theme().warning
+                        } else {
+                            cx.theme().muted_foreground
+                        })
+                        .child(trf("results.profile.estimated", &[&group_digits(est)]))
+                        .when(misestimated, |d| {
+                            d.tooltip(|window, cx| {
+                                gpui_kit::component::tooltip::Tooltip::new(tr(
+                                    "results.profile.misestimate",
+                                ))
+                                .build(window, cx)
+                            })
+                        }),
+                )
+            });
+        let dot = is_hottest.then(|| cx.theme().danger);
+        // The bars and times stand in columns of their own, before the tree:
+        // indented with it, one could not be read against another.
+        h_flex()
             .id(("profile-node", ix))
-            .py_1()
-            .pl(px(depth as f32 * PROFILE_INDENT))
-            .border_b_1()
-            .border_color(cx.theme().border)
+            .items_stretch()
+            .gap_3()
             .child(
                 h_flex()
+                    .flex_none()
+                    .self_start()
+                    .pt(rems(PLAN_ROW_PAD))
+                    .h(rems(PLAN_ROW_PAD + PLAN_TITLE_HEIGHT))
                     .gap_3()
                     .child(
                         div()
@@ -3242,51 +3389,21 @@ fn render_profile(profile: &QueryProfile, cx: &mut Context<ResultsPanel>) -> Any
                     )
                     .child(
                         div()
-                            .w(px(64.))
+                            .w(px(PROFILE_TIME_WIDTH))
                             .flex_none()
                             .text_right()
                             .when(is_hottest, |d| d.text_color(cx.theme().danger))
                             .child(crate::compute::query::format_seconds(node.seconds)),
-                    )
-                    .child(
-                        div()
-                            .font_semibold()
-                            .when(is_hottest, |d| d.text_color(cx.theme().danger))
-                            .child(operator_label(&node.name)),
-                    )
-                    .child(
-                        div()
-                            .text_color(cx.theme().muted_foreground)
-                            .child(trf("results.profile.rows", &[&group_digits(node.rows)])),
-                    )
-                    .when_some(node.estimated, |row, est| {
-                        row.child(
-                            div()
-                                .id(("profile-est", ix))
-                                .text_color(if misestimated {
-                                    cx.theme().warning
-                                } else {
-                                    cx.theme().muted_foreground
-                                })
-                                .child(trf("results.profile.estimated", &[&group_digits(est)]))
-                                .when(misestimated, |d| {
-                                    d.tooltip(|window, cx| {
-                                        gpui_kit::component::tooltip::Tooltip::new(tr(
-                                            "results.profile.misestimate",
-                                        ))
-                                        .build(window, cx)
-                                    })
-                                }),
-                        )
-                    }),
+                    ),
             )
-            .children(node.details.iter().map(|(key, value)| {
-                div()
-                    .pl(px(PROFILE_BAR_WIDTH + 64. + 24.))
-                    .text_color(cx.theme().muted_foreground)
-                    .truncate()
-                    .child(format!("{key}: {}", value.replace('\n', " ")))
-            }))
+            .child(plan_row(&line, dot, cx).flex_1().child(title).children(
+                node.details.iter().map(|(key, value)| {
+                    div()
+                        .text_color(cx.theme().muted_foreground)
+                        .truncate()
+                        .child(format!("{key}: {}", value.replace('\n', " ")))
+                }),
+            ))
     });
 
     v_flex()
@@ -3307,7 +3424,9 @@ fn render_profile(profile: &QueryProfile, cx: &mut Context<ResultsPanel>) -> Any
                 ))
                 .when_some(hottest_label, |row, label| {
                     row.child(div().text_color(cx.theme().danger).child(label))
-                }),
+                })
+                .child(div().flex_1())
+                .child(measure),
         )
         .child(
             v_flex()
@@ -3332,12 +3451,15 @@ fn render_explain(explained: &Explained, cx: &mut Context<ResultsPanel>) -> AnyE
     let header = h_flex()
         .px_3()
         .py_2()
-        .child(div().text_xs().text_color(muted).child(trf(
-            "results.explain.elapsed",
-            &[&crate::workspace::state::format_duration(
-                explained.elapsed_ms as i64,
-            )],
-        )));
+        .gap_3()
+        .child(
+            div()
+                .flex_1()
+                .text_xs()
+                .text_color(muted)
+                .child(tr("results.plan.estimated")),
+        )
+        .child(measure_button(tr("results.plan.measure"), cx));
     let body = v_flex()
         .id("explain-scroll")
         .flex_1()
@@ -3356,24 +3478,13 @@ fn render_explain(explained: &Explained, cx: &mut Context<ResultsPanel>) -> AnyE
             )
             .into_any_element();
     }
-    let mut nodes = Vec::new();
-    for root in &explained.roots {
-        flatten_plan(root, 0, &mut nodes);
-    }
-    let rows = nodes.into_iter().map(|(depth, node)| {
-        v_flex()
-            .py_1p5()
-            .ml(px(depth as f32 * PROFILE_INDENT))
-            .pl_2()
-            .border_l_2()
-            .border_color(if depth == 0 {
-                cx.theme().primary
-            } else {
-                cx.theme().border
-            })
+    let rows = plan_lines(&explained.roots).into_iter().map(|line| {
+        let node = line.node;
+        plan_row(&line, None, cx)
             .gap_0p5()
             .child(
                 h_flex()
+                    .h(rems(PLAN_TITLE_HEIGHT))
                     .gap_2()
                     .items_baseline()
                     .child(
@@ -3397,6 +3508,7 @@ fn render_explain(explained: &Explained, cx: &mut Context<ResultsPanel>) -> AnyE
                     .child(div().flex_none().text_color(muted).child(format!("{key}:")))
                     .child(
                         div()
+                            .flex_1()
                             .min_w_0()
                             .font_family(cx.theme().mono_font_family.clone())
                             .child(value.replace('\n', " ")),
@@ -3406,8 +3518,19 @@ fn render_explain(explained: &Explained, cx: &mut Context<ResultsPanel>) -> AnyE
     v_flex()
         .size_full()
         .child(header)
-        .child(body.gap_1().children(rows))
+        .child(body.children(rows))
         .into_any_element()
+}
+
+/// Runs the query for what each operator of its plan costs.
+fn measure_button(label: &'static str, cx: &mut Context<ResultsPanel>) -> Button {
+    Button::new("measure-plan")
+        .outline()
+        .xsmall()
+        .icon(AssetIconName::Gauge)
+        .label(label)
+        .tooltip(tr("results.plan.measure.tooltip"))
+        .on_click(cx.listener(|_, _, _, cx| cx.emit(PlanRequest::Profile)))
 }
 
 /// `HASH_GROUP_BY` → `Hash Group By`, as DuckDB's own plan text names it.
@@ -3427,12 +3550,121 @@ fn operator_label(name: &str) -> String {
         .join(" ")
 }
 
-/// The plan in reading order, each operator with its depth in the tree.
-fn flatten_plan<'a>(node: &'a PlanNode, depth: usize, out: &mut Vec<(usize, &'a PlanNode)>) {
-    out.push((depth, node));
-    for child in &node.children {
-        flatten_plan(child, depth + 1, out);
+/// An operator's line in the plan tree. One that feeds the operator above
+/// alone stands right under it, in the same column; where several feed one, as
+/// they do a join, each starts a branch one column further in. So the tree
+/// goes only as far right as the plan forks, not as far as it is long.
+struct PlanLine<'a> {
+    node: &'a PlanNode,
+    column: usize,
+    link: PlanLink,
+    /// The columns whose lines pass this one by, on the way to a later branch.
+    passing: Vec<usize>,
+}
+
+/// How an operator hangs from the one that reads it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum PlanLink {
+    Root,
+    Straight,
+    /// One of several; `last` when no other follows it.
+    Branch {
+        last: bool,
+    },
+}
+
+/// The plan in reading order, each operator placed in the tree.
+fn plan_lines(roots: &[PlanNode]) -> Vec<PlanLine<'_>> {
+    fn walk<'a>(
+        node: &'a PlanNode,
+        column: usize,
+        link: PlanLink,
+        passing: &mut Vec<usize>,
+        out: &mut Vec<PlanLine<'a>>,
+    ) {
+        out.push(PlanLine {
+            node,
+            column,
+            link,
+            passing: passing.clone(),
+        });
+        // What stands under this one is passed by the line to its siblings.
+        let passed = link == PlanLink::Branch { last: false };
+        if passed {
+            passing.push(column - 1);
+        }
+        if let [only] = node.children.as_slice() {
+            walk(only, column, PlanLink::Straight, passing, out);
+        } else {
+            for (ix, child) in node.children.iter().enumerate() {
+                let last = ix + 1 == node.children.len();
+                walk(child, column + 1, PlanLink::Branch { last }, passing, out);
+            }
+        }
+        if passed {
+            passing.pop();
+        }
     }
+    let mut out = Vec::new();
+    for root in roots {
+        walk(root, 0, PlanLink::Root, &mut Vec::new(), &mut out);
+    }
+    out
+}
+
+/// A plan tree's row, to be filled with what it says: its dot, and the lines
+/// that tie it to the operators it reads and is read by. Rows stand with no
+/// gap between them, so that the lines meet.
+fn plan_row(line: &PlanLine, dot: Option<Hsla>, cx: &App) -> Div {
+    let color = cx.theme().muted_foreground.opacity(0.35);
+    let middle = rems(PLAN_ROW_PAD + PLAN_TITLE_HEIGHT / 2.);
+    let x = |column: usize| px(column as f32 * PLAN_INDENT + PLAN_DOT / 2.);
+    let down = |column: usize| div().absolute().left(x(column)).w(px(1.)).bg(color);
+    let mut lines: Vec<Div> = line
+        .passing
+        .iter()
+        .map(|&column| down(column).top_0().bottom_0())
+        .collect();
+    match line.link {
+        PlanLink::Root => {}
+        PlanLink::Straight => lines.push(down(line.column).top_0().h(middle)),
+        PlanLink::Branch { last } => {
+            let from = line.column - 1;
+            lines.push(if last {
+                down(from).top_0().h(middle)
+            } else {
+                down(from).top_0().bottom_0()
+            });
+            lines.push(
+                div()
+                    .absolute()
+                    .left(x(from))
+                    .top(middle)
+                    .w(px(PLAN_INDENT))
+                    .h(px(1.))
+                    .bg(color),
+            );
+        }
+    }
+    if !line.node.children.is_empty() {
+        lines.push(down(line.column).top(middle).bottom_0());
+    }
+    v_flex()
+        .relative()
+        .min_w_0()
+        .py(rems(PLAN_ROW_PAD))
+        .pl(px(line.column as f32 * PLAN_INDENT + PLAN_DOT + 10.))
+        .children(lines)
+        .child(
+            div()
+                .absolute()
+                .left(px(line.column as f32 * PLAN_INDENT))
+                .top(middle)
+                .mt(px(-PLAN_DOT / 2.))
+                .size(px(PLAN_DOT))
+                .rounded_full()
+                .bg(dot.unwrap_or(cx.theme().muted_foreground)),
+        )
 }
 
 /// See [`ResultsPanel::remote_compute`].
@@ -3504,6 +3736,17 @@ fn chart_error(message: String) -> AnyElement {
         .size_full()
         .p_3()
         .child(Alert::error("chart-error", message).title(tr("results.failed.title")))
+        .into_any_element()
+}
+
+fn failed_state(message: &str) -> AnyElement {
+    div()
+        .size_full()
+        .p_3()
+        .child(
+            Alert::error("query-error", with_date_part_hint(message))
+                .title(tr("results.failed.title")),
+        )
         .into_any_element()
 }
 
@@ -3953,6 +4196,46 @@ mod profile_render_tests {
 
     use super::ResultsPanel;
 
+    /// A chain of operators stands in one column; only a join's sides start
+    /// columns of their own, and the line to the second passes all of the
+    /// first.
+    #[test]
+    fn a_plan_goes_right_only_where_it_forks() {
+        use super::{plan_lines, PlanLink, PlanNode};
+        fn node(name: &str, children: Vec<PlanNode>) -> PlanNode {
+            PlanNode {
+                name: name.into(),
+                seconds: 0.,
+                rows: 0,
+                estimated: None,
+                details: Vec::new(),
+                children,
+            }
+        }
+        let left = node("filter", vec![node("scan a", vec![])]);
+        let right = node("group", vec![node("scan b", vec![])]);
+        let roots = [node(
+            "order",
+            vec![node("project", vec![node("join", vec![left, right])])],
+        )];
+        let placed: Vec<_> = plan_lines(&roots)
+            .into_iter()
+            .map(|line| (line.node.name.clone(), line.column, line.link, line.passing))
+            .collect();
+        let branch = |last| PlanLink::Branch { last };
+        let expected = [
+            ("order", 0, PlanLink::Root, vec![]),
+            ("project", 0, PlanLink::Straight, vec![]),
+            ("join", 0, PlanLink::Straight, vec![]),
+            ("filter", 1, branch(false), vec![]),
+            ("scan a", 1, PlanLink::Straight, vec![0]),
+            ("group", 1, branch(true), vec![]),
+            ("scan b", 1, PlanLink::Straight, vec![]),
+        ]
+        .map(|(name, column, link, passing)| (name.to_string(), column, link, passing));
+        assert_eq!(placed, expected);
+    }
+
     /// A real profile paints, and the panel's state summary — what
     /// `ducklocal open --state` hands an agent — carries every operator.
     #[gpui_kit::test]
@@ -3993,7 +4276,15 @@ mod profile_render_tests {
             .expect("open test window");
 
         cx.update_window(window, |_, window, cx| {
-            panel.update(cx, |panel, cx| panel.set_profile(Ok(profile), window, cx));
+            panel.update(cx, |panel, cx| {
+                let request = panel.start_plan("SELECT 1", cx);
+                panel.tab = super::ResultsTab::Plan;
+                assert_eq!(panel.summary()["status"], "running");
+                let plan = super::PlanView::Profiled(std::rc::Rc::new(profile));
+                assert!(panel.set_plan(request, plan, cx));
+                let late = super::PlanView::Failed("late".into());
+                assert!(!panel.set_plan(request - 1, late, cx));
+            });
             // Paints the tree: bars, estimates, details, the hottest line.
             window.render_frame(cx);
             let summary = panel.read(cx).summary();

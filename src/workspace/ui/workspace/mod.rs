@@ -72,7 +72,6 @@ pub struct Workspace {
     pub(super) next_tab_id: u64,
     pub(super) query_save_revision: std::sync::Arc<std::sync::atomic::AtomicU64>,
     pub(super) running: bool,
-    pub(super) explaining: bool,
     pub(super) profiling: bool,
     /// Where the query tabs' Run sends SQL, and the targets that can be
     /// picked (`run_target`).
@@ -81,7 +80,7 @@ pub struct Workspace {
     /// window's Stop does not reach.
     pub(super) running_remote: bool,
     /// The query tab and its editor selection as the pointer went down on
-    /// the toolbar, for the button it lands on: by the click, the press has
+    /// the toolbar or the results, for the button it lands on: by the click, the press has
     /// moved focus to the button and the editor's selection is not to be
     /// relied on.
     pub(super) toolbar_press: Option<(u64, std::ops::Range<usize>)>,
@@ -126,7 +125,6 @@ impl Workspace {
             next_tab_id: 1,
             query_save_revision: Default::default(),
             running: false,
-            explaining: false,
             profiling: false,
             run_targets: if crate::compute::execution::Place::remote_offered() {
                 crate::workspace::ui::run_target::RunTargets::load()
@@ -569,7 +567,7 @@ impl Workspace {
 
     /// Whether the window connection is already running something of ours.
     pub(crate) fn busy(&self) -> bool {
-        self.running || self.explaining || self.profiling
+        self.running || self.profiling
     }
 
     /// Bring query tab `id` forward and run it, for `ducklocal open --run`.
@@ -605,7 +603,7 @@ impl Workspace {
 
     /// The tab's own region: a query is an editor over its results, and a
     /// dashboard is the view itself, with nothing split off below it.
-    fn render_region(&mut self, cx: &App) -> AnyElement {
+    fn render_region(&mut self, cx: &mut Context<Self>) -> AnyElement {
         match self.active_tab() {
             Some(WorkspaceTab::Dashboard(tab)) => div()
                 .flex_1()
@@ -649,6 +647,11 @@ impl Workspace {
                                     .child(
                                         div()
                                             .size_full()
+                                            // The plan tab is of the statement
+                                            // at the cursor.
+                                            .capture_any_mouse_down(cx.listener(
+                                                |this, _, _, cx| this.note_toolbar_press(cx),
+                                            ))
                                             .border_t_1()
                                             .border_color(cx.theme().border)
                                             .children(results),
@@ -783,7 +786,7 @@ impl Render for Workspace {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Scope {
     /// The selection when it holds more than blanks, else the statement the
-    /// cursor is in: Run, Explain and Profile.
+    /// cursor is in: Run and the plan tab.
     AtCursor,
     /// The whole text: Run all.
     All,
@@ -1193,6 +1196,111 @@ mod tests {
                 assert_eq!(editor.read(cx).value().as_ref() as &str, text);
             });
         }
+    }
+
+    /// The plan tab plans the statement at the cursor without running it, runs
+    /// it only when asked what it costs, and leaves the result alone.
+    #[gpui_kit::test]
+    fn the_plan_tab_leaves_the_result_alone(cx: &mut gpui_kit::TestAppContext) {
+        use crate::i18n::tr;
+        use gpui_kit::component::{Theme, ThemeMode};
+        use gpui_kit::test::{TestEventExt as _, TestQueryExt as _, TestWindowExt as _};
+        use gpui_kit::{AppContext, TestAppContext, WindowOptions};
+
+        cx.executor().allow_parking();
+        let _guard = crate::compute::db::connection_guard();
+        crate::compute::db::open_memory().unwrap();
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::workspace::ui::init(cx);
+            Theme::change(ThemeMode::Light, None, cx);
+        });
+        let (window, workspace) = cx
+            .update(|cx| {
+                gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+                    let state = cx.new(crate::workspace::state::AppState::new);
+                    cx.new(|cx| super::Workspace::new(state, window, cx))
+                })
+            })
+            .opened(cx)
+            .expect("open test window");
+        let shown = |cx: &mut TestAppContext| {
+            cx.update(|cx| {
+                let workspace = workspace.read(cx);
+                let tab = workspace.tabs[workspace.active].as_query().unwrap();
+                tab.results.read(cx).summary()
+            })
+        };
+        let wait = |cx: &mut TestAppContext, status: &str| {
+            for _ in 0..500 {
+                cx.run_until_parked();
+                if shown(cx)["status"] == status {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            let shown = shown(cx);
+            assert_eq!(shown["status"], status, "{shown}");
+            shown
+        };
+        let click_label = |cx: &mut TestAppContext, label: &str| {
+            cx.update_window(window, |_, window, cx| {
+                window.render_frame(cx);
+                let at = window.find_by_label(label).bounds().center();
+                let left = gpui_kit::MouseButton::Left;
+                window.pointer_move(at, None, cx);
+                window.pointer_down(at, left, cx);
+                window.pointer_up(at, left, cx);
+                window.render_frame(cx);
+            })
+            .unwrap();
+        };
+
+        cx.update_window(window, |_, window, cx| {
+            workspace.update(cx, |workspace, cx| {
+                let sql = "SELECT 1 AS first;\nSELECT 2 AS second;";
+                workspace.editor_shown = true;
+                workspace.open_query_tab(sql.to_string(), None, window, cx);
+                workspace.run_active(window, cx);
+            });
+        })
+        .unwrap();
+        assert_eq!(wait(cx, "rows")["columns"][0]["name"], "second");
+
+        cx.update(|cx| {
+            let editor = workspace.read(cx).tabs[workspace.read(cx).active]
+                .as_query()
+                .unwrap()
+                .editor
+                .clone();
+            editor.update(cx, |editor, cx| editor.set_selected_range(3..3, cx));
+        });
+        click_label(cx, tr("results.tab.plan"));
+        let plan = wait(cx, "explain");
+        assert_eq!(plan["view"], "plan");
+        assert_eq!(plan["sql"], "SELECT 1 AS first");
+
+        click_label(cx, tr("results.plan.measure"));
+        assert_eq!(wait(cx, "profile")["sql"], "SELECT 1 AS first");
+        // The same statement again: what was measured is still there.
+        click_label(cx, tr("results.tab.plan"));
+        cx.run_until_parked();
+        assert_eq!(shown(cx)["status"], "profile");
+
+        click_label(cx, tr("results.tab.table"));
+        let rows = wait(cx, "rows");
+        assert_eq!(rows["columns"][0]["name"], "second");
+        assert_eq!(rows["view"], "table");
+
+        // Run shows its rows, from the plan tab as from any other.
+        click_label(cx, tr("results.tab.plan"));
+        cx.update_window(window, |_, window, cx| {
+            workspace.update(cx, |workspace, cx| workspace.run_at_cursor(window, cx));
+        })
+        .unwrap();
+        let rows = wait(cx, "rows");
+        assert_eq!(rows["columns"][0]["name"], "first");
+        assert_eq!(rows["view"], "table");
     }
 
     /// A result worked on with the pointer, start to end: its numbers added
