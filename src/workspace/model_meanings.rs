@@ -254,12 +254,30 @@ fn identifier(text: &str) -> String {
     out
 }
 
+fn is_yaml_keyword(text: &str) -> bool {
+    matches!(
+        text.to_ascii_lowercase().as_str(),
+        "true" | "false" | "yes" | "no" | "on" | "off" | "y" | "n" | "null" | "~"
+    )
+}
+
+fn looks_numeric(text: &str) -> bool {
+    let clean: String = text.chars().filter(|&c| c != '_').collect();
+    !clean.is_empty()
+        && clean.bytes().any(|b| b.is_ascii_digit())
+        && (clean.parse::<i64>().is_ok() || clean.parse::<f64>().is_ok())
+}
+
 /// `text` as a YAML scalar: quoted when it holds anything YAML reads.
 fn yaml_text(text: &str) -> String {
-    if text
-        .chars()
-        .all(|c| c.is_ascii_alphanumeric() || "_.() ".contains(c))
+    if !text.is_empty()
         && !text.starts_with(' ')
+        && !text.ends_with(' ')
+        && text
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "_.() ".contains(c))
+        && !is_yaml_keyword(text)
+        && !looks_numeric(text)
     {
         text.to_string()
     } else {
@@ -361,5 +379,18 @@ metrics:
         assert!(meanings.columns[1].as_ref().unwrap().measure);
         assert!(!meanings.columns[0].as_ref().unwrap().measure);
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn yaml_text_quotes_ambiguous_scalars() {
+        assert_eq!(yaml_text(""), "''");
+        assert_eq!(yaml_text("trailing "), "'trailing '");
+        assert_eq!(yaml_text(" leading"), "' leading'");
+        assert_eq!(yaml_text("123"), "'123'");
+        assert_eq!(yaml_text("1.5"), "'1.5'");
+        assert_eq!(yaml_text("true"), "'true'");
+        assert_eq!(yaml_text("NULL"), "'NULL'");
+        assert_eq!(yaml_text("yes"), "'yes'");
+        assert_eq!(yaml_text("Top queries"), "Top queries");
     }
 }

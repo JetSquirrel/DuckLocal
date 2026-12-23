@@ -269,6 +269,7 @@ impl Athena {
             }
             let now = Instant::now();
             if now >= deadline {
+                let _ = self.call("StopQueryExecution", &json!({"QueryExecutionId": id}));
                 bail!(
                     "Athena query {id} did not finish within {} seconds",
                     timeout.as_secs()
@@ -705,7 +706,7 @@ mod tests {
 
     #[test]
     fn polling_gives_up_when_the_timeout_expires() {
-        let (athena, _) = opened(vec![state("RUNNING", true)]);
+        let (athena, script) = opened(vec![state("RUNNING", true), ok(Value::Null)]);
         let error = athena
             .finished_within("q-stuck", Duration::ZERO)
             .unwrap_err();
@@ -715,5 +716,8 @@ mod tests {
                 .contains("Athena query q-stuck did not finish"),
             "{error}"
         );
+        let sent = script.sent.lock().unwrap();
+        assert_eq!(sent.last().unwrap().0, "StopQueryExecution");
+        assert_eq!(sent.last().unwrap().1["QueryExecutionId"], "q-stuck");
     }
 }
