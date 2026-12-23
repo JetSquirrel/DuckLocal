@@ -129,7 +129,7 @@ pub(crate) fn standalone_svg(plot: &PreparedPlot) -> Option<String> {
             );
             let _ = write!(
                 legend_svg,
-                "<rect x=\"236\" y=\"{y}\" width=\"10\" height=\"10\" rx=\"2\" style=\"fill:{fill}\"/>\
+                "<rect x=\"236\" y=\"{y}\" width=\"10\" height=\"10\" rx=\"5\" style=\"fill:{fill}\"/>\
                  <text x=\"252\" y=\"{}\" class=\"legend-label\">{}</text>",
                 y + 9,
                 escape(&label)
@@ -746,7 +746,7 @@ p { margin: 0 0 4px; }
   max-width: 1400px; margin: 0 auto; }
 .grid > section { grid-column: span var(--span); min-width: 0; }
 @media (max-width: 720px) { .grid > section { grid-column: span 12; } }
-.panel { background: var(--panel); border: 1px solid var(--line); border-radius: 10px;
+.panel { background: var(--panel); border: 1px solid var(--line); border-radius: 6px;
   padding: 12px 14px; }
 .panel[data-tone] { border-top: 3px solid var(--tone); }
 .panel[data-tone=accent] { --tone: var(--accent); --ink: var(--accent-ink); }
@@ -772,7 +772,7 @@ svg rect:hover, svg circle:hover, svg .slice:hover { opacity: .8; }
 .legend { list-style: none; margin: 6px 0 0; padding: 0; display: flex; flex-wrap: wrap;
   gap: 4px 12px; font-size: 12px; color: var(--muted); }
 .pie .legend { flex-direction: column; }
-.legend i { display: inline-block; width: 10px; height: 10px; border-radius: 2px;
+.legend i { display: inline-block; width: 10px; height: 10px; border-radius: 50%;
   margin-right: 6px; vertical-align: -1px; }
 .scroll { overflow: auto; max-height: 480px; }
 table { border-collapse: collapse; white-space: nowrap; font-size: 12px; width: 100%;

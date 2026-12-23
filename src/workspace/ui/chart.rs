@@ -1112,7 +1112,7 @@ pub(crate) fn picking_legend_row(
                         .gap_1()
                         .items_center()
                         .px_1()
-                        .rounded_sm()
+                        .rounded(cx.theme().radius_tokens().sm)
                         .cursor_pointer()
                         .hover(move |style| style.bg(hover))
                         .when(faded, |this| this.opacity(0.45))

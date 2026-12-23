@@ -126,8 +126,6 @@ const EDGE_HOLD: f32 = 6.;
 /// The room an embedded dashboard takes while it has no rows to measure:
 /// loading, empty, or a spec that did not read.
 const EMBEDDED_MIN_HEIGHT: f32 = 160.;
-/// A plot card's corner radius: a tool's panel, not a page's tile.
-const PANEL_RADIUS: f32 = 4.;
 /// The strip along a panel's top that moves it: down to the title, and
 /// across to where the panel's buttons begin.
 const MOVE_STRIP_HEIGHT: f32 = 20.;
@@ -1443,6 +1441,8 @@ impl Dashboard {
             .flex()
             .items_center()
             .justify_center()
+            // Just inside the panel's border, as a card's strip is.
+            .rounded(cx.theme().radius - px(1.))
             .bg(crate::workspace::ui::palette::panel(cx).opacity(0.6))
             .child(Spinner::new().small().color(cx.theme().muted_foreground))
             .with_animation(
@@ -1515,7 +1515,7 @@ impl Dashboard {
                         this.bg(crate::workspace::ui::palette::panel(cx))
                             .border_1()
                             .border_color(cx.theme().border)
-                            .rounded(px(PANEL_RADIUS))
+                            .rounded(cx.theme().radius)
                     })
                     .child(self.render_plot(ix, window, cx))
                     .children(self.render_plot_presence(ix, cx)),
@@ -1767,7 +1767,7 @@ impl Dashboard {
                 let outline = div().absolute().p(px(PAGE_GAP / 2.)).child(
                     div()
                         .size_full()
-                        .rounded(px(PANEL_RADIUS))
+                        .rounded(cx.theme().radius)
                         .border_1()
                         .border_color(cx.theme().drag_border)
                         .bg(cx.theme().drop_target),
@@ -1887,7 +1887,7 @@ impl Dashboard {
                         this.bg(crate::workspace::ui::palette::panel(cx))
                             .border_1()
                             .border_color(cx.theme().border)
-                            .rounded(px(PANEL_RADIUS))
+                            .rounded(cx.theme().radius)
                     })
                     .child(self.render_plot(ix, window, cx))
                     .children(self.render_plot_presence(ix, cx))
@@ -1964,7 +1964,8 @@ impl Dashboard {
                     .border_r_2()
                     .border_b_2()
                     .border_color(cx.theme().muted_foreground)
-                    .rounded_br(px(2.)),
+                    // Concentric with the panel's corner, 4px outside it.
+                    .rounded_br(cx.theme().radius - px(4.)),
             )
             .on_mouse_down(
                 MouseButton::Left,

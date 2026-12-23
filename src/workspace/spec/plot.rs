@@ -982,8 +982,6 @@ impl Plot for GroupedBars {
 /// The surface left between two heatmap cells, so neighbours of one colour
 /// still read as two cells.
 const CELL_GAP: f32 = 2.;
-/// How round a heatmap cell's corners are.
-const CELL_RADIUS: f32 = 2.;
 /// The smallest cell a value is written in, past the label's own width.
 const CELL_LABEL_PAD: f32 = 6.;
 
@@ -1149,7 +1147,7 @@ impl Plot for Heatmap {
                         px((cell_height - CELL_GAP).max(1.)),
                     ),
                 );
-                window.paint_quad(fill(cell, fill_color).corner_radii(px(CELL_RADIUS)));
+                window.paint_quad(fill(cell, fill_color));
                 let text = short_text(self.format, value);
                 if label_width(&text) + CELL_LABEL_PAD <= cell_width && LABEL_HEIGHT <= cell_height
                 {

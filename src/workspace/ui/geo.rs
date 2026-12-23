@@ -806,13 +806,14 @@ impl Plot for GeoPlot {
             theme.border,
             theme.background,
         );
+        let radius = theme.radius;
 
         let dark = theme.mode.is_dark();
 
         // The plot area reads as a map sheet: a faint fill and a frame.
         window.paint_quad(quad(
             area,
-            px(4.),
+            radius,
             Background::from(theme.muted.opacity(0.35)),
             px(1.),
             border,
@@ -839,13 +840,13 @@ impl Plot for GeoPlot {
                     bounds.origin + point(px(right), px(bottom)),
                 );
                 drew_tiles |= window
-                    .paint_image(area, tile, Corners::all(px(4.)), image, 0, false)
+                    .paint_image(area, tile, Corners::all(radius), image, 0, false)
                     .is_ok();
             }
             // Tiles are drawn for daylight; in the dark theme a veil of the
             // background keeps them from glaring behind the points.
             if drew_tiles && dark {
-                window.paint_quad(fill(area, background.opacity(0.35)).corner_radii(px(4.)));
+                window.paint_quad(fill(area, background.opacity(0.35)).corner_radii(radius));
             }
         }
         let theme = cx.theme();
@@ -1080,6 +1081,7 @@ fn paint_size_key(
 ) {
     let theme = cx.theme();
     let (muted, background) = (theme.muted_foreground, theme.background);
+    let radius = theme.radius_tokens().sm;
     let small = match key.scale {
         // A quarter of the largest value draws half its diameter: the pair
         // shows that area, not width, carries the value.
@@ -1104,7 +1106,7 @@ fn paint_size_key(
             ),
         size(px(largest + label_width + pad * 2.), px(largest + pad * 2.)),
     );
-    window.paint_quad(fill(panel, background.opacity(0.85)).corner_radii(px(4.)));
+    window.paint_quad(fill(panel, background.opacity(0.85)).corner_radii(radius));
     let bottom = panel.origin.y + px(pad + largest);
     let center_x = panel.origin.x + px(pad + largest / 2.);
     let mut labels = Vec::new();

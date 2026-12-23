@@ -1243,12 +1243,12 @@ fn nulls(column: &ColumnOverview, cx: &mut Context<ColumnOverviewPanel>) -> impl
             div()
                 .w_full()
                 .h(px(4.))
-                .rounded_sm()
+                .rounded_full()
                 .bg(cx.theme().border)
                 .child(
                     div()
                         .h_full()
-                        .rounded_sm()
+                        .rounded_full()
                         .w(relative((null_pct / 100.) as f32))
                         .bg(cx.theme().warning),
                 ),
@@ -1306,7 +1306,6 @@ fn mini_distribution(
                         h_flex()
                             .w_full()
                             .h(px(6.))
-                            .rounded_sm()
                             .overflow_hidden()
                             .bg(cx.theme().border)
                             .children(values.iter().enumerate().filter_map(|(rank, (_, n))| {
