@@ -1,8 +1,8 @@
 WITH raw AS (
-  SELECT unnest(Records) AS e FROM read_json_auto('events.json.gz')
+  SELECT unnest(Records) AS e FROM read_json_auto('events.json.gz', timestampformat='none')
 ), events AS (
   SELECT e.eventID AS id, e.requestParameters.functionName AS fn,
-         (e.eventTime::TIMESTAMP AT TIME ZONE 'UTC') AS ts, e.errorCode AS error_code
+         e.eventTime::TIMESTAMPTZ AS ts, e.errorCode AS error_code
   FROM raw
   WHERE e.eventSource = 'lambda.amazonaws.com'
     AND e.eventName = 'UpdateFunctionConfiguration'
