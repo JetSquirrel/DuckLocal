@@ -330,7 +330,7 @@ static STRINGS: &[(&str, &str, &str)] = &[
     ("sidebar.s3.refresh_buckets", "刷新 bucket 列表", "Refresh bucket list"),
     ("sidebar.table.generate_select", "生成 SELECT 查询", "Generate SELECT query"),
     ("sidebar.column.edit_type", "修改数据类型", "Change data type"),
-    ("sidebar.search.placeholder", "搜索表、列、看板", "Search tables, columns, dashboards"),
+    ("sidebar.search.placeholder", "搜索表、列、仪表盘", "Search tables, columns, dashboards"),
     ("sidebar.search.no_match", "没有匹配的表或列", "No table or column matches"),
     ("sidebar.menu.copy_name", "复制名称", "Copy name"),
     ("sidebar.menu.copy_table_info", "复制表信息", "Copy table info"),
@@ -446,7 +446,7 @@ static STRINGS: &[(&str, &str, &str)] = &[
     ("results.overview.model", "语义模型 {} · {} 个指标", "Model {} · {} metrics"),
     (
         "results.overview.no_model",
-        "这份数据还没有语义模型。给列起名、标出度量和维度，agent 和看板就按同一套定义回答。",
+        "这份数据还没有语义模型。给列起名、标出度量和维度，agent 和仪表盘就按同一套定义回答。",
         "No semantic model describes this data yet. Name its columns and mark what adds up, and agents and dashboards answer by the same definitions.",
     ),
     ("results.overview.make_model", "为 {} 建模型", "Make a model for {}"),
@@ -599,7 +599,7 @@ static STRINGS: &[(&str, &str, &str)] = &[
     ("workspaces.delete.title", "删除工作区“{}”？", "Delete the workspace \"{}\"?"),
     (
         "workspaces.delete.description",
-        "它的标签页和查询历史会被删除，无法恢复。你的数据文件、看板和笔记本文件不受影响。",
+        "它的标签页和查询历史会被删除，无法恢复。你的数据文件、仪表盘和笔记本文件不受影响。",
         "Its tabs and query history are deleted for good. Your data, dashboard and notebook files are not touched.",
     ),
     ("workspaces.delete.confirm", "删除", "Delete"),
@@ -1540,10 +1540,10 @@ static STRINGS: &[(&str, &str, &str)] = &[
         "New query or notebook",
     ),
     ("workspace.new_notebook", "新建笔记本", "New notebook"),
-    ("workspace.new_dashboard", "新建看板…", "New dashboard…"),
+    ("workspace.new_dashboard", "新建仪表盘…", "New dashboard…"),
     (
         "dashboard.new.starter",
-        "加一个 source（数据从哪来）、一个 query（查什么）和一个 plot（怎么画），看板就有了第一块。",
+        "加一个 source（数据从哪来）、一个 query（查什么）和一个 plot（怎么画），仪表盘就有了第一块。",
         "Add a source (where the data is), a query (what to ask) and a plot (how to draw it) for the dashboard's first panel.",
     ),
     ("notebook.export", "导出", "Export"),
@@ -1555,7 +1555,7 @@ static STRINGS: &[(&str, &str, &str)] = &[
     ("notebook.export.rows", "{} 行", "{} rows"),
     ("notebook.export.rows_more", "前 {} 行", "First {} rows"),
     ("notebook.export.chart", "图表：{}（见 HTML 导出）", "Chart: {} (see the HTML export)"),
-    ("notebook.export.dashboard", "看板（见 HTML 导出）", "Dashboard (see the HTML export)"),
+    ("notebook.export.dashboard", "仪表盘（见 HTML 导出）", "Dashboard (see the HTML export)"),
     ("workspace.open_notebook", "打开笔记本…", "Open notebook…"),
 
     // ── src/workspace/ui/notebook.rs ────────────────────────────────────────────────
@@ -2000,6 +2000,15 @@ mod tests {
             assert!(seen.insert(key), "duplicate key: {key}");
             assert!(!zh.is_empty(), "empty zh for {key}");
             assert!(!en.is_empty(), "empty en for {key}");
+        }
+    }
+
+    #[test]
+    fn a_dashboard_has_one_name() {
+        for (key, zh, _) in super::STRINGS {
+            for other in ["看板", "仪表板"] {
+                assert!(!zh.contains(other), "{key}: write 仪表盘, not {other}");
+            }
         }
     }
 
