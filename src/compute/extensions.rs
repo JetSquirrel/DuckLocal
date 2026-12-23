@@ -297,7 +297,7 @@ pub fn is_extension_name(name: &str) -> bool {
             .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
 }
 
-/// The `settings` key holding the extensions loaded on every connection the
+/// The app setting holding the extensions loaded on every connection the
 /// window opens, as a JSON array of names.
 pub const AT_LAUNCH_SETTING: &str = "extensions_at_launch";
 
@@ -320,7 +320,7 @@ pub fn needs_loading(ext: &ExtensionInfo) -> bool {
 
 /// The extensions on the launch list: loaded on every new connection.
 pub fn at_launch() -> BTreeSet<String> {
-    crate::storage::history::get_setting(AT_LAUNCH_SETTING)
+    crate::storage::settings::get(AT_LAUNCH_SETTING)
         .ok()
         .flatten()
         .and_then(|json| serde_json::from_str::<Vec<String>>(&json).ok())
@@ -332,7 +332,7 @@ pub fn at_launch() -> BTreeSet<String> {
 }
 
 fn save_at_launch(names: &BTreeSet<String>) -> Result<()> {
-    crate::storage::history::set_setting(AT_LAUNCH_SETTING, &serde_json::to_string(names)?)
+    crate::storage::settings::set(AT_LAUNCH_SETTING, &serde_json::to_string(names)?)
 }
 
 /// Put `name` on the launch list, or take it off.
@@ -548,7 +548,7 @@ mod tests {
         let _guard = crate::compute::db::connection_guard();
         crate::storage::history::with_test_history(|| {
             assert!(at_launch().is_empty());
-            crate::storage::history::set_setting(
+            crate::storage::settings::set(
                 AT_LAUNCH_SETTING,
                 r#"["mssql", "x; DROP TABLE t", "MSSQL", "gsheets"]"#,
             )
@@ -567,7 +567,7 @@ mod tests {
             assert!(set_at_launch("a b", true).is_err());
 
             // A value this build cannot read is no list, not a failure.
-            crate::storage::history::set_setting(AT_LAUNCH_SETTING, "not json").unwrap();
+            crate::storage::settings::set(AT_LAUNCH_SETTING, "not json").unwrap();
             assert!(at_launch().is_empty());
         });
     }

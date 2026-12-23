@@ -132,6 +132,7 @@ impl DuckLocalApp {
         cx.spawn_in(window, async move |this, cx| {
             let (tabs, crashed, show_tour, result) = smol::unblock(move || {
                 crate::storage::history::init().ok();
+                crate::storage::settings::init().ok();
                 // Read whatever the open below does: a launch whose data fails
                 // to open still gets its tabs back, and still hears about a
                 // crash. Read here rather than in the workspace: this is the

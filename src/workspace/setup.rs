@@ -369,7 +369,7 @@ fn powershell(script: &str, dir: Option<&str>) -> Result<String> {
 /// only while the command is not installed. Marks the offer as made.
 pub fn offer_once() -> bool {
     const SETTING: &str = "setup_offered";
-    if crate::storage::history::get_setting(SETTING)
+    if crate::storage::settings::get(SETTING)
         .ok()
         .flatten()
         .is_some()
@@ -379,7 +379,7 @@ pub fn offer_once() -> bool {
     if matches!(command_status(), CommandStatus::Installed(_)) {
         return false;
     }
-    crate::storage::history::set_setting(SETTING, "1").is_ok()
+    crate::storage::settings::set(SETTING, "1").is_ok()
 }
 
 // --- AI agents -------------------------------------------------------------

@@ -89,7 +89,7 @@ pub struct AppState {
     sidebar_collapsed: bool,
 }
 
-/// The `settings` key the sidebar's collapsed state lives under.
+/// The app setting the sidebar's collapsed state lives under.
 const SIDEBAR_COLLAPSED: &str = "sidebar_collapsed";
 
 impl EventEmitter<ConnectionChanged> for AppState {}
@@ -117,9 +117,9 @@ impl AppState {
             open_requests: 0,
             open_failures: (0, None),
             is_ready: false,
-            // Read once, at construction: the history store is opened before
-            // the window, and a store that cannot be read means "shown".
-            sidebar_collapsed: crate::storage::history::get_setting(SIDEBAR_COLLAPSED)
+            // Read once, at construction: the settings are read before the
+            // window opens, and ones that cannot be read means "shown".
+            sidebar_collapsed: crate::storage::settings::get(SIDEBAR_COLLAPSED)
                 .ok()
                 .flatten()
                 .is_some_and(|value| value == "true"),
@@ -140,7 +140,7 @@ impl AppState {
             "false"
         };
         cx.background_spawn(async move {
-            if let Err(e) = crate::storage::history::set_setting(SIDEBAR_COLLAPSED, value) {
+            if let Err(e) = crate::storage::settings::set(SIDEBAR_COLLAPSED, value) {
                 tracing::warn!("Failed to persist the sidebar state: {e}");
             }
         })
