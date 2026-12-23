@@ -16,7 +16,8 @@ const PENDING_MARKER: &str = "crash.pending";
 const KEPT_REPORTS: usize = 10;
 
 pub fn logs_dir() -> Option<PathBuf> {
-    directories::ProjectDirs::from("", "", "DuckLocal").map(|dirs| dirs.data_dir().join("logs"))
+    let data_dir = crate::storage::history::data_dir().ok()?;
+    Some(data_dir.join("logs"))
 }
 
 /// Initialize stderr + file tracing and install the synchronous panic hook.

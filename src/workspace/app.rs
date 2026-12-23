@@ -130,7 +130,7 @@ impl DuckLocalApp {
 
         let open_state = state.clone();
         cx.spawn_in(window, async move |this, cx| {
-            let (tabs, crashed, show_tour, result) = smol::unblock(move || {
+            let (tabs, crashed, show_tour, result) = crate::storage::epoch::unblock(move || {
                 crate::storage::history::init().ok();
                 crate::storage::settings::init().ok();
                 // Read whatever the open below does: a launch whose data fails
@@ -293,8 +293,14 @@ impl DuckLocalApp {
         // signals new work, opening them like a drop on the window. The task
         // ends with the window: `read_with`/`update_in` fail once the view is
         // gone.
+        let epoch = crate::storage::epoch::Epoch::now();
         cx.spawn_in(window, async move |this, cx| {
             loop {
+                // The window is in another workspace, with a view and a loop
+                // of its own: the requests are that one's to take.
+                if epoch.has_passed() {
+                    break;
+                }
                 match this.read_with(cx, |this, _| this.started) {
                     Ok(true) => {
                         let paths: Vec<String> = std::mem::take(
@@ -338,6 +344,9 @@ impl DuckLocalApp {
                 }
                 crate::workspace::remote::next_wakeup().await;
             }
+            // The wakeup that ended this loop may have been meant for the
+            // next one.
+            crate::workspace::remote::wake();
         })
         .detach();
 
@@ -834,12 +843,27 @@ mod tests {
             window: AnyWindowHandle,
             id: impl Into<gpui_kit::ElementId>,
         ) {
+            let id = id.into();
+            click_at(cx, window, |window| window.find(id).bounds().center());
+        }
+
+        /// [`click`], on an item of the open menu, by its place in it.
+        fn click_menu_item(cx: &mut TestAppContext, window: AnyWindowHandle, place: usize) {
+            click_at(cx, window, |window| {
+                window.within("popup-menu").find(place).bounds().center()
+            });
+        }
+
+        fn click_at(
+            cx: &mut TestAppContext,
+            window: AnyWindowHandle,
+            position: impl FnOnce(&mut gpui_kit::Window) -> Point<gpui_kit::Pixels>,
+        ) {
             // gpui's platform-event trait, for `to_platform_input`.
             use gpui_kit::{InputEvent as _, Modifiers, MouseButton};
-            let id = id.into();
             cx.update_window(window, |_, window, cx| {
                 window.render_frame(cx);
-                let position = window.find(id).bounds().center();
+                let position = position(window);
                 let (button, modifiers) = (MouseButton::Left, Modifiers::default());
                 let down = gpui_kit::MouseDownEvent {
                     button,
@@ -918,6 +942,158 @@ mod tests {
                     assert!(shown(cx), "the target button is not in the window");
                 }
                 assert_eq!(tabs(cx), before);
+            });
+        }
+
+        /// The app in the window now, once its startup has put its tabs back.
+        fn settled(cx: &mut TestAppContext, window: AnyWindowHandle) -> Entity<DuckLocalApp> {
+            for _ in 0..1000 {
+                cx.run_until_parked();
+                let app = cx
+                    .update_window(window, |root, _, cx| {
+                        let root = root.downcast::<gpui_kit::base::Root>().ok()?;
+                        let app = root.read(cx).view().clone();
+                        app.downcast::<DuckLocalApp>().ok()
+                    })
+                    .unwrap()
+                    .expect("the window shows the app");
+                let ready = cx.read(|cx| {
+                    let app = app.read(cx);
+                    app.workspace.read(cx).is_restored() && !app.state.read(cx).is_opening()
+                });
+                if ready {
+                    return app;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            panic!("the window never settled");
+        }
+
+        fn move_to(
+            cx: &mut TestAppContext,
+            window: AnyWindowHandle,
+            app: &Entity<DuckLocalApp>,
+            id: &str,
+        ) -> Entity<DuckLocalApp> {
+            let state = cx.read(|cx| app.read(cx).state.clone());
+            cx.update_window(window, |_, window, cx| {
+                crate::workspace::ui::workspaces::switch(state, id.into(), false, window, cx);
+            })
+            .unwrap();
+            for _ in 0..1000 {
+                cx.run_until_parked();
+                if crate::storage::workspaces::current() == id {
+                    return settled(cx, window);
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            panic!("the window never moved to {id}");
+        }
+
+        /// Startup, for an app built without one: nothing was open last time.
+        fn restore_nothing(
+            cx: &mut TestAppContext,
+            window: AnyWindowHandle,
+            app: &Entity<DuckLocalApp>,
+        ) {
+            crate::storage::settings::set("guide_done", "1").unwrap();
+            let workspace = cx.read(|cx| app.read(cx).workspace.clone());
+            cx.update_window(window, |_, window, cx| {
+                workspace.update(cx, |workspace, cx| {
+                    workspace.restore_query_tabs(Default::default(), window, cx);
+                    workspace.dashboards_restored();
+                    workspace.notebooks_restored();
+                });
+            })
+            .unwrap();
+        }
+
+        /// The menu as a person uses it: a new workspace, named and entered.
+        #[gpui_kit::test]
+        fn the_workspace_menu_makes_one_and_moves_into_it(cx: &mut TestAppContext) {
+            use crate::storage::{history, workspaces};
+            cx.executor().allow_parking();
+            let _guard = crate::compute::db::connection_guard();
+            history::with_test_data_dir(|_| {
+                crate::compute::db::open_memory().unwrap();
+                let (window, app) = open_app(cx);
+                restore_nothing(cx, window, &app);
+                click(cx, window, "workspaces");
+                // After the one workspace there is, and a separator.
+                click_menu_item(cx, window, 2);
+                cx.simulate_input(window, "Audit");
+                cx.simulate_keystrokes(window, "enter");
+                for _ in 0..500 {
+                    cx.run_until_parked();
+                    if workspaces::current() != workspaces::DEFAULT {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                let names: Vec<String> = workspaces::list().into_iter().map(|w| w.name).collect();
+                assert_eq!(names.last().unwrap(), "Audit");
+                assert_ne!(workspaces::current(), workspaces::DEFAULT);
+                assert_ne!(settled(cx, window), app);
+                crate::compute::db::close().unwrap();
+            });
+        }
+
+        fn tab_sql(cx: &mut TestAppContext, app: &Entity<DuckLocalApp>) -> Vec<String> {
+            state(cx, app)["tabs"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|tab| tab["sql"].as_str().unwrap().to_string())
+                .collect()
+        }
+
+        /// There and back: each workspace has its own tabs, history and
+        /// connection, and a query left running is stopped and is neither's
+        /// but its own.
+        #[gpui_kit::test]
+        fn a_workspace_keeps_its_tabs_and_history_to_itself(cx: &mut TestAppContext) {
+            use crate::storage::{history, workspaces};
+            cx.executor().allow_parking();
+            let _guard = crate::compute::db::connection_guard();
+            history::with_test_data_dir(|_| {
+                crate::compute::db::open_memory().unwrap();
+                let (window, app) = open_app(cx);
+                restore_nothing(cx, window, &app);
+                let endless = "SELECT count(*) FROM range(1000000000) a, range(1000000000) b";
+                send(cx, &(window, app.clone()), sql("endless", endless));
+                // Under way, not only asked for.
+                for _ in 0..200 {
+                    cx.run_until_parked();
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+
+                let id = workspaces::create("Audit").unwrap();
+                let audit = move_to(cx, window, &app, &id);
+                assert_ne!(audit, app);
+                assert!(!tab_sql(cx, &audit).contains(&endless.to_string()));
+                // Time enough for the stopped query to say how it went.
+                std::thread::sleep(std::time::Duration::from_millis(200));
+                cx.run_until_parked();
+                assert!(history::recent(10).unwrap().is_empty());
+
+                send(
+                    cx,
+                    &(window, audit.clone()),
+                    sql("here", "SELECT 7 AS seven"),
+                );
+                assert_eq!(finished(cx, &audit, "here")["status"], "succeeded");
+
+                let back = move_to(cx, window, &audit, workspaces::DEFAULT);
+                let tabs = tab_sql(cx, &back);
+                assert!(tabs.contains(&endless.to_string()), "{tabs:?}");
+                assert!(!tabs.contains(&"SELECT 7 AS seven".to_string()), "{tabs:?}");
+                let ran: Vec<String> = history::recent(10)
+                    .unwrap()
+                    .into_iter()
+                    .map(|entry| entry.sql)
+                    .collect();
+                assert!(!ran.contains(&"SELECT 7 AS seven".to_string()), "{ran:?}");
+                crate::compute::db::close().unwrap();
             });
         }
 

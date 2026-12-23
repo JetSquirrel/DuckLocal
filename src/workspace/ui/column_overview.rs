@@ -332,7 +332,7 @@ impl ColumnOverviewPanel {
         cx.notify();
         let read = relation.clone();
         cx.spawn(async move |this, cx| {
-            let (loaded, described) = smol::unblock(move || {
+            let (loaded, described) = crate::storage::epoch::unblock(move || {
                 let loaded = crate::compute::overview_cache::open(&read, &cancel);
                 let described = match &loaded {
                     Ok(opened) => described_by_models(&read, &opened.shell.columns),
@@ -580,7 +580,7 @@ impl ColumnOverviewPanel {
         );
         let request = self.request;
         cx.spawn(async move |this, cx| {
-            let outcome = smol::unblock(move || {
+            let outcome = crate::storage::epoch::unblock(move || {
                 let read = crate::compute::overview_cache::profile_if_current(
                     &relation, &stamp, &wanted, row_count, &cancel,
                 );

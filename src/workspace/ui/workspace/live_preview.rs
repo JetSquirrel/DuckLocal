@@ -102,7 +102,7 @@ impl Workspace {
             };
             let running = {
                 let (sql, cancel) = (sql.clone(), cancel.clone());
-                smol::unblock(move || preview(&sql, &cancel))
+                crate::storage::epoch::unblock(move || preview(&sql, &cancel))
             };
             let slow = {
                 let cancel = cancel.clone();

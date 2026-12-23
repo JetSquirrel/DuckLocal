@@ -75,7 +75,10 @@ impl Workspace {
 
         cx.spawn_in(window, async move |this, cx| {
             let explain_sql = query.sql.clone();
-            let result = smol::unblock(move || crate::compute::query::explain(&explain_sql)).await;
+            let result = crate::storage::epoch::unblock(move || {
+                crate::compute::query::explain(&explain_sql)
+            })
+            .await;
             this.update_in(cx, move |this, window, cx| {
                 this.explaining = false;
                 if let Err(error) = &result {
@@ -110,7 +113,10 @@ impl Workspace {
 
         cx.spawn_in(window, async move |this, cx| {
             let profile_sql = query.sql.clone();
-            let result = smol::unblock(move || crate::compute::query::profile(&profile_sql)).await;
+            let result = crate::storage::epoch::unblock(move || {
+                crate::compute::query::profile(&profile_sql)
+            })
+            .await;
             this.update_in(cx, move |this, window, cx| {
                 this.profiling = false;
                 if let Err(error) = &result {

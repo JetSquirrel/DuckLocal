@@ -496,7 +496,7 @@ impl Workspace {
     /// Each call replaces the last one's pending write, so a burst of typing
     /// is one write.
     pub(super) fn remember_query_tabs(&mut self, cx: &mut Context<Self>) {
-        if !self.query_tabs_restored {
+        if !self.keeps_tabs() {
             return;
         }
         let (revision, ticket) = self.next_query_save();
@@ -505,8 +505,10 @@ impl Workspace {
             let Ok(tabs) = this.update(cx, |this, cx| this.query_tabs_state(cx)) else {
                 return;
             };
-            smol::unblock(move || crate::workspace::query_tabs::remember(&tabs, &revision, ticket))
-                .await;
+            crate::storage::epoch::unblock(move || {
+                crate::workspace::query_tabs::remember(&tabs, &revision, ticket)
+            })
+            .await;
         }));
     }
 

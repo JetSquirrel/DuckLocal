@@ -70,7 +70,9 @@ impl Dashboard {
         let path = self.path.clone();
         cx.spawn(async move |this, cx| {
             let id = proposal.id.clone();
-            let verdict = smol::unblock(move || proposal::check(&path, &proposal.proposed)).await;
+            let verdict =
+                crate::storage::epoch::unblock(move || proposal::check(&path, &proposal.proposed))
+                    .await;
             this.update(cx, |this, cx| {
                 if let Some(review) = this.review.as_mut().filter(|review| review.id == id) {
                     review.verdict = Some(verdict);

@@ -79,6 +79,7 @@ ducklocal examples/orders_dashboard/dashboard.dash
 <td width="50%" valign="top">
 
 ### 🔍 数据探索
+- 工作区把不同任务分开：每个都有自己的标签页、打开的数据和查询历史。用标题栏的图层按钮新建和切换
 - 一个侧栏放下数据和工作（Dashboard、笔记本、语义模型）：浏览表和列、一键生成 `SELECT`、修改列类型
 - 结果表格：筛选、复制、导出 CSV/Parquet、内置图表
 - 像电子表格那样拖选、⇧ 点击或用行号选中多个单元格：直接看到合计、平均、最小和最大值；复制后可贴进表格软件，也可复制成 CSV、Markdown、`INSERT` 或 `IN` 列表

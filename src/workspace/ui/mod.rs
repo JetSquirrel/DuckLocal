@@ -40,6 +40,7 @@ pub mod title_bar;
 pub mod tour;
 pub mod update;
 pub mod workspace;
+pub mod workspaces;
 
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::notification::Notification;
@@ -409,7 +410,7 @@ fn change_databases(
     state.update(cx, |state, cx| state.begin_open(cx));
     window
         .spawn(cx, async move |cx| {
-            let (result, catalog, search_path) = smol::unblock(move || {
+            let (result, catalog, search_path) = crate::storage::epoch::unblock(move || {
                 let result = change();
                 let catalog = crate::compute::catalog::load_catalog().unwrap_or_default();
                 // A detach can move the session off the database it used.
@@ -456,7 +457,8 @@ pub(crate) fn run_open_request(
     window
         .spawn(cx, async move |cx| {
             let asked = request.clone();
-            let result = smol::unblock(move || state::open(&asked, discard_unsaved)).await;
+            let result =
+                crate::storage::epoch::unblock(move || state::open(&asked, discard_unsaved)).await;
             cx.update(move |window, cx| {
                 state.update(cx, |state, cx| state.end_open(cx));
                 match result {

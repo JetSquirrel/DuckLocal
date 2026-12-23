@@ -126,6 +126,14 @@ thread_local! {
     static SHOWN: RefCell<HashMap<Target, Bounds<Pixels>>> = RefCell::new(HashMap::new());
 }
 
+/// The window the guide was open in is gone, and the guide with it: not
+/// finished, so it is offered again.
+pub(super) fn put_away() {
+    OPEN.store(false, Ordering::Relaxed);
+    FRESH.with(|fresh| fresh.borrow_mut().clear());
+    SHOWN.with(|shown| shown.borrow_mut().clear());
+}
+
 /// An empty, absolutely placed canvas over its parent that notes the parent's
 /// bounds for the guide. The parent must be `relative`.
 pub fn anchor(target: Target) -> AnyElement {
@@ -148,14 +156,18 @@ pub fn anchor(target: Target) -> AnyElement {
 }
 
 /// Whether to open the guide at this launch: never finished or skipped, and
-/// nothing in the history — someone who has run queries knows the window.
+/// nothing in the history — someone who has run queries knows the window, and
+/// so does someone who has made a workspace.
 /// Reads the settings and the history store; call it off the UI thread.
 pub fn offer_at_launch() -> bool {
     let done = crate::storage::settings::get(DONE_SETTING)
         .ok()
         .flatten()
         .is_some();
-    !done && crate::storage::history::recent(1).is_ok_and(|entries| entries.is_empty())
+    use crate::storage::workspaces::{current, DEFAULT};
+    !done
+        && current() == DEFAULT
+        && crate::storage::history::recent(1).is_ok_and(|entries| entries.is_empty())
 }
 
 /// The guide asks the window for an editor and its results, which the
@@ -202,10 +214,8 @@ impl Tour {
 
     /// Finished or skipped: closed, and not offered again at launch.
     fn close(&mut self, cx: &mut Context<Self>) {
-        OPEN.store(false, Ordering::Relaxed);
+        put_away();
         self.step = None;
-        FRESH.with(|fresh| fresh.borrow_mut().clear());
-        SHOWN.with(|shown| shown.borrow_mut().clear());
         cx.background_spawn(async {
             if let Err(error) = crate::storage::settings::set(DONE_SETTING, "1") {
                 tracing::warn!("Could not note the guide as seen: {error}");

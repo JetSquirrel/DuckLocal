@@ -32,6 +32,8 @@ pub enum After {
     RestartUpdate,
     /// Open what was asked for, which replaces the in-memory database.
     Open(OpenRequest),
+    /// Move to another workspace.
+    Move(crate::workspace::ui::workspaces::Move),
 }
 
 /// The window's state, for the commands that belong to the app rather than
@@ -116,7 +118,7 @@ pub fn may_close(state: Entity<AppState>, window: &mut Window, cx: &mut App) -> 
 /// asked: first the notebooks and dashboards with unsaved edits, then the
 /// tables and views held only in memory. With nothing to lose it asks
 /// nothing, and the caller leaves.
-fn ask_before_leaving(
+pub(super) fn ask_before_leaving(
     state: Entity<AppState>,
     after: After,
     window: &mut Window,
@@ -240,6 +242,7 @@ fn proceed(state: Entity<AppState>, after: After, window: &mut Window, cx: &mut 
         After::Open(request) => {
             crate::workspace::ui::run_open_request(state, request, true, window, cx)
         }
+        After::Move(to) => crate::workspace::ui::workspaces::go(state, to, window, cx),
     }
 }
 
@@ -250,6 +253,11 @@ fn confirm(state: Entity<AppState>, count: usize, after: After, window: &mut Win
         After::Open(_) => (
             "open_unsaved.title",
             "open_unsaved.body",
+            "open_unsaved.discard",
+        ),
+        After::Move(_) => (
+            "open_unsaved.title",
+            "workspaces.unsaved.body",
             "open_unsaved.discard",
         ),
         After::Quit | After::RestartUpdate | After::Stay => (
@@ -323,7 +331,7 @@ pub fn save(state: Entity<AppState>, after: After, window: &mut Window, cx: &mut
             {
                 return;
             }
-            let result = smol::unblock(move || state::save_memory_as(&path)).await;
+            let result = crate::storage::epoch::unblock(move || state::save_memory_as(&path)).await;
             cx.update(move |window, cx| {
                 state.update(cx, |state, cx| state.end_open(cx));
                 match result {

@@ -197,7 +197,9 @@ impl TitleBarView {
         };
         cx.spawn_in(window, async move |this, cx| {
             let secret = config.clone();
-            let result = smol::unblock(move || crate::compute::db::set_s3_secret(&secret)).await;
+            let result =
+                crate::storage::epoch::unblock(move || crate::compute::db::set_s3_secret(&secret))
+                    .await;
 
             this.update_in(cx, move |_, window, cx| match result {
                 Ok(()) => {
@@ -593,7 +595,11 @@ impl Render for TitleBarView {
                                 .child(crate::workspace::ui::tour::anchor(
                                     crate::workspace::ui::tour::Target::Open,
                                 )),
-                        ),
+                        )
+                        .content(caption_exempt(crate::workspace::ui::workspaces::button(
+                            self.state.clone(),
+                            opening,
+                        ))),
                 )
                 .content(div().flex_1())
                 .content(

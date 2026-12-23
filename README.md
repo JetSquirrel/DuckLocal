@@ -79,6 +79,7 @@ ducklocal examples/orders_dashboard/dashboard.dash
 <td width="50%" valign="top">
 
 ### 🔍 Data exploration
+- Workspaces keep tasks apart: each has its own tabs, open data and query history. The layers button in the title bar makes one and switches between them
 - One sidebar for your data and your work (dashboards, notebooks, semantic models): browse tables and columns, generate a `SELECT`, change column types
 - Results grid with filtering, copying, CSV/Parquet export and built-in charts
 - Select cells as in a spreadsheet, by dragging, Shift-clicking or the row numbers: see their sum, average, smallest and largest, and copy them to paste into one, or as CSV, Markdown, an `INSERT` or an `IN` list

@@ -81,7 +81,7 @@ The source is arranged in the four layers this ADR describes. Each layer uses on
 | Workspace | `src/workspace` | the window (`ui`), notebooks, dashboards (`spec`), the CLI, projects, the agent channel (`remote`, `handoff`), the models the window finds beside its dashboards (`semantic`) |
 | Context | `src/context` | `semantic` (the Ossie model and its compiler) and `catalog`: how far what the connection reaches is, what a statement reads (`lineage`). Intent has no code yet; it lives in notebooks' Markdown and in the project manifest |
 | Compute | `src/compute` | every DuckDB connection: the window's (`db`), a command's (`engine`), the parser's (`parse`); statements (`query`, `script`), the connection's own catalog (`catalog`), attached databases (`databases`), `--restricted` limits, extensions, profiles and overviews, where a query ran (`execution`), and what runs one elsewhere (`provider`) |
-| Storage | `src/storage` | data files and their formats (`files`, `sources`), S3 objects, database file headers and the config a connection opens with (`duckdb_file`), the app's own store of history and open tabs (`history`), and its app-wide settings (`settings`) |
+| Storage | `src/storage` | data files and their formats (`files`, `sources`), S3 objects, database file headers and the config a connection opens with (`duckdb_file`), the app's own store of history and open tabs (`history`), one for each named workspace (`workspaces`), and its app-wide settings (`settings`) |
 
 `tests/layers.rs` enforces three rules, each with a list that can only shrink:
 

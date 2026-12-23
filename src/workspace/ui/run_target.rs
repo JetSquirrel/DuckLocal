@@ -87,11 +87,14 @@ impl RunTargets {
             .join("\n");
         let current = self.current.address();
         let consented = self.consented.join("\n");
+        let epoch = crate::storage::epoch::Epoch::now();
         cx.background_executor()
             .spawn(async move {
-                let _ = crate::storage::history::set_setting(KNOWN_KEY, &known);
-                let _ = crate::storage::history::set_setting(CURRENT_KEY, &current);
-                let _ = crate::storage::history::set_setting(CONSENTED_KEY, &consented);
+                epoch.run(|| {
+                    let _ = crate::storage::history::set_setting(KNOWN_KEY, &known);
+                    let _ = crate::storage::history::set_setting(CURRENT_KEY, &current);
+                    let _ = crate::storage::history::set_setting(CONSENTED_KEY, &consented);
+                })
             })
             .detach();
     }

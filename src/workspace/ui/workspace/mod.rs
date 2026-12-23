@@ -101,6 +101,9 @@ pub struct Workspace {
     pub(super) dashboards_restored: bool,
     /// The same, for the open notebooks.
     pub(super) notebooks_restored: bool,
+    /// The window is moving to another workspace, so what is open here is no
+    /// longer written down.
+    left: bool,
     /// The pending write of the open query tabs; replacing it debounces.
     pub(super) _remember_query_tabs: Option<Task<()>>,
     /// Whether a run has gone on long enough to offer Stop, and the wait
@@ -138,6 +141,7 @@ impl Workspace {
             query_tabs_restored: false,
             dashboards_restored: false,
             notebooks_restored: false,
+            left: false,
             _remember_query_tabs: None,
             stop_offered: false,
             live_preview: live_preview::LivePreview::load(),
@@ -177,7 +181,7 @@ impl Workspace {
         // The last moment of typing, which the debounced write may not have
         // reached yet.
         let on_quit = cx.on_app_quit(|this, cx| {
-            let tabs = this.query_tabs_restored.then(|| this.query_tabs_state(cx));
+            let tabs = this.keeps_tabs().then(|| this.query_tabs_state(cx));
             let (revision, ticket) = this.next_query_save();
             async move {
                 if let Some(tabs) = tabs {
@@ -187,6 +191,34 @@ impl Workspace {
         });
         this._subscriptions.push(on_quit);
         this
+    }
+
+    /// Whether startup has put back everything that was open.
+    pub(crate) fn is_restored(&self) -> bool {
+        self.query_tabs_restored && self.dashboards_restored && self.notebooks_restored
+    }
+
+    /// Whether the open query tabs are written down as they change.
+    pub(super) fn keeps_tabs(&self) -> bool {
+        self.query_tabs_restored && !self.left
+    }
+
+    /// The window is about to move to another workspace: write down the last
+    /// moment of typing, as quitting does, and nothing after it. By the time
+    /// a later write ran, the store would be the other workspace's.
+    pub(crate) fn leave(&mut self, cx: &mut Context<Self>) {
+        if self.keeps_tabs() {
+            let tabs = self.query_tabs_state(cx);
+            let (revision, ticket) = self.next_query_save();
+            crate::workspace::query_tabs::remember(&tabs, &revision, ticket);
+        }
+        self._remember_query_tabs = None;
+        self.left = true;
+    }
+
+    /// The move did not happen.
+    pub(crate) fn stay(&mut self) {
+        self.left = false;
     }
 
     /// Offer Stop once the run just started has gone on for `STOP_AFTER`. Most
@@ -490,9 +522,10 @@ impl Workspace {
         let state = self.state.clone();
         cx.spawn_in(window, async move |this, cx| {
             let run_sql = sql.clone();
-            let executed =
-                smol::unblock(move || crate::workspace::ui::run::execute_on(&place, &run_sql))
-                    .await;
+            let executed = crate::storage::epoch::unblock(move || {
+                crate::workspace::ui::run::execute_on(&place, &run_sql)
+            })
+            .await;
 
             this.update_in(cx, move |this, window, cx| {
                 this.running = false;

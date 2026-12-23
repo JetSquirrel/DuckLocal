@@ -685,7 +685,7 @@ impl Dashboard {
                 let prev_proposal = proposal_stamp.clone();
                 let prev_comments = comments_stamp.clone();
                 let prev_spec = stamp.clone();
-                let (next, next_comments, next_spec) = smol::unblock(move || {
+                let (next, next_comments, next_spec) = crate::storage::epoch::unblock(move || {
                     (
                         FileStamp::refresh(&paths.0, Some(&prev_proposal)),
                         FileStamp::refresh(&paths.1, Some(&prev_comments)),
@@ -910,9 +910,10 @@ impl Dashboard {
         let ran_typed = typed.clone();
         let inline = self.inline.clone();
         cx.spawn(async move |this, cx| {
-            let run =
-                smol::unblock(move || load(&path, inline.as_deref(), (&picks, &typed), &reuse))
-                    .await;
+            let run = crate::storage::epoch::unblock(move || {
+                load(&path, inline.as_deref(), (&picks, &typed), &reuse)
+            })
+            .await;
             this.update(cx, |this, cx| {
                 this.running = false;
                 this.pending.clear();

@@ -59,7 +59,7 @@ impl Sidebar {
     fn drop_relation(&mut self, sql: String, window: &mut Window, cx: &mut Context<Self>) {
         let state = self.state.clone();
         cx.spawn_in(window, async move |_, cx| {
-            let (result, catalog) = smol::unblock(move || {
+            let (result, catalog) = crate::storage::epoch::unblock(move || {
                 let result = crate::compute::db::execute(&sql);
                 let catalog = result
                     .is_ok()
@@ -101,7 +101,7 @@ impl Sidebar {
         cx.notify();
         let state = self.state.clone();
         cx.spawn(async move |this, cx| {
-            let (catalog, attached) = smol::unblock(|| {
+            let (catalog, attached) = crate::storage::epoch::unblock(|| {
                 (
                     crate::compute::catalog::load_catalog().unwrap_or_default(),
                     crate::workspace::state::load_attached_files(),
@@ -130,7 +130,9 @@ impl Sidebar {
     ) {
         let state = self.state.clone();
         cx.spawn_in(window, async move |_, cx| {
-            let result = smol::unblock(move || crate::compute::script::use_database(&name)).await;
+            let result =
+                crate::storage::epoch::unblock(move || crate::compute::script::use_database(&name))
+                    .await;
             cx.update(|window, cx| match result {
                 Ok(search_path) => {
                     state.update(cx, |state, cx| state.set_search_path(search_path, cx));
@@ -182,7 +184,7 @@ impl Sidebar {
     fn remove_files(&mut self, files: Vec<FileRef>, window: &mut Window, cx: &mut Context<Self>) {
         let state = self.state.clone();
         cx.spawn_in(window, async move |_, cx| {
-            let (removed, failed) = smol::unblock(move || {
+            let (removed, failed) = crate::storage::epoch::unblock(move || {
                 let mut failed = Vec::new();
                 for file in &files {
                     let result = crate::compute::db::forget_file(&file.view_name, file.id);
@@ -210,7 +212,7 @@ impl Sidebar {
             // A removal that failed halfway may still have dropped its view,
             // so the lists are read again whenever anything was tried.
             if removed > 0 || !failed.is_empty() {
-                let (catalog, attached) = smol::unblock(|| {
+                let (catalog, attached) = crate::storage::epoch::unblock(|| {
                     (
                         crate::compute::catalog::load_catalog().unwrap_or_default(),
                         crate::workspace::state::load_attached_files(),
@@ -301,12 +303,13 @@ impl Sidebar {
         let state = self.state.clone();
         cx.spawn_in(window, async move |this, cx| {
             let sql = alter_column_type_sql(&column, &new_type);
-            let result =
-                smol::unblock(move || -> anyhow::Result<()> { crate::compute::db::execute(&sql) })
-                    .await;
+            let result = crate::storage::epoch::unblock(move || -> anyhow::Result<()> {
+                crate::compute::db::execute(&sql)
+            })
+            .await;
             let outcome = match result {
                 Ok(()) => {
-                    let catalog = smol::unblock(|| {
+                    let catalog = crate::storage::epoch::unblock(|| {
                         crate::compute::catalog::load_catalog().unwrap_or_default()
                     })
                     .await;
