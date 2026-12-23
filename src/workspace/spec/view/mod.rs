@@ -1353,11 +1353,18 @@ impl Dashboard {
         // On the grid of a tab — not blown up, not inside a notebook — the
         // grip carries the plot to another place. It stands in the margin
         // before the title, away from the buttons: among them it read as one
-        // more to click. The empty strip over the title carries it too.
+        // more to click. The empty strip over the title carries it too. It
+        // shows only near the title: on every card the pointer crossed, it
+        // was noise over the data.
         let held = self.drag.as_ref().is_some_and(|drag| drag.ix == ix);
         let movable = self.inline.is_none() && self.maximized.is_none();
+        let head = SharedString::from(format!("{group}-head"));
         let handle = |id: &'static str, cx: &mut Context<Self>| {
-            hover_only(div(), held)
+            div()
+                .when(!held, |this| {
+                    this.opacity(0.)
+                        .group_hover(head.clone(), |style| style.opacity(1.))
+                })
                 .id((id, ix))
                 .test_support()
                 .absolute()
@@ -1377,23 +1384,32 @@ impl Dashboard {
                 )
         };
         let grips = movable.then(|| {
-            [
-                handle("dashboard-move-strip", cx)
-                    .right(px(MOVE_STRIP_END))
-                    .h(px(MOVE_STRIP_HEIGHT)),
-                handle("dashboard-move", cx)
-                    .w(px(CARD_INSET))
-                    .h(px(TITLE_BOTTOM))
-                    .flex()
-                    .items_end()
-                    .justify_center()
-                    .pb(px(5.))
-                    .child(
-                        Icon::new(AssetIcon::GripVertical)
-                            .xsmall()
-                            .text_color(cx.theme().muted_foreground),
-                    ),
-            ]
+            div()
+                .group(head.clone())
+                .absolute()
+                .top_0()
+                .left_0()
+                .right(px(MOVE_STRIP_END))
+                .h(px(TITLE_BOTTOM))
+                .child(
+                    handle("dashboard-move-strip", cx)
+                        .right_0()
+                        .h(px(MOVE_STRIP_HEIGHT)),
+                )
+                .child(
+                    handle("dashboard-move", cx)
+                        .w(px(CARD_INSET))
+                        .h(px(TITLE_BOTTOM))
+                        .flex()
+                        .items_end()
+                        .justify_center()
+                        .pb(px(5.))
+                        .child(
+                            Icon::new(AssetIcon::GripVertical)
+                                .xsmall()
+                                .text_color(cx.theme().muted_foreground),
+                        ),
+                )
         });
         div()
             .size_full()
@@ -1401,7 +1417,7 @@ impl Dashboard {
             .group(group.clone())
             .child(face)
             .when(rerunning, |this| this.child(self.render_rerunning(ix, cx)))
-            .children(grips.into_iter().flatten())
+            .children(grips)
             .child(
                 h_flex()
                     .absolute()
@@ -1871,7 +1887,7 @@ impl Dashboard {
             [
                 self.render_resize_edge(ix, Hold::Right, cx),
                 self.render_resize_edge(ix, Hold::Bottom, cx),
-                self.render_resize_corner(ix, group.clone(), cx),
+                self.render_resize_corner(ix, cx),
             ]
         });
         div()
@@ -1932,13 +1948,8 @@ impl Dashboard {
     }
 
     /// The mark in a panel's bottom-right corner that resizes it, in sight
-    /// while the pointer is over the panel or the panel is being resized.
-    fn render_resize_corner(
-        &self,
-        ix: usize,
-        group: SharedString,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
+    /// while the pointer is over that corner or the panel is being resized.
+    fn render_resize_corner(&self, ix: usize, cx: &mut Context<Self>) -> AnyElement {
         let resizing = self
             .drag
             .as_ref()
@@ -1952,8 +1963,7 @@ impl Dashboard {
             .size(px(20.))
             .cursor(Hold::Corner.cursor())
             .when(!resizing, |this| {
-                this.opacity(0.)
-                    .group_hover(group, |style| style.opacity(1.))
+                this.opacity(0.).hover(|style| style.opacity(1.))
             })
             .child(
                 div()
