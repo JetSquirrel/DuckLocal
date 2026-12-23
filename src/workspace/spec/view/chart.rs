@@ -15,7 +15,7 @@ use crate::workspace::spec::prepare::{Mood, PlotPoint, PreparedPlot};
 use crate::workspace::ui::chart::{legend_row, map_notes, pie_parts, PieLook};
 use crate::workspace::ui::geo::GeoPlot;
 
-use super::{PAGE_GAP, PANEL_RADIUS};
+use super::PAGE_GAP;
 
 /// A pie ring's outer radius, as a share of its box's shorter side: room
 /// left for the slice that lifts on hover.
@@ -178,7 +178,7 @@ pub(super) fn render_card(plot: &PreparedPlot, size: f32, cx: &App) -> AnyElemen
         .when_some(tone, |this, (rule, _)| {
             this.border_t_3()
                 .border_color(rule)
-                .rounded_t(px(PANEL_RADIUS - 1.))
+                .rounded_t(cx.theme().radius - px(1.))
         })
         .child(
             h_flex()

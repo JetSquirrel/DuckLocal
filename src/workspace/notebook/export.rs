@@ -174,16 +174,16 @@ main.nb { display: flex; flex-direction: column; gap: 14px; }
 .md h1, .md h2, .md h3 { margin: 12px 0 6px; }
 .md p { margin: 0 0 8px; }
 .md code { font: 12px ui-monospace, Menlo, monospace; background: var(--head);
-  padding: 1px 4px; border-radius: 4px; }
+  padding: 1px 4px; border-radius: 3px; }
 .cell { display: flex; flex-direction: column; gap: 8px; }
 .in { display: flex; gap: 8px; align-items: flex-start; }
 .prompt { flex: none; width: 40px; color: var(--muted); font: 12px ui-monospace, Menlo, monospace;
   padding-top: 9px; text-align: right; }
 .in pre { flex: 1; min-width: 0; margin: 0; padding: 8px 10px; background: var(--panel);
-  border: 1px solid var(--line); border-radius: 8px; overflow: auto;
+  border: 1px solid var(--line); border-radius: 6px; overflow: auto;
   font: 12.5px/1.5 ui-monospace, Menlo, monospace; }
 .out { margin-left: 48px; min-width: 0; }
-pre.error { margin: 0; padding: 8px 10px; border-radius: 8px; white-space: pre-wrap;
+pre.error { margin: 0; padding: 8px 10px; border-radius: 6px; white-space: pre-wrap;
   color: var(--critical-ink); background: var(--panel); border: 1px solid var(--line);
   font: 12px/1.5 ui-monospace, Menlo, monospace; }
 .dash header { margin: 0 0 8px; }

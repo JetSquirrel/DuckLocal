@@ -3142,8 +3142,6 @@ impl Render for ResultsPanel {
         v_flex()
             .relative()
             .size_full()
-            .border_t_1()
-            .border_color(cx.theme().border)
             .child(crate::workspace::ui::tour::anchor(
                 crate::workspace::ui::tour::Target::Results,
             ))
@@ -3232,12 +3230,12 @@ fn render_profile(profile: &QueryProfile, cx: &mut Context<ResultsPanel>) -> Any
                             .w(px(PROFILE_BAR_WIDTH))
                             .h(px(6.))
                             .flex_none()
-                            .rounded_sm()
+                            .rounded_full()
                             .bg(cx.theme().border)
                             .child(
                                 div()
                                     .h_full()
-                                    .rounded_sm()
+                                    .rounded_full()
                                     .w(px(PROFILE_BAR_WIDTH * share))
                                     .bg(bar_color),
                             ),

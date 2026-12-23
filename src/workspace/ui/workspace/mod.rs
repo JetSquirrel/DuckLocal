@@ -605,7 +605,7 @@ impl Workspace {
 
     /// The tab's own region: a query is an editor over its results, and a
     /// dashboard is the view itself, with nothing split off below it.
-    fn render_region(&mut self) -> AnyElement {
+    fn render_region(&mut self, cx: &App) -> AnyElement {
         match self.active_tab() {
             Some(WorkspaceTab::Dashboard(tab)) => div()
                 .flex_1()
@@ -643,7 +643,16 @@ impl Workspace {
                             .child(
                                 resizable_panel()
                                     .size_range(px(RESULTS_PANEL_MIN)..Pixels::MAX)
-                                    .children(results),
+                                    // The line above the results is this
+                                    // split's: a notebook puts them in a
+                                    // rounded box, which it would cut across.
+                                    .child(
+                                        div()
+                                            .size_full()
+                                            .border_t_1()
+                                            .border_color(cx.theme().border)
+                                            .children(results),
+                                    ),
                             ),
                     )
                     .into_any_element()
@@ -762,7 +771,7 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::toggle_live_preview))
             .when(first_run, |this| this.child(self.render_first_run(cx)))
             .when(!first_run, |this| {
-                let region = self.render_region();
+                let region = self.render_region(cx);
                 this.child(self.render_tab_bar(cx))
                     .child(self.render_toolbar(cx))
                     .child(region)

@@ -12,7 +12,7 @@ use gpui_kit::*;
 use crate::i18n::{tr, trf};
 use crate::workspace::spec::presence;
 
-use super::{Dashboard, PAGE_GAP, PANEL_RADIUS};
+use super::{Dashboard, PAGE_GAP};
 
 /// How far a presence name tag rises above its card's top edge, into the
 /// gap between rows.
@@ -109,7 +109,7 @@ impl Dashboard {
         let ring = div()
             .absolute()
             .inset_0()
-            .rounded(px(PANEL_RADIUS))
+            .rounded(cx.theme().radius)
             .border_2()
             .border_color(color);
         if self.presence.change(name).is_some() {
@@ -144,7 +144,7 @@ impl Dashboard {
             ),
         };
         Some(
-            presence_tag(crate::workspace::ui::palette::presence(cx))
+            presence_tag(crate::workspace::ui::palette::presence(cx), cx)
                 .absolute()
                 .top(px(-PRESENCE_TAG_RISE))
                 .left(px(PAGE_GAP / 2. + 10.))
@@ -190,7 +190,7 @@ impl Dashboard {
                         .justify_center()
                         .items_center()
                         .gap_1p5()
-                        .rounded(px(PANEL_RADIUS))
+                        .rounded(cx.theme().radius)
                         .border_2()
                         .border_color(color.opacity(0.6))
                         .bg(color.opacity(0.04))
@@ -397,12 +397,12 @@ impl Dashboard {
 }
 
 /// A presence name tag's pill, in the agent colour.
-fn presence_tag(color: Hsla) -> Div {
+fn presence_tag(color: Hsla, cx: &App) -> Div {
     h_flex()
         .gap_1()
         .items_center()
         .px_1p5()
-        .rounded(px(4.))
+        .rounded(cx.theme().radius_tokens().sm)
         .bg(color)
         .text_color(gpui_kit::white())
         .text_xs()
