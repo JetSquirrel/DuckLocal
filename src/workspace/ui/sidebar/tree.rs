@@ -262,12 +262,17 @@ fn recents_group(
         .iter()
         .map(|doc| {
             let row_id: SharedString = format!("{id}:{}", doc.path).into();
-            // Two `dashboard.dash` files both title `dashboard`; the folder
-            // each came from is what tells them apart, as on the tabs.
             let hint = duplicated
                 .contains(&doc.title.as_str())
                 .then(|| {
-                    crate::workspace::ui::workspace::parent_name(std::path::Path::new(&doc.path))
+                    let peers = documents
+                        .iter()
+                        .filter(|other| other.title == doc.title)
+                        .map(|other| std::path::Path::new(&other.path));
+                    crate::workspace::ui::workspace::document_hint(
+                        std::path::Path::new(&doc.path),
+                        peers,
+                    )
                 })
                 .flatten()
                 .map(SharedString::from);
@@ -618,6 +623,23 @@ mod file_hint_tests {
     use super::{file_hint, filter_tree, sort_documents};
     use crate::workspace::recents::{RecentDocument, RecentKind};
     use gpui_kit::component::tree::TreeItem;
+
+    #[test]
+    fn same_title_in_matching_folders_has_distinct_sidebar_hints() {
+        let docs = ["a", "b"].map(|root| RecentDocument {
+            kind: RecentKind::Dashboard,
+            path: format!("{root}/orders/dashboard.dash"),
+            title: "dashboard".into(),
+        });
+        let mut meta = std::collections::HashMap::new();
+        super::recents_group("dash", "Dashboards", &docs, &mut meta).unwrap();
+        let hint = |index: usize| {
+            meta[&format!("dash:{}", docs[index].path) as &str]
+                .hint
+                .clone()
+        };
+        assert_ne!(hint(0), hint(1));
+    }
 
     #[test]
     fn recent_documents_keep_their_places_whichever_was_opened_last() {

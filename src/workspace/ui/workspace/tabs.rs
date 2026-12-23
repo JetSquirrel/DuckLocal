@@ -287,6 +287,36 @@ pub(crate) fn parent_name(path: &Path) -> Option<String> {
         .map(|name| name.to_string_lossy().to_string())
 }
 
+/// Use the shortest folder suffix that distinguishes this document from
+/// others with the same title. Include the filename for sibling documents.
+pub(crate) fn document_hint<'a>(
+    path: &Path,
+    peers: impl Iterator<Item = &'a Path>,
+) -> Option<String> {
+    let folder = path.parent()?;
+    let mut depth = 1;
+    for other in peers.filter(|other| *other != path) {
+        let Some(parent) = other.parent() else {
+            continue;
+        };
+        if parent == folder {
+            return path.file_name().map(|s| s.to_string_lossy().into_owned());
+        }
+        let shared = folder
+            .components()
+            .rev()
+            .zip(parent.components().rev())
+            .take_while(|(a, b)| a == b)
+            .count();
+        depth = depth.max(shared + 1);
+    }
+    let suffix: PathBuf = folder
+        .components()
+        .skip(folder.components().count().saturating_sub(depth))
+        .collect();
+    Some(suffix.to_string_lossy().into_owned())
+}
+
 impl WorkspaceTab {
     pub fn id(&self) -> u64 {
         match self {
@@ -304,13 +334,12 @@ impl WorkspaceTab {
         }
     }
 
-    /// What to show after a title another tab shares: the folder a document
-    /// came from. A query tab is only ever named by the user, so it has none.
-    fn disambiguator(&self) -> Option<String> {
+    /// The backing file used to distinguish documents with the same title.
+    fn document_path(&self) -> Option<&Path> {
         match self {
             WorkspaceTab::Query(_) => None,
-            WorkspaceTab::Dashboard(tab) => parent_name(&tab.path),
-            WorkspaceTab::Notebook(tab) => tab.path.as_deref().and_then(parent_name),
+            WorkspaceTab::Dashboard(tab) => Some(&tab.path),
+            WorkspaceTab::Notebook(tab) => tab.path.as_deref(),
         }
     }
 
@@ -875,7 +904,17 @@ impl Workspace {
         let closable = tab_count > 1;
         let renaming = self.renaming.clone();
         let duplicates = duplicate_titles(self.tabs.iter().map(|tab| tab.title().as_ref()));
+        // Reveal once per selection change, leaving manual scrolling alone.
+        let selection = self
+            .tabs
+            .get(self.active)
+            .map(|tab| (tab.id(), self.active));
+        if self.revealed_tab != selection {
+            self.revealed_tab = selection;
+            self.tab_scroll.scroll_to_item(self.active);
+        }
         TabBar::new("query-tabs")
+            .track_scroll(&self.tab_scroll)
             .small()
             .selected_index(self.active)
             .on_click(cx.listener(|this, ix, window, cx| {
@@ -892,7 +931,14 @@ impl Workspace {
                 // so the label still reads as the title first.
                 let hint = duplicates
                     .contains(&title.as_ref())
-                    .then(|| tab.disambiguator())
+                    .then(|| {
+                        let peers = self
+                            .tabs
+                            .iter()
+                            .filter(|other| other.title() == tab.title())
+                            .filter_map(WorkspaceTab::document_path);
+                        document_hint(tab.document_path()?, peers)
+                    })
                     .flatten();
                 // The glyph and the label share the tab's padded content.
                 // `prefix` would sit outside that padding — flush against the
