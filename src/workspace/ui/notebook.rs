@@ -1490,7 +1490,10 @@ impl Notebook {
                     CellKind::Sql => match cell.results.as_ref().map(|r| r.read(cx)) {
                         None => Output::Nothing,
                         Some(results) => {
-                            if let Some(message) = results.failure() {
+                            let script = results.script_outputs();
+                            if !script.is_empty() {
+                                Output::Many(script)
+                            } else if let Some(message) = results.failure() {
                                 Output::Failed(message)
                             } else if let Some((count, _)) = results.affected() {
                                 Output::Affected(count)

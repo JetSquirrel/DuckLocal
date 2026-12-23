@@ -62,6 +62,8 @@ pub(crate) enum Output<'a> {
     Note(String),
     /// A dashboard cell, as the dashboard page's body.
     Dashboard(String),
+    /// Multiple outputs from a multi-statement SQL script, in order.
+    Many(Vec<Output<'a>>),
 }
 
 /// The notebook titled `title` as `format`.
@@ -146,6 +148,7 @@ fn output_html(output: &Output) -> String {
         Output::Plot(plot, rows) => panel_html(plot, rows.as_deref()),
         Output::Note(note) => format!("<p class=\"meta\">{}</p>", escape(note)),
         Output::Dashboard(body) => format!("<div class=\"dash\">{body}</div>"),
+        Output::Many(items) => items.iter().map(output_html).collect::<Vec<_>>().join(""),
     }
 }
 
@@ -237,6 +240,10 @@ fn ipynb(title: &str, cells: &[ExportCell]) -> String {
 }
 
 fn outputs(cell: &ExportCell) -> Vec<Value> {
+    output_items(cell, &cell.output)
+}
+
+fn output_items(cell: &ExportCell, output: &Output) -> Vec<Value> {
     let display = |data: Value| {
         if cell.kind == CellKind::Sql {
             json!({"output_type": "execute_result", "execution_count": cell.run,
@@ -245,7 +252,7 @@ fn outputs(cell: &ExportCell) -> Vec<Value> {
             json!({"output_type": "display_data", "metadata": {}, "data": data})
         }
     };
-    match &cell.output {
+    match output {
         Output::Nothing => Vec::new(),
         Output::Rows(result) => vec![display(json!({
             "text/html": lines(&table_html(result)),
@@ -276,6 +283,10 @@ fn outputs(cell: &ExportCell) -> Vec<Value> {
             "text": [note],
         })],
         Output::Dashboard(body) => vec![display(json!({"text/html": lines(body)}))],
+        Output::Many(items) => items
+            .iter()
+            .flat_map(|item| output_items(cell, item))
+            .collect(),
     }
 }
 
@@ -300,46 +311,133 @@ fn commented(kind: CellKind, source: &str) -> String {
     out
 }
 
+/// Replace newlines, tabs, and other control chars so plain-text table rows
+/// stay single-line and aligned.
+fn sanitize_plain_cell(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\r' => {
+                if chars.peek() == Some(&'\n') {
+                    chars.next();
+                }
+                out.push(' ');
+            }
+            '\n' | '\t' => out.push(' '),
+            c if c.is_control() => {}
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn fit_display_width(text: &str, max_width: usize) -> String {
+    use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+    let w = text.width();
+    if w <= max_width {
+        return format!("{text}{}", " ".repeat(max_width - w));
+    }
+    let mut out = String::new();
+    let mut used = 0usize;
+    for c in text.chars() {
+        let cw = c.width().unwrap_or(0);
+        if used + cw > max_width {
+            break;
+        }
+        out.push(c);
+        used += cw;
+    }
+    format!("{out}{}", " ".repeat(max_width.saturating_sub(used)))
+}
+
 /// A result as aligned text, for where HTML is not shown.
 fn plain_table(result: &QueryResult) -> String {
-    let rows: Vec<&Vec<String>> = result.rows.iter().take(TEXT_ROWS).collect();
-    let widths: Vec<usize> = result
+    use unicode_width::UnicodeWidthStr;
+    let headers: Vec<String> = result
         .columns
         .iter()
+        .map(|c| sanitize_plain_cell(&c.name))
+        .collect();
+    let rows: Vec<Vec<String>> = result
+        .rows
+        .iter()
+        .take(TEXT_ROWS)
+        .map(|row| row.iter().map(|c| sanitize_plain_cell(c)).collect())
+        .collect();
+    let widths: Vec<usize> = headers
+        .iter()
         .enumerate()
-        .map(|(c, column)| {
+        .map(|(c, header)| {
             rows.iter()
                 .filter_map(|row| row.get(c))
-                .map(|cell| cell.chars().count())
-                .chain([column.name.chars().count()])
+                .map(|cell| cell.width())
+                .chain([header.width()])
                 .max()
                 .unwrap_or(0)
                 .min(40)
         })
         .collect();
-    let line = |cells: Vec<&str>| {
+    let line = |cells: &[String]| {
         cells
             .iter()
             .zip(&widths)
-            .map(|(cell, width)| {
-                let cell: String = cell.chars().take(*width).collect();
-                format!("{cell:<width$}")
-            })
+            .map(|(cell, width)| fit_display_width(cell, *width))
             .collect::<Vec<_>>()
             .join("  ")
             .trim_end()
             .to_string()
     };
-    let mut out = line(result.columns.iter().map(|c| c.name.as_str()).collect());
+    let mut out = line(&headers);
     for row in &rows {
         out.push('\n');
-        out.push_str(&line(row.iter().map(String::as_str).collect()));
+        out.push_str(&line(row));
     }
     if result.rows.len() > rows.len() || result.truncated {
         out.push('\n');
         out.push_str(&rows_said(rows.len(), true));
     }
     out
+}
+
+fn backtick_fence(source: &str) -> String {
+    let mut max_run = 0usize;
+    let mut run = 0usize;
+    for b in source.bytes() {
+        if b == b'`' {
+            run += 1;
+            max_run = max_run.max(run);
+        } else {
+            run = 0;
+        }
+    }
+    "`".repeat((max_run + 1).max(3))
+}
+
+fn output_markdown(output: &Output) -> Option<String> {
+    match output {
+        Output::Nothing => None,
+        Output::Rows(result) => Some(markdown_table(result)),
+        Output::Affected(count) => Some(trf("notebook.export.affected", &[&count.to_string()])),
+        Output::Failed(message) => Some(format!(
+            "> {}",
+            message.lines().collect::<Vec<_>>().join("\n> ")
+        )),
+        Output::Plot(plot, _) => Some(format!(
+            "*{}*",
+            trf("notebook.export.chart", &[&plot.title])
+        )),
+        Output::Note(note) => Some(format!("*{note}*")),
+        Output::Dashboard(_) => Some(format!("*{}*", tr("notebook.export.dashboard"))),
+        Output::Many(items) => {
+            let parts: Vec<String> = items.iter().filter_map(output_markdown).collect();
+            if parts.is_empty() {
+                None
+            } else {
+                Some(parts.join("\n\n"))
+            }
+        }
+    }
 }
 
 fn markdown(title: &str, cells: &[ExportCell]) -> String {
@@ -352,26 +450,11 @@ fn markdown(title: &str, cells: &[ExportCell]) -> String {
                 out.push('\n');
             }
             kind => {
-                let fence = if kind == CellKind::Sql { "sql" } else { "hcl" };
-                let _ = writeln!(out, "```{fence}\n{}\n```", cell.source.trim_end());
-                let said = match &cell.output {
-                    Output::Nothing => None,
-                    Output::Rows(result) => Some(markdown_table(result)),
-                    Output::Affected(count) => {
-                        Some(trf("notebook.export.affected", &[&count.to_string()]))
-                    }
-                    Output::Failed(message) => Some(format!(
-                        "> {}",
-                        message.lines().collect::<Vec<_>>().join("\n> ")
-                    )),
-                    Output::Plot(plot, _) => Some(format!(
-                        "*{}*",
-                        trf("notebook.export.chart", &[&plot.title])
-                    )),
-                    Output::Note(note) => Some(format!("*{note}*")),
-                    Output::Dashboard(_) => Some(format!("*{}*", tr("notebook.export.dashboard"))),
-                };
-                if let Some(said) = said {
+                let lang = if kind == CellKind::Sql { "sql" } else { "hcl" };
+                let source = cell.source.trim_end();
+                let fence = backtick_fence(source);
+                let _ = writeln!(out, "{fence}{lang}\n{source}\n{fence}");
+                if let Some(said) = output_markdown(&cell.output) {
                     out.push('\n');
                     out.push_str(&said);
                     out.push('\n');
@@ -530,5 +613,89 @@ mod tests {
             "a pipe is escaped"
         );
         assert!(text.contains("> Binder Error: nope"));
+    }
+
+    #[test]
+    fn markdown_uses_longer_fence_when_source_has_backticks() {
+        let cells = [ExportCell {
+            kind: CellKind::Sql,
+            source: "SELECT '```' AS fence".into(),
+            run: Some(1),
+            output: Output::Nothing,
+        }];
+        let text = export(Format::Markdown, "fences", &cells);
+        assert!(text.contains("````sql\nSELECT '```' AS fence\n````"));
+    }
+
+    #[test]
+    fn plain_table_sanitizes_control_chars_and_aligns_wide_text() {
+        let result = QueryResult {
+            columns: vec![
+                ColumnMeta {
+                    name: "城市".into(),
+                    duck_type: "VARCHAR".into(),
+                    kind: ColumnKind::Text,
+                },
+                ColumnMeta {
+                    name: "note".into(),
+                    duck_type: "VARCHAR".into(),
+                    kind: ColumnKind::Text,
+                },
+            ],
+            rows: vec![
+                vec!["上海".into(), "a\nb\tc".into()],
+                vec!["AB".into(), "ok".into()],
+            ],
+            truncated: false,
+            elapsed_ms: 1,
+            text_nulls: Default::default(),
+        };
+        let table = plain_table(&result);
+        let lines: Vec<&str> = table.lines().collect();
+        assert_eq!(lines.len(), 3);
+        assert!(!lines[1].contains('\t'));
+        assert!(lines[1].contains("a b c"));
+        // "城市" (width 4) + 2 spaces + "note", "上海" (width 4) + 2 spaces + "a b c", "AB" + 2 pad + 2 spaces + "ok"
+        assert_eq!(lines[0], "城市  note");
+        assert_eq!(lines[1], "上海  a b c");
+        assert_eq!(lines[2], "AB    ok");
+    }
+
+    #[test]
+    fn many_outputs_are_all_exported() {
+        let r1 = Rc::new(QueryResult {
+            columns: vec![ColumnMeta {
+                name: "a".into(),
+                duck_type: "INTEGER".into(),
+                kind: ColumnKind::Numeric,
+            }],
+            rows: vec![vec!["1".into()]],
+            truncated: false,
+            elapsed_ms: 1,
+            text_nulls: Default::default(),
+        });
+        let r2 = Rc::new(QueryResult {
+            columns: vec![ColumnMeta {
+                name: "b".into(),
+                duck_type: "INTEGER".into(),
+                kind: ColumnKind::Numeric,
+            }],
+            rows: vec![vec!["2".into()]],
+            truncated: false,
+            elapsed_ms: 1,
+            text_nulls: Default::default(),
+        });
+        let cells = [ExportCell {
+            kind: CellKind::Sql,
+            source: "SELECT 1; SELECT 2".into(),
+            run: Some(1),
+            output: Output::Many(vec![Output::Rows(r1), Output::Rows(r2)]),
+        }];
+        let md = export(Format::Markdown, "multi", &cells);
+        assert!(md.contains("| a |\n| --- |\n| 1 |"));
+        assert!(md.contains("| b |\n| --- |\n| 2 |"));
+
+        let nb: Value = serde_json::from_str(&export(Format::Ipynb, "multi", &cells)).unwrap();
+        assert_eq!(nb["cells"][0]["outputs"].as_array().unwrap().len(), 2);
     }
 }

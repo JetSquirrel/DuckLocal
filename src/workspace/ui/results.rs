@@ -1433,6 +1433,21 @@ impl ResultsPanel {
         self.primary.clone()
     }
 
+    /// All statement outputs of the last run when it was a multi-statement script.
+    pub(crate) fn script_outputs(
+        &self,
+    ) -> Vec<crate::workspace::notebook::export::Output<'static>> {
+        use crate::workspace::notebook::export::Output;
+        self.script
+            .iter()
+            .filter_map(|entry| match entry.shown.as_ref()? {
+                Shown::Rows(rows) => Some(Output::Rows(rows.clone())),
+                Shown::Affected { count, .. } => Some(Output::Affected(*count)),
+                Shown::Failed(message) => Some(Output::Failed(message.clone())),
+            })
+            .collect()
+    }
+
     /// What a single statement that returned no rows changed — its count and
     /// time — which a notebook says in one line rather than a whole panel.
     /// `None` for rows, a failure, or a script, whose steps the strip lists.

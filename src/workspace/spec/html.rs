@@ -106,13 +106,41 @@ pub(crate) fn standalone_svg(plot: &PreparedPlot) -> Option<String> {
         "<style>svg{{{palette}--other:#aeaeb2;--line:#e5e5ea;--muted:#6e6e73;--fg:#1d1d1f;\
          font:12px system-ui,-apple-system,sans-serif;background:#fff}}\
          .grid{{stroke:var(--line);stroke-width:1}}.tick{{fill:var(--muted);font-size:11px}}\
-         .total{{fill:var(--fg);font-size:18px;font-weight:650}}</style>"
+         .total{{fill:var(--fg);font-size:18px;font-weight:650}}\
+         .legend-label{{fill:var(--fg);font-size:11.5px}}</style>"
     );
+    let mut open_tag = svg[4..=open].to_string();
+    let mut body_tail = svg[open + 1..].to_string();
+    if plot.kind == "pie" && !plot.pie.is_empty() {
+        let legend_rows = plot.pie.len();
+        let height = (legend_rows * 20 + 20).max(220);
+        open_tag = open_tag.replace(
+            "viewBox=\"0 0 220 220\"",
+            &format!("viewBox=\"0 0 460 {height}\""),
+        );
+        let mut legend_svg = String::from("<g class=\"legend\">");
+        for (i, slice) in plot.pie.iter().enumerate() {
+            let y = 16 + i * 20;
+            let fill = color(slice.slot());
+            let label = format!(
+                "{} · {}",
+                slice.name(),
+                short_text(plot.format, slice.amount())
+            );
+            let _ = write!(
+                legend_svg,
+                "<rect x=\"236\" y=\"{y}\" width=\"10\" height=\"10\" rx=\"2\" style=\"fill:{fill}\"/>\
+                 <text x=\"252\" y=\"{}\" class=\"legend-label\">{}</text>",
+                y + 9,
+                escape(&label)
+            );
+        }
+        legend_svg.push_str("</g></svg>");
+        body_tail = body_tail.replacen("</svg>", &legend_svg, 1);
+    }
     Some(format!(
-        "{} xmlns=\"http://www.w3.org/2000/svg\"{}{style}{}",
+        "{} xmlns=\"http://www.w3.org/2000/svg\"{open_tag}{style}{body_tail}",
         &svg[..4],
-        &svg[4..=open],
-        &svg[open + 1..]
     ))
 }
 
@@ -877,5 +905,26 @@ plot "grid" {
         assert_eq!(t.first(), Some(&0.));
         assert!(*t.last().unwrap() >= 87.);
         assert!(t.len() <= 7, "{t:?}");
+    }
+
+    #[test]
+    fn standalone_pie_svg_includes_legend() {
+        let data = rows(
+            &[("day", ColumnKind::Text), ("n", ColumnKind::Numeric)],
+            &[&["Mon", "3"], &["Tue", "5"]],
+        );
+        let spec = model::validate(
+            &model::parse(
+                "query \"q\" { sql = \"SELECT 1\" }\n\
+                 plot \"p\" { type = \"pie\"\n query = query.q\n x = day\n y = n }",
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let plot = prepare(&spec.plots[0], Some(&Ok::<_, String>(data)));
+        let svg = standalone_svg(&plot).expect("pie produces standalone svg");
+        assert!(svg.contains("viewBox=\"0 0 460 220\""), "{svg}");
+        assert!(svg.contains("Mon · 3"), "{svg}");
+        assert!(svg.contains("Tue · 5"), "{svg}");
     }
 }
