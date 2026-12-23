@@ -78,7 +78,7 @@ pub fn at_launch(cx: &mut App) -> bool {
     *cx.default_global::<Update>()
         .at_launch
         .get_or_insert_with(|| {
-            crate::storage::history::get_setting("update_check")
+            crate::storage::settings::get("update_check")
                 .ok()
                 .flatten()
                 .is_some_and(|value| value == "on")
@@ -90,8 +90,7 @@ pub fn at_launch(cx: &mut App) -> bool {
 pub fn toggle_at_launch(cx: &mut App) {
     let on = !at_launch(cx);
     cx.default_global::<Update>().at_launch = Some(on);
-    if let Err(error) =
-        crate::storage::history::set_setting("update_check", if on { "on" } else { "off" })
+    if let Err(error) = crate::storage::settings::set("update_check", if on { "on" } else { "off" })
     {
         tracing::warn!("update_check not saved: {error:#}");
     }

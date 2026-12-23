@@ -28,7 +28,7 @@ use gpui_kit::*;
 use crate::i18n::{tr, trf};
 use crate::workspace::ui::scale::design;
 
-/// The `settings` key set once the guide has been finished or skipped.
+/// The app setting made once the guide has been finished or skipped.
 const DONE_SETTING: &str = "guide_done";
 
 /// What a step points at.
@@ -149,9 +149,9 @@ pub fn anchor(target: Target) -> AnyElement {
 
 /// Whether to open the guide at this launch: never finished or skipped, and
 /// nothing in the history — someone who has run queries knows the window.
-/// Reads the history store; call it off the UI thread.
+/// Reads the settings and the history store; call it off the UI thread.
 pub fn offer_at_launch() -> bool {
-    let done = crate::storage::history::get_setting(DONE_SETTING)
+    let done = crate::storage::settings::get(DONE_SETTING)
         .ok()
         .flatten()
         .is_some();
@@ -207,7 +207,7 @@ impl Tour {
         FRESH.with(|fresh| fresh.borrow_mut().clear());
         SHOWN.with(|shown| shown.borrow_mut().clear());
         cx.background_spawn(async {
-            if let Err(error) = crate::storage::history::set_setting(DONE_SETTING, "1") {
+            if let Err(error) = crate::storage::settings::set(DONE_SETTING, "1") {
                 tracing::warn!("Could not note the guide as seen: {error}");
             }
         })

@@ -43,12 +43,17 @@ pub struct AttachedDatabase {
     pub read_only: bool,
 }
 
-fn history_path() -> Result<PathBuf> {
+/// The app data directory, made if it is not there.
+pub(crate) fn data_dir() -> Result<PathBuf> {
     let dirs = directories::ProjectDirs::from("", "", "DuckLocal")
         .ok_or_else(|| anyhow!("Cannot resolve app data directory"))?;
     let data_dir = dirs.data_dir();
     std::fs::create_dir_all(data_dir)?;
-    Ok(data_dir.join("history.duckdb"))
+    Ok(data_dir.to_path_buf())
+}
+
+fn history_path() -> Result<PathBuf> {
+    Ok(data_dir()?.join("history.duckdb"))
 }
 
 /// Open (and migrate) the history database. Called at startup, before the
@@ -85,17 +90,20 @@ pub fn close() -> Result<()> {
     Ok(())
 }
 
+/// Run `f` on an empty history store and empty app settings, both in memory.
 #[cfg(test)]
 pub(crate) fn with_test_history(f: impl FnOnce()) {
     struct Reset;
     impl Drop for Reset {
         fn drop(&mut self) {
+            crate::storage::settings::keep_in_memory(false);
             *HISTORY_CONNECTION.lock().unwrap() = None;
         }
     }
     let conn = Connection::open_in_memory().unwrap();
     prepare_schema(&conn).unwrap();
     *HISTORY_CONNECTION.lock().unwrap() = Some(conn);
+    crate::storage::settings::keep_in_memory(true);
     let _reset = Reset;
     f();
 }
@@ -406,30 +414,9 @@ pub fn remove_attached_database_of(conn: &Connection, alias: &str) -> Result<()>
     Ok(())
 }
 
-/// Language to use at startup: the one a person chose, when the history
-/// store is reachable, otherwise the system's. Never persists anything:
-/// only an explicit switch ([`save_current_language`]) does.
-pub(crate) fn initial_language() -> crate::i18n::Language {
-    match get_setting("language") {
-        Ok(Some(code)) => crate::i18n::Language::from_code(&code),
-        _ => crate::i18n::detect_system_language(),
-    }
-}
-
-/// Remember the UI language in use. Blocking (writes to the history store),
-/// so the UI thread switches with [`crate::i18n::set_current`] and leaves this
-/// to the background. It never sets the language itself: run late, it would
-/// undo a newer switch. The language is read under the lock, so of two saves
-/// that overlap, the last to write has the newest choice.
-pub(crate) fn save_current_language() {
-    static SAVING: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    let _saving = SAVING.lock().unwrap_or_else(|e| e.into_inner());
-    if let Err(e) = set_setting("language", crate::i18n::current().code()) {
-        tracing::warn!("Failed to persist language setting: {e}");
-    }
-}
-
-/// Read a persisted setting (`None` when the key was never set).
+/// Read a setting kept with this history (`None` when the key was never set):
+/// its open tabs, its last database. What the app itself remembers is in
+/// [`crate::storage::settings`].
 pub fn get_setting(key: &str) -> Result<Option<String>> {
     with_connection(|conn| get_setting_of(conn, key))
 }

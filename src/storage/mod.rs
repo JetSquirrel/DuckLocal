@@ -10,4 +10,5 @@ pub(crate) mod duckdb_file;
 pub(crate) mod files;
 pub(crate) mod history;
 pub(crate) mod s3;
+pub(crate) mod settings;
 pub(crate) mod sources;

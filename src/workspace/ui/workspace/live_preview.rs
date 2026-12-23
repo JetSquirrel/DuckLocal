@@ -13,7 +13,7 @@ use crate::compute::overview::{Cancel, Cancelled};
 use crate::compute::preview::{preview, Preview, Skipped, TIME_LIMIT};
 use crate::workspace::ui::ToggleLivePreview;
 
-/// The `settings` key the switch is kept under.
+/// The app setting the switch is kept under.
 const SETTING: &str = "live_preview";
 
 /// How long typing pauses before the query is read.
@@ -31,7 +31,7 @@ pub(super) struct LivePreview {
 impl LivePreview {
     pub(super) fn load() -> Self {
         Self {
-            on: crate::storage::history::get_setting(SETTING)
+            on: crate::storage::settings::get(SETTING)
                 .ok()
                 .flatten()
                 .is_some_and(|value| value == "true"),
@@ -65,7 +65,7 @@ impl Workspace {
         let on = self.live_preview.on;
         cx.background_spawn(async move {
             let value = if on { "true" } else { "false" };
-            if let Err(error) = crate::storage::history::set_setting(SETTING, value) {
+            if let Err(error) = crate::storage::settings::set(SETTING, value) {
                 tracing::warn!("Failed to keep the live preview setting: {error}");
             }
         })

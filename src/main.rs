@@ -61,12 +61,16 @@ fn main() {
     crash::init();
     ui::update::clean_up();
 
-    // Resolve the UI language before the first frame: open the history store
-    // here (app.rs re-opens it harmlessly later) and read the persisted
-    // `language` setting; without one, fall back to the system locale.
-    // Nothing is persisted until the user explicitly switches language.
-    crate::storage::history::init().ok();
-    i18n::set_current(storage::history::initial_language());
+    // Resolve the UI language before the first frame: read the app settings
+    // here and use the `language` among them; without one, fall back to the
+    // system locale. Nothing is persisted until the user explicitly switches
+    // language. The history store opens first, since the settings of an older
+    // version come from it; app.rs calls both again, harmlessly.
+    storage::history::init().ok();
+    if let Err(error) = storage::settings::init() {
+        tracing::warn!("App settings not read: {error:#}");
+    }
+    i18n::set_current(storage::settings::initial_language());
     ui::scale::load();
 
     // Paths named on the command line: data files, folders, patterns, or a
