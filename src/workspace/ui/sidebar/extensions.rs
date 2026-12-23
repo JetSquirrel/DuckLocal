@@ -44,7 +44,7 @@ impl Sidebar {
         }
         cx.notify();
         cx.spawn(async move |this, cx| {
-            let (result, at_launch) = smol::unblock(|| {
+            let (result, at_launch) = crate::storage::epoch::unblock(|| {
                 (
                     crate::compute::extensions::list(),
                     crate::compute::extensions::at_launch(),
@@ -100,9 +100,10 @@ impl Sidebar {
         cx.notify();
         cx.spawn_in(window, async move |this, cx| {
             let target = name.clone();
-            let result =
-                smol::unblock(move || crate::compute::extensions::act(&target, action, typed))
-                    .await;
+            let result = crate::storage::epoch::unblock(move || {
+                crate::compute::extensions::act(&target, action, typed)
+            })
+            .await;
             this.update_in(cx, |this, window, cx| {
                 this.extension_busy = None;
                 let key = match action {
@@ -145,8 +146,10 @@ impl Sidebar {
         }
         cx.notify();
         cx.spawn(async move |this, cx| {
-            let _ =
-                smol::unblock(move || crate::compute::extensions::set_at_launch(&name, on)).await;
+            let _ = crate::storage::epoch::unblock(move || {
+                crate::compute::extensions::set_at_launch(&name, on)
+            })
+            .await;
             this.update(cx, |this, cx| this.reload_extensions(cx)).ok();
         })
         .detach();

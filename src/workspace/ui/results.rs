@@ -1880,7 +1880,8 @@ impl ResultsPanel {
         let request = self.chart_request;
         self.grouped = Grouped::Loading;
         cx.spawn(async move |this, cx| {
-            let result = smol::unblock(move || crate::compute::query::run(&sql)).await;
+            let result =
+                crate::storage::epoch::unblock(move || crate::compute::query::run(&sql)).await;
             this.update(cx, |this, cx| {
                 if this.chart_request != request {
                     return;
@@ -1911,7 +1912,8 @@ impl ResultsPanel {
         };
         let request = self.chart_request;
         cx.spawn(async move |this, cx| {
-            let result = smol::unblock(move || crate::compute::query::run(&full_sql)).await;
+            let result =
+                crate::storage::epoch::unblock(move || crate::compute::query::run(&full_sql)).await;
             this.update(cx, |this, cx| {
                 if this.chart_request != request {
                     return;
@@ -2140,7 +2142,7 @@ impl ResultsPanel {
         cx.spawn_in(window, async move |this, cx| {
             let export_sql = sql.clone();
             let export_path = path.clone();
-            let result = smol::unblock(move || {
+            let result = crate::storage::epoch::unblock(move || {
                 crate::compute::query::export(&export_sql, &export_path, format)
             })
             .await;

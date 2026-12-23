@@ -580,6 +580,58 @@ static STRINGS: &[(&str, &str, &str)] = &[
     ("notify.export.success", "已导出到 {}", "Exported to {}."),
     ("notify.export.failed", "导出失败：{}", "Export failed: {}"),
 
+    // ── src/workspace/ui/workspaces.rs ────────────────────────────────────────────
+    ("workspaces.default", "默认", "Default"),
+    ("workspaces.tooltip", "工作区", "Workspaces"),
+    ("workspaces.new", "新建工作区…", "New workspace…"),
+    ("workspaces.new.title", "新建工作区", "New workspace"),
+    (
+        "workspaces.new.description",
+        "每个工作区有自己的标签页、打开的数据和查询历史。语言、界面大小等设置是共用的。",
+        "Each workspace has its own tabs, open data and query history. Settings such as language and interface size are shared.",
+    ),
+    ("workspaces.new.confirm", "创建", "Create"),
+    ("workspaces.name.placeholder", "名称", "Name"),
+    ("workspaces.rename", "重命名“{}”…", "Rename \"{}\"…"),
+    ("workspaces.rename.title", "重命名工作区", "Rename workspace"),
+    ("workspaces.rename.confirm", "重命名", "Rename"),
+    ("workspaces.delete", "删除“{}”…", "Delete \"{}\"…"),
+    ("workspaces.delete.title", "删除工作区“{}”？", "Delete the workspace \"{}\"?"),
+    (
+        "workspaces.delete.description",
+        "它的标签页和查询历史会被删除，无法恢复。你的数据文件、看板和笔记本文件不受影响。",
+        "Its tabs and query history are deleted for good. Your data, dashboard and notebook files are not touched.",
+    ),
+    ("workspaces.delete.confirm", "删除", "Delete"),
+    ("workspaces.delete.failed", "无法删除工作区：{}", "Could not delete the workspace: {}"),
+    (
+        "workspaces.busy",
+        "正在打开数据，请稍后再切换工作区。",
+        "Data is still opening. Switch workspaces once it is done.",
+    ),
+    ("workspaces.switch.failed", "无法切换工作区：{}", "Could not switch workspaces: {}"),
+    (
+        "workspaces.unsaved.body",
+        "有 {} 个表或视图只存在于内存数据库中，切换工作区后会丢失。",
+        "{} tables or views exist only in the in-memory database and will be gone once you switch workspaces.",
+    ),
+    ("workspaces.error.no_name", "请输入名称。", "Enter a name."),
+    (
+        "workspaces.error.long_name",
+        "名称最多 {} 个字符。",
+        "A name can have at most {} characters.",
+    ),
+    (
+        "workspaces.error.name_taken",
+        "已经有名为“{}”的工作区。",
+        "There is already a workspace called \"{}\".",
+    ),
+    ("workspaces.error.gone", "这个工作区已不存在。", "That workspace no longer exists."),
+    (
+        "workspaces.error.in_use",
+        "这个工作区正在使用中。",
+        "That workspace is in use.",
+    ),
     // ── src/workspace/ui/title_bar.rs ─────────────────────────────────────────────
     ("title_bar.open_data", "打开数据", "Open data"),
     ("title_bar.open", "打开", "Open"),

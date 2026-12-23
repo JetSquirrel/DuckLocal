@@ -194,7 +194,7 @@ impl Workspace {
     /// Write the open notebooks that have a file down for the next launch.
     /// An untitled one has nowhere to be reopened from.
     pub(super) fn remember_notebooks(&self) {
-        if !self.notebooks_restored {
+        if !self.notebooks_restored || self.left {
             return;
         }
         let open: Vec<OpenDocument> = self
@@ -262,7 +262,7 @@ impl Workspace {
 
     /// Write the open dashboards down, so the next launch can put them back.
     pub(super) fn remember_dashboards(&self) {
-        if !self.dashboards_restored {
+        if !self.dashboards_restored || self.left {
             return;
         }
         let open: Vec<OpenDocument> = self

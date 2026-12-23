@@ -17,9 +17,9 @@ use serde::{Deserialize, Serialize};
 
 const VERSION: u32 = 1;
 
-/// Every app-wide key. Up to 0.9 they were rows of the history store's
-/// `settings` table, and [`init`] brings them from there once.
-const KEYS: [&str; 10] = [
+/// The app-wide keys that were rows of the history store's `settings` table
+/// up to 0.8; [`init`] brings them from there once.
+const CARRIED: [&str; 10] = [
     "extensions_at_launch",
     "guide_done",
     "language",
@@ -31,6 +31,13 @@ const KEYS: [&str; 10] = [
     "ui_size",
     "update_check",
 ];
+
+/// The rest of the app-wide keys.
+const OWN: [&str; 2] = ["workspace", "workspaces"];
+
+fn is_key(key: &str) -> bool {
+    CARRIED.contains(&key) || OWN.contains(&key)
+}
 
 static STORE: Mutex<Option<Store>> = Mutex::new(None);
 
@@ -65,12 +72,12 @@ impl Store {
 
     /// Change the settings and write them. The file is read again first: a
     /// second DuckLocal may have changed another setting since.
-    fn change(&mut self, change: impl FnOnce(&mut Settings)) -> Result<()> {
+    fn change(&mut self, change: impl FnOnce(&mut Settings) -> Result<()>) -> Result<()> {
         let mut settings = match &self.path {
             Some(path) => read(path)?,
             None => self.settings.clone(),
         };
-        change(&mut settings);
+        change(&mut settings)?;
         if let Some(path) = &self.path {
             write(path, &settings)?;
         }
@@ -85,7 +92,7 @@ impl Store {
             return Ok(());
         }
         let mut found = Vec::new();
-        for key in KEYS {
+        for key in CARRIED {
             if let Some(value) = old(key)? {
                 found.push((key, value));
             }
@@ -95,6 +102,7 @@ impl Store {
                 settings.values.entry(key.to_string()).or_insert(value);
             }
             settings.carried_over = true;
+            Ok(())
         })
     }
 }
@@ -134,10 +142,8 @@ fn write(path: &Path, settings: &Settings) -> Result<()> {
     written.with_context(|| path.display().to_string())
 }
 
-/// Read the settings. Call it after [`crate::storage::history::init`], whose
-/// settings the first call brings over; a later call does so if that store
-/// could not be read before, and is otherwise nothing.
-pub fn init() -> Result<()> {
+/// Read the settings, unless they have been.
+pub(super) fn load() -> Result<()> {
     let mut guard = STORE
         .lock()
         .map_err(|e| anyhow!("Settings lock poisoned: {e}"))?;
@@ -146,10 +152,19 @@ pub fn init() -> Result<()> {
             crate::storage::history::data_dir()?.join("settings.json"),
         )?);
     }
-    match guard.as_mut() {
-        Some(store) => store.carry_over(crate::storage::history::get_setting),
-        None => Ok(()),
+    Ok(())
+}
+
+/// Read the settings, and the first time bring over those of the history
+/// store: call it after [`crate::storage::history::init`]. A later call does
+/// so if that store could not be read before, and is otherwise nothing. Only
+/// the default workspace's store ever held them.
+pub fn init() -> Result<()> {
+    load()?;
+    if crate::storage::workspaces::current() != crate::storage::workspaces::DEFAULT {
+        return Ok(());
     }
+    with_store(|store| store.carry_over(crate::storage::history::get_setting))
 }
 
 /// Keep the settings in memory, starting from none, or stop doing so.
@@ -176,16 +191,24 @@ fn with_store<T>(f: impl FnOnce(&mut Store) -> Result<T>) -> Result<T> {
 
 /// An app-wide setting (`None` when it was never set).
 pub fn get(key: &str) -> Result<Option<String>> {
-    debug_assert!(KEYS.contains(&key), "{key} is not an app-wide setting");
+    debug_assert!(is_key(key), "{key} is not an app-wide setting");
     with_store(|store| Ok(store.settings.values.get(key).cloned()))
 }
 
 /// Persist an app-wide setting (replacing any previous value).
 pub fn set(key: &str, value: &str) -> Result<()> {
-    debug_assert!(KEYS.contains(&key), "{key} is not an app-wide setting");
+    update(key, |_| Ok(value.to_string()))
+}
+
+/// Replace an app-wide setting with what `f` makes of it, reading it as it is
+/// on disk now. When `f` fails nothing changes.
+pub fn update(key: &str, f: impl FnOnce(Option<&str>) -> Result<String>) -> Result<()> {
+    debug_assert!(is_key(key), "{key} is not an app-wide setting");
     with_store(|store| {
         store.change(|settings| {
-            settings.values.insert(key.to_string(), value.to_string());
+            let value = f(settings.values.get(key).map(String::as_str))?;
+            settings.values.insert(key.to_string(), value);
+            Ok(())
         })
     })
 }
@@ -247,6 +270,7 @@ mod tests {
         store
             .change(|s| {
                 s.values.insert(key.into(), value.into());
+                Ok(())
             })
             .unwrap();
     }

@@ -30,7 +30,7 @@ pub(crate) struct Executed {
 }
 
 /// Run `sql` on the shared connection, blocking: call it inside
-/// `smol::unblock`.
+/// `storage::epoch::unblock`.
 pub(crate) fn execute(sql: &str) -> Executed {
     execute_searching(None, sql)
 }

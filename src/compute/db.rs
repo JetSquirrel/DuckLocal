@@ -140,6 +140,28 @@ pub fn close() -> Result<()> {
     replace(None)
 }
 
+/// [`close`], stopping what the connection is running rather than waiting for
+/// it to finish. A script starts its next statement after one is interrupted
+/// only if the interrupt fell between two, so it is asked until it lets go.
+pub fn stop_and_close() -> Result<()> {
+    loop {
+        interrupt();
+        match CONNECTION.try_lock() {
+            Ok(mut guard) => {
+                crate::storage::epoch::check()?;
+                replace_locked(&mut guard, None);
+                return Ok(());
+            }
+            Err(std::sync::TryLockError::WouldBlock) => {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            Err(std::sync::TryLockError::Poisoned(e)) => {
+                return Err(anyhow!("Database lock poisoned: {e}"))
+            }
+        }
+    }
+}
+
 /// The open database (the one the connection was opened on, whatever `USE`
 /// says now): its name, and its file when it has one.
 pub(crate) fn open_database_of(conn: &Connection) -> Result<(String, Option<String>)> {
@@ -287,18 +309,18 @@ pub fn try_with_connection<T>(f: impl FnOnce(&Connection) -> Result<T>) -> Optio
 }
 
 fn lock() -> Result<std::sync::MutexGuard<'static, Option<Connection>>> {
-    CONNECTION
+    let guard = CONNECTION
         .lock()
-        .map_err(|e| anyhow!("Database lock poisoned: {e}"))
+        .map_err(|e| anyhow!("Database lock poisoned: {e}"))?;
+    // A task from the last workspace may not use this one's connection.
+    crate::storage::epoch::check()?;
+    Ok(guard)
 }
 
 /// Serializes tests that use the process-global connection: `open_memory` and
 /// `close` swap it out from under whoever else is running.
 #[cfg(test)]
-pub(crate) fn connection_guard() -> std::sync::MutexGuard<'static, ()> {
-    static LOCK: Mutex<()> = Mutex::new(());
-    LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
-}
+pub(crate) use crate::storage::history::test_guard as connection_guard;
 
 /// Server metadata for the status bar.
 #[derive(Clone, Debug)]

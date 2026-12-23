@@ -1,8 +1,9 @@
 //! Query history persistence, stored in its own DuckDB file under the app
-//! data directory so it survives which database the user connects to.
-//! Blocking functions; call via `smol::unblock` from UI code.
+//! data directory so it survives which database the user connects to. Each
+//! workspace ([`crate::storage::workspaces`]) has one; the open one is here.
+//! Blocking functions; call via [`crate::storage::epoch::unblock`] from UI code.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, Mutex};
 
 use anyhow::{anyhow, Result};
@@ -45,6 +46,10 @@ pub struct AttachedDatabase {
 
 /// The app data directory, made if it is not there.
 pub(crate) fn data_dir() -> Result<PathBuf> {
+    #[cfg(test)]
+    if let Some(dir) = TEST_DATA_DIR.lock().unwrap().clone() {
+        return Ok(dir);
+    }
     let dirs = directories::ProjectDirs::from("", "", "DuckLocal")
         .ok_or_else(|| anyhow!("Cannot resolve app data directory"))?;
     let data_dir = dirs.data_dir();
@@ -52,23 +57,11 @@ pub(crate) fn data_dir() -> Result<PathBuf> {
     Ok(data_dir.to_path_buf())
 }
 
-fn history_path() -> Result<PathBuf> {
-    Ok(data_dir()?.join("history.duckdb"))
-}
+/// An open history store, not yet the one in use.
+pub(super) struct Store(Connection);
 
-/// Open (and migrate) the history database. Called at startup, before the
-/// first frame, and again from the window's open task; the second call finds
-/// the store already open and does nothing. Opening it twice would put two
-/// DuckDB instances on one file, each with its own thread pool, and the
-/// dropped one would checkpoint on the way out.
-pub fn init() -> Result<()> {
-    let mut guard = HISTORY_CONNECTION
-        .lock()
-        .map_err(|e| anyhow!("History lock poisoned: {e}"))?;
-    if guard.is_some() {
-        return Ok(());
-    }
-    let path = history_path()?;
+/// Open (and migrate) the store at `path`, making it if it is not there.
+pub(super) fn open_store(path: &Path) -> Result<Store> {
     // A few small tables: one thread and a small memory limit, not the
     // defaults sized for analytical work on the main connection.
     let config = crate::storage::duckdb_file::config()?
@@ -76,7 +69,42 @@ pub fn init() -> Result<()> {
         .max_memory("64MB")?;
     let conn = Connection::open_with_flags(path, config)?;
     prepare_schema(&conn)?;
-    *guard = Some(conn);
+    Ok(Store(conn))
+}
+
+/// Put `store` in use in place of the open one, which is closed. A task
+/// started before this is refused from here on: see [`crate::storage::epoch`].
+pub(super) fn replace(store: Store) -> Result<()> {
+    let mut guard = HISTORY_CONNECTION
+        .lock()
+        .map_err(|e| anyhow!("History lock poisoned: {e}"))?;
+    crate::storage::epoch::advance();
+    *guard = Some(store.0);
+    Ok(())
+}
+
+/// Open the history database of the workspace to launch into. Called at startup, before the
+/// first frame, and again from the window's open task; the second call finds
+/// the store already open and does nothing. Opening it twice would put two
+/// DuckDB instances on one file, each with its own thread pool, and the
+/// dropped one would checkpoint on the way out.
+pub fn init() -> Result<()> {
+    let lock = || {
+        HISTORY_CONNECTION
+            .lock()
+            .map_err(|e| anyhow!("History lock poisoned: {e}"))
+    };
+    if lock()?.is_some() {
+        return Ok(());
+    }
+    // Which workspace that is, is a setting. Read without the lock held: the
+    // settings take it, to bring over what this store holds.
+    crate::storage::settings::load().ok();
+    let path = crate::storage::workspaces::launch_into()?;
+    let mut guard = lock()?;
+    if guard.is_none() {
+        *guard = Some(open_store(&path)?.0);
+    }
     Ok(())
 }
 
@@ -88,6 +116,14 @@ pub fn close() -> Result<()> {
         .map_err(|e| anyhow!("History lock poisoned: {e}"))?;
     *guard = None;
     Ok(())
+}
+
+/// Serializes tests that use what the process has one of: the history store,
+/// the app settings, the workspace, and the query connection a layer up.
+#[cfg(test)]
+pub(crate) fn test_guard() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: Mutex<()> = Mutex::new(());
+    LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 /// Run `f` on an empty history store and empty app settings, both in memory.
@@ -106,6 +142,40 @@ pub(crate) fn with_test_history(f: impl FnOnce()) {
     crate::storage::settings::keep_in_memory(true);
     let _reset = Reset;
     f();
+}
+
+#[cfg(test)]
+static TEST_DATA_DIR: Mutex<Option<PathBuf>> = Mutex::new(None);
+
+/// Run `f` launched on an app data directory of its own, with real files in
+/// it. `f` is given a way to launch again.
+#[cfg(test)]
+pub(crate) fn with_test_data_dir(f: impl FnOnce(&dyn Fn())) {
+    fn shut_down() {
+        *HISTORY_CONNECTION.lock().unwrap() = None;
+        crate::storage::settings::keep_in_memory(false);
+        crate::storage::workspaces::forget_current();
+    }
+    struct Reset(PathBuf);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            shut_down();
+            *TEST_DATA_DIR.lock().unwrap() = None;
+            std::fs::remove_dir_all(&self.0).ok();
+        }
+    }
+    let dir = std::env::temp_dir().join(format!("ducklocal_data_{}", std::process::id()));
+    std::fs::remove_dir_all(&dir).ok();
+    std::fs::create_dir_all(&dir).unwrap();
+    *TEST_DATA_DIR.lock().unwrap() = Some(dir.clone());
+    let _reset = Reset(dir);
+    let launch = || {
+        shut_down();
+        init().unwrap();
+        crate::storage::settings::init().unwrap();
+    };
+    launch();
+    f(&launch);
 }
 
 const MIGRATIONS: &[(i64, &str)] = &[
@@ -195,6 +265,7 @@ pub(crate) fn with_connection<T>(f: impl FnOnce(&Connection) -> Result<T>) -> Re
     let guard = HISTORY_CONNECTION
         .lock()
         .map_err(|e| anyhow!("History lock poisoned: {e}"))?;
+    crate::storage::epoch::check()?;
     let conn = guard
         .as_ref()
         .ok_or_else(|| anyhow!("History database not initialized"))?;

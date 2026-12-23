@@ -320,7 +320,7 @@ impl Notebook {
             .collect();
         let check = self.check(cx);
         self._last_runs_task = Some(cx.spawn_in(window, async move |this, cx| {
-            let views = smol::unblock(move || check.views()).await;
+            let views = crate::storage::epoch::unblock(move || check.views()).await;
             let shown = this.update(cx, |this, cx| this.show_last_runs(views, cx));
             if shown.is_err() {
                 return;
@@ -328,7 +328,8 @@ impl Notebook {
             for (id, sql) in wanted {
                 let notebook = path.clone();
                 let text = sql.clone();
-                let Some(result) = smol::unblock(move || cache::load(&notebook, &text)).await
+                let Some(result) =
+                    crate::storage::epoch::unblock(move || cache::load(&notebook, &text)).await
                 else {
                     continue;
                 };
@@ -412,7 +413,7 @@ impl Notebook {
             let Ok(check) = this.update(cx, |this, cx| this.check(cx)) else {
                 return;
             };
-            let views = smol::unblock(move || check.views()).await;
+            let views = crate::storage::epoch::unblock(move || check.views()).await;
             this.update(cx, |this, cx| this.show_last_runs(views, cx))
                 .ok();
         }));
@@ -1179,7 +1180,7 @@ impl Notebook {
                 return;
             };
             let run_sql = sql.clone();
-            let (executed, kept) = smol::unblock(move || {
+            let (executed, kept) = crate::storage::epoch::unblock(move || {
                 let executed =
                     crate::workspace::ui::run::execute_searching(folder.as_deref(), &run_sql);
                 let entry = run::window_run(
@@ -1208,7 +1209,7 @@ impl Notebook {
                 Ok(Some(keep)) => {
                     // One at a time, in the worker: two writes of the record
                     // must not interleave.
-                    let unsaved = smol::unblock(move || keep.write()).await;
+                    let unsaved = crate::storage::epoch::unblock(move || keep.write()).await;
                     let refreshed = this.update(cx, |this, cx| {
                         if unsaved.is_some() {
                             this.unsaved_record = unsaved;

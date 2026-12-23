@@ -195,7 +195,7 @@ impl Sidebar {
             }),
         };
         cx.spawn(async move |this, cx| {
-            let result = smol::unblock(move || -> anyhow::Result<Vec<S3Node>> {
+            let result = crate::storage::epoch::unblock(move || -> anyhow::Result<Vec<S3Node>> {
                 match &request {
                     None => Ok(crate::storage::s3::list_buckets(&config)?
                         .into_iter()
