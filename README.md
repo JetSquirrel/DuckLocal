@@ -67,6 +67,7 @@ ducklocal examples/orders_dashboard/dashboard.dash
 - Syntax highlighting that reads SQL the way DuckDB does: double-quoted names are names, not strings, and FROM-first queries are coloured too
 - Autocompletion and formatting
 - Multiple tabs; `Cmd+Enter` / `Ctrl+Enter` runs the statement the cursor is in, and adding `Shift` runs them all
+- Live preview, off until you turn it on (the eye button): the first rows show as you type, only for queries that read data on this machine
 - Errors underline the spot DuckDB points at, with a tip for common slips such as a string written in double quotes
 - `EXPLAIN` draws the query plan as a tree, and a profiler (`EXPLAIN ANALYZE`) that shows where time goes
 - Notebooks: a `.sql` file of SQL, Markdown, plot and dash cells (`-- %%` markers): each SQL cell with its own results, plot cells that chart them, and dash cells that hold a whole `.dash` dashboard with click-to-filter. Jupyter's keys work too: Esc, then <kbd>A</kbd> or <kbd>B</kbd> adds a cell
@@ -138,6 +139,7 @@ ducklocal examples/orders_dashboard/dashboard.dash
 | Take the selected completion | <kbd>Tab</kbd> or <kbd>↵</kbd> | <kbd>Tab</kbd> or <kbd>Enter</kbd> |
 | Show completions at the cursor | <kbd>⌃</kbd> <kbd>Space</kbd> | <kbd>Ctrl</kbd> <kbd>Space</kbd> |
 | Stop the running query | <kbd>⌘</kbd> <kbd>.</kbd> | <kbd>Ctrl</kbd> <kbd>.</kbd> |
+| Turn live preview on or off | <kbd>⇧</kbd> <kbd>⌘</kbd> <kbd>L</kbd> | <kbd>Ctrl</kbd> <kbd>Shift</kbd> <kbd>L</kbd> |
 | Open data | <kbd>⌘</kbd> <kbd>O</kbd> | <kbd>Ctrl</kbd> <kbd>O</kbd> |
 | New / close query tab | <kbd>⌘</kbd> <kbd>T</kbd> / <kbd>⌘</kbd> <kbd>W</kbd> | <kbd>Ctrl</kbd> <kbd>T</kbd> / <kbd>Ctrl</kbd> <kbd>W</kbd> |
 | Go to tab 1–8, or the last tab | <kbd>⌘</kbd> <kbd>1</kbd> … <kbd>⌘</kbd> <kbd>9</kbd> | <kbd>Ctrl</kbd> <kbd>1</kbd> … <kbd>Ctrl</kbd> <kbd>9</kbd> |

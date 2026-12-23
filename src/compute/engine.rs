@@ -300,6 +300,11 @@ impl Engine {
         crate::compute::profile::run(self.local("A profile")?, target, relation, columns, of)
     }
 
+    /// [`crate::compute::profile::correlations`] on this connection.
+    pub(crate) fn correlations(&self, relation: &str, names: &[&str]) -> Result<Value> {
+        crate::compute::profile::correlations(self.local("A profile")?, relation, names)
+    }
+
     /// How many files `pattern` matches, as DuckDB's readers expand it.
     pub(crate) fn glob_count(&self, pattern: &str) -> Result<i64> {
         Ok(self.local("Matching files")?.query_row(

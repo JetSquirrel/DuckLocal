@@ -2106,7 +2106,7 @@ pub(crate) fn check_columns(spec: &Spec, columns: &ColumnLookup) -> Vec<Diagnost
                 }
             }
         }
-        // A shape reads WKT text, or two numbers per point.
+        // A shape reads a GEOMETRY or WKT text, or two numbers per point.
         if plot.kind == "shape" {
             if let Some(column) = &plot.geometry {
                 if let Some((_, ty)) = available
@@ -2114,9 +2114,9 @@ pub(crate) fn check_columns(spec: &Spec, columns: &ColumnLookup) -> Vec<Diagnost
                     .find(|(c, _)| c.eq_ignore_ascii_case(column))
                 {
                     let upper = ty.to_ascii_uppercase();
-                    if upper.contains("GEOMETRY") || upper == "BLOB" || upper == "WKB_BLOB" {
+                    if upper == "BLOB" || upper == "WKB_BLOB" {
                         diagnostics.push(plot.diagnostic(format!(
-                            "shape {:?} reads geometry = {column:?} ({ty}) as WKT text; return ST_AsText({column}) AS {column}",
+                            "shape {:?} reads geometry = {column:?} ({ty}) as a geometry; return ST_GeomFromWKB({column}) AS {column}",
                             plot.name
                         )));
                     } else if is_numeric(ty) {

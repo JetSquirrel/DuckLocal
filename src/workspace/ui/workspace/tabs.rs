@@ -412,6 +412,7 @@ impl Workspace {
         let subscription = cx.subscribe_in(&editor, window, |this, editor, event, window, cx| {
             if matches!(event, InputEvent::Change) {
                 this.remember_query_tabs(cx);
+                this.preview_soon(editor, window, cx);
             }
             if matches!(
                 event,

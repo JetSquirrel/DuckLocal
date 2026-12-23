@@ -61,6 +61,7 @@ gpui_kit::actions!(
         RunQuery,
         RunAll,
         StopQuery,
+        ToggleLivePreview,
         SaveSpec,
         SaveDatabase,
         ZoomIn,
@@ -125,6 +126,12 @@ pub fn init(cx: &mut App) {
         bind(
             SAVE_SPEC_KEYSTROKE,
             SaveSpec,
+            Some(WORKSPACE_KEY_CONTEXT),
+            cx,
+        ),
+        bind(
+            "secondary-shift-l",
+            ToggleLivePreview,
             Some(WORKSPACE_KEY_CONTEXT),
             cx,
         ),
@@ -325,6 +332,8 @@ pub fn set_menus(cx: &mut App) {
                 MenuItem::action(tr("workspace.run"), RunQuery),
                 MenuItem::action(tr("workspace.run_all"), RunAll),
                 MenuItem::action(tr("workspace.stop"), StopQuery),
+                MenuItem::Separator,
+                MenuItem::action(tr("menu.live_preview"), ToggleLivePreview),
             ],
         ),
         menu(

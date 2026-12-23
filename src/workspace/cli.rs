@@ -690,18 +690,21 @@ fn profile(args: &[OsString]) -> Result<String, CliError> {
             }
         }
     }
-    profile_target(target, database, None, None)
+    profile_target(target, database, None, None, false)
 }
 
 /// Exact per-column statistics of one relation: a data file, a workbook's
 /// first sheet, or — with a database — a table or view name. `only` names the
-/// columns to profile, when not all of them.
+/// columns to profile, when not all of them. `correlations` adds how the
+/// numeric ones among them move together.
 pub(crate) fn profile_target(
     target: &str,
     database: Option<PathBuf>,
     only: Option<&[String]>,
     catalog_relation: Option<&str>,
+    correlations: bool,
 ) -> Result<String, CliError> {
+    let started = std::time::Instant::now();
     let engine = crate::compute::engine::Engine::open(database, false)?;
     // A target that names nothing is a mistake in the arguments, and reporting
     // it as a SQL failure would send a caller looking at their data instead of
@@ -751,7 +754,16 @@ pub(crate) fn profile_target(
             (picked, Some(of))
         }
     };
-    let profile = engine
+    let numbers = crate::compute::profile::numeric_columns(&columns);
+    let most = crate::compute::profile::MAX_CORRELATED;
+    if correlations && numbers.len() > most {
+        return Err(CliError::argument(format!(
+            "--correlations pairs at most {most} numeric columns; {target} has {}",
+            numbers.len()
+        ))
+        .with_hint("Pick the ones that matter with --columns NAME,NAME"));
+    }
+    let mut profile = engine
         .profile(target, &relation, &columns, of)
         .map_err(|error| {
             let failure = CliError::failure("sql", &error);
@@ -767,6 +779,12 @@ pub(crate) fn profile_target(
                 failure
             }
         })?;
+    if correlations {
+        profile["correlations"] = engine
+            .correlations(&relation, &numbers)
+            .map_err(|error| CliError::failure("sql", error))?;
+        profile["elapsed_ms"] = serde_json::json!(started.elapsed().as_millis() as u64);
+    }
     serde_json::to_string(&profile).map_err(|e| CliError::failure("output", e))
 }
 

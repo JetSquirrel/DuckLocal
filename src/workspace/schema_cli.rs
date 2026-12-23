@@ -31,7 +31,7 @@ use crate::workspace::cli::{parse_args, Arg, CliError, FlagSpec};
 
 pub(crate) const SCHEMA_HELP: &str = "\
 Usage: ducklocal schema [PATH ...] [--database PATH] [--table NAME]
-                        [--full|--stats [--columns NAMES]]
+                        [--full|--stats [--columns NAMES] [--correlations]]
 
 What there is to query, as JSON sized for a prompt: data files (PATHs are
 files, folders or globs) and, with --database, a database's tables and views.
@@ -53,13 +53,17 @@ Options:
   --columns NAMES    With --stats: only these columns, comma-separated. A wide
                      relation is profiled whole in batches; this is for when
                      only some columns matter, or one batch is too big
+  --correlations     With --stats: which numeric columns move together, as
+                     Pearson's r, the 20 strongest pairs first. At most 32
+                     numeric columns; name them with --columns
 
 Output: {detail, relations: [{name, kind, from, rows, column_count, columns?}],
 without_columns, files_truncated?, hint?}. PATHs give at most 256 files;
 files_truncated says when more were left out (not said with --stats). `from` is the SQL that reads the relation. `rows` is
 an estimate for tables, exact for Parquet, and null where it would need a scan.
 With --stats: {target, row_count, column_count? (with --columns),
-columns: [{name, type, nulls, distinct, ...}]}. A file whose records sit in
+columns: [{name, type, nulls, distinct, ...}], correlations?: {pairs,
+strongest: [{columns: [a, b], r, rows}]}}. A file whose records sit in
 one list, such as {\"Records\": [...]}, carries a hint with the SQL that reads
 them as rows.
 ";
@@ -84,6 +88,10 @@ const SPEC: &[FlagSpec] = &[
     FlagSpec {
         name: "--columns",
         takes_value: true,
+    },
+    FlagSpec {
+        name: "--correlations",
+        takes_value: false,
     },
 ];
 
@@ -120,6 +128,7 @@ pub(crate) fn run(args: &[OsString]) -> Result<String, CliError> {
     let mut table = None;
     let mut full = false;
     let mut stats = false;
+    let mut correlations = false;
     let mut only: Option<Vec<String>> = None;
     for arg in parse_args("schema", args, SPEC, &[])? {
         match arg {
@@ -135,6 +144,7 @@ pub(crate) fn run(args: &[OsString]) -> Result<String, CliError> {
             }
             Arg::Flag("--full", None) => full = true,
             Arg::Flag("--stats", None) => stats = true,
+            Arg::Flag("--correlations", None) => correlations = true,
             Arg::Flag("--columns", Some(value)) => {
                 let value = value
                     .into_string()
@@ -194,6 +204,10 @@ pub(crate) fn run(args: &[OsString]) -> Result<String, CliError> {
         );
     }
 
+    if correlations && !stats {
+        return Err(CliError::argument("--correlations goes with --stats").with_hint("Add --stats"));
+    }
+
     let engine = crate::compute::engine::Engine::open(database.clone(), false)?;
     // Canonical, as the files are: on Windows a shell's `E:\proj` and the
     // disk's `E:\Proj` are one folder, and only matching spellings strip.
@@ -247,7 +261,7 @@ pub(crate) fn run(args: &[OsString]) -> Result<String, CliError> {
         let found = relations.swap_remove(index);
         if stats {
             drop(engine);
-            return profile(&found, database, only.as_deref());
+            return profile(&found, database, only.as_deref(), correlations);
         }
         let mut output = json!({
             "detail": "full",
@@ -282,7 +296,7 @@ pub(crate) fn run(args: &[OsString]) -> Result<String, CliError> {
             }));
         };
         drop(engine);
-        return profile(only_relation, database, only.as_deref());
+        return profile(only_relation, database, only.as_deref(), correlations);
     }
 
     let total_columns: usize = relations.iter().map(|r| r.columns.len()).sum();
@@ -335,12 +349,14 @@ fn profile(
     relation: &Relation,
     database: Option<PathBuf>,
     only: Option<&[String]>,
+    correlations: bool,
 ) -> Result<String, CliError> {
     let output = crate::workspace::cli::profile_target(
         &relation.name,
         database,
         only,
         relation.catalog_relation.as_deref(),
+        correlations,
     )?;
     let Some(hint) = wrapped_records(relation) else {
         return Ok(output);

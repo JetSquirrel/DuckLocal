@@ -6,6 +6,7 @@ mod explain;
 mod export;
 mod format;
 mod parquet_cache;
+mod wkt;
 
 use std::ops::Range;
 use std::time::Instant;
@@ -279,8 +280,13 @@ pub(crate) fn set_file_search_path(path: &str) -> String {
     format!("SET file_search_path = {}", crate::sql::literal(path))
 }
 
-#[hotpath::measure]
 pub fn run_of(conn: &Connection, sql: &str) -> Result<QueryOutcome> {
+    run_capped(conn, sql, MAX_ROWS)
+}
+
+/// [`run_of`], keeping at most `max_rows` rows: the scan stops there too.
+#[hotpath::measure]
+pub(crate) fn run_capped(conn: &Connection, sql: &str, max_rows: usize) -> Result<QueryOutcome> {
     let started = Instant::now();
     // Before it runs, and whether or not it succeeds: a statement that fails
     // halfway may still have written. A read leaves profiles valid.
@@ -335,7 +341,7 @@ pub fn run_of(conn: &Connection, sql: &str) -> Result<QueryOutcome> {
     let untyped: Vec<bool> = columns.iter().map(|c| c.duck_type == "Null").collect();
 
     // Whichever of the two caps binds for this result's shape.
-    let row_budget = MAX_ROWS.min(MAX_CELLS / column_count.max(1)).max(1);
+    let row_budget = max_rows.min(MAX_CELLS / column_count.max(1)).max(1);
 
     let mut out_rows = Vec::new();
     let mut text_nulls = std::collections::HashSet::new();

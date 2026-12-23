@@ -5,7 +5,7 @@ use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::menu::{DropdownMenu, PopupMenuItem};
 use gpui_kit::component::notification::Notification;
 use gpui_kit::component::{
-    h_flex, ActiveTheme, Disableable, Icon, IconName, Sizable, WindowExt as _,
+    h_flex, ActiveTheme, Disableable, Icon, IconName, Selectable as _, Sizable, WindowExt as _,
 };
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
@@ -14,7 +14,9 @@ use super::documents::{export_dashboard_html, export_notebook};
 use super::{Workspace, WorkspaceTab};
 use crate::i18n::{tr, trf};
 use crate::workspace::ui::notebook::Notebook;
-use crate::workspace::ui::{RunAll, RunQuery, SaveSpec, StopQuery, WORKSPACE_KEY_CONTEXT};
+use crate::workspace::ui::{
+    RunAll, RunQuery, SaveSpec, StopQuery, ToggleLivePreview, WORKSPACE_KEY_CONTEXT,
+};
 
 impl Workspace {
     /// Keep the active query tab's selection as the pointer goes down on
@@ -62,6 +64,7 @@ impl Workspace {
         let Some(query) = self.active_sql(super::Scope::AtCursor, cx) else {
             return;
         };
+        self.live_preview.stop();
         self.explaining = true;
         query.squiggles.clear(cx);
         query.fill.clear(cx);
@@ -95,6 +98,7 @@ impl Workspace {
         let Some(query) = self.active_sql(super::Scope::AtCursor, cx) else {
             return;
         };
+        self.live_preview.stop();
         self.profiling = true;
         self.offer_stop_later(cx);
         query.squiggles.clear(cx);
@@ -452,6 +456,29 @@ impl Workspace {
                             .on_click(|_, _, _| crate::compute::db::interrupt()),
                     )
                 },
+            )
+            .child(
+                Button::new("live-preview")
+                    .ghost()
+                    .small()
+                    .icon(AssetIcon::Eye)
+                    .selected(self.live_preview.is_on())
+                    // It reads on the window's connection, as Explain does.
+                    .disabled(!self.run_targets.current.is_local())
+                    .map(|button| {
+                        if self.run_targets.current.is_local() {
+                            button.tooltip_with_action(
+                                tr("workspace.live_preview.tooltip"),
+                                &ToggleLivePreview,
+                                Some(WORKSPACE_KEY_CONTEXT),
+                            )
+                        } else {
+                            button.tooltip(tr("workspace.target.local_only"))
+                        }
+                    })
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.toggle_live_preview(&ToggleLivePreview, window, cx);
+                    })),
             )
             .child(
                 Button::new("format-sql")

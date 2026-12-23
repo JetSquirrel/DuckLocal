@@ -457,6 +457,23 @@ static STRINGS: &[(&str, &str, &str)] = &[
     ("results.export.csv", "CSV", "CSV"),
     ("results.export.parquet", "Parquet", "Parquet"),
     ("results.running", "正在运行查询…", "Running query…"),
+    ("results.preview", "预览 · {} 行，{} 列", "Preview · {} rows, {} columns"),
+    ("results.preview.cut", "预览 · 前 {} 行，{} 列", "Preview · first {} rows, {} columns"),
+    (
+        "results.preview.slow",
+        "预览超过 2 秒，已停止。按运行查看结果",
+        "Preview stopped after 2 seconds. Run it to see the result",
+    ),
+    (
+        "results.preview.far",
+        "未预览：可能读取本机以外的数据",
+        "Not previewed: it may read data beyond this machine",
+    ),
+    (
+        "results.preview.transaction",
+        "未预览：有未提交的事务",
+        "Not previewed: a transaction is open",
+    ),
     ("results.truncated", "结果已截断到 {} 行。", "Results truncated to {} rows."),
     ("results.affected", "完成：{} 行受影响，耗时 {}", "Done: {} rows affected, took {}"),
     ("results.failed.title", "查询失败", "Query failed"),
@@ -755,6 +772,12 @@ static STRINGS: &[(&str, &str, &str)] = &[
         "Run every statement top to bottom, stopping at the first error",
     ),
     ("workspace.stop", "停止", "Stop"),
+    (
+        "workspace.live_preview.tooltip",
+        "实时预览：边写边显示前几行结果。只运行读取本机数据的查询",
+        "Live preview: show the first rows as you type. Only queries that read data on this machine run",
+    ),
+    ("menu.live_preview", "切换实时预览", "Toggle live preview"),
     ("menu.quit", "退出 DuckLocal", "Quit DuckLocal"),
     ("setup.open", "命令行与 AI", "Command line & AI"),
     ("setup.title", "命令行与 AI", "Command line & AI"),
@@ -1782,8 +1805,8 @@ static STRINGS: &[(&str, &str, &str)] = &[
     ),
     (
         "shape.skipped",
-        "{} 行的几何无法读取（需要 WKT 文本或数值 x/y），未画出",
-        "{} rows have no geometry it can read (WKT text, or numeric x and y), left out",
+        "{} 行的几何无法读取（需要 GEOMETRY、WKT 文本或数值 x/y），未画出",
+        "{} rows have no geometry it can read (a GEOMETRY, WKT text, or numeric x and y), left out",
     ),
     (
         "shape.capped",

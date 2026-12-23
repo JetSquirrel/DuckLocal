@@ -10,6 +10,7 @@
 //! editor" goes through `as_query` rather than assuming one.
 
 mod documents;
+mod live_preview;
 mod tabs;
 mod toolbar;
 
@@ -103,6 +104,8 @@ pub struct Workspace {
     /// Whether a run has gone on long enough to offer Stop, and the wait
     /// until it has; each run replaces the last one's.
     pub(super) stop_offered: bool,
+    /// The first rows of a query as it is typed, when turned on.
+    live_preview: live_preview::LivePreview,
     _offer_stop: Option<Task<()>>,
     _subscriptions: Vec<Subscription>,
 }
@@ -133,6 +136,7 @@ impl Workspace {
             notebooks_restored: false,
             _remember_query_tabs: None,
             stop_offered: false,
+            live_preview: live_preview::LivePreview::load(),
             _offer_stop: None,
             _subscriptions: vec![
                 cx.subscribe(&state, |this, _, _: &ConnectionChanged, cx| {
@@ -462,6 +466,7 @@ impl Workspace {
             return;
         };
         let place = self.run_targets.current.clone();
+        self.live_preview.stop();
         // ⌘↵ on the first-run screen means "I want to write SQL": show the
         // editor the results belong to instead of running behind it.
         self.editor_shown = true;
@@ -717,6 +722,7 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::run_query_action))
             .on_action(cx.listener(Self::run_all_action))
             .on_action(cx.listener(Self::save_spec_action))
+            .on_action(cx.listener(Self::toggle_live_preview))
             .when(first_run, |this| this.child(self.render_first_run(cx)))
             .when(!first_run, |this| {
                 let region = self.render_region();
