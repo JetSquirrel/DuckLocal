@@ -1533,6 +1533,83 @@ fn schema_reads_a_glob_as_one_relation() {
 }
 
 #[test]
+fn stats_say_which_numbers_move_together() {
+    let s = Sandbox::new();
+    s.success(&[
+        "query",
+        "--sql",
+        "COPY (SELECT i AS a, -2 * i AS \"b b\", (i * 7919) % 101 AS noise, 5 AS same, \
+         CASE WHEN i < 2 THEN i END AS rare, \
+         CASE WHEN i = 3 THEN 'inf'::DOUBLE ELSE i END AS odd, 'x' AS word \
+         FROM range(200) t(i)) TO 'n.parquet' (FORMAT PARQUET)",
+    ]);
+    let plain = s.object(&["schema", "n.parquet", "--stats"]);
+    assert!(plain.get("correlations").is_none(), "{plain}");
+
+    let out = s.object(&["schema", "n.parquet", "--stats", "--correlations"]);
+    let found = &out["correlations"];
+    // Of a, b b, noise and odd: a constant and a column of two values have no r.
+    assert_eq!(found["pairs"], 6, "{found}");
+    let strongest = found["strongest"].as_array().unwrap();
+    let pair = |x: &str, y: &str| {
+        strongest
+            .iter()
+            .find(|p| p["columns"] == serde_json::json!([x, y]))
+            .unwrap_or_else(|| panic!("{x}, {y}: {found}"))
+    };
+    assert_eq!(pair("a", "b b")["r"], -1.0);
+    assert_eq!(pair("a", "b b")["rows"], 200);
+    // The infinite value is left out, and its row with it.
+    assert_eq!(pair("a", "odd")["r"], 1.0);
+    assert_eq!(pair("a", "odd")["rows"], 199);
+    assert!(pair("a", "noise")["r"].as_f64().unwrap().abs() < 0.3);
+    let sizes: Vec<f64> = strongest
+        .iter()
+        .map(|p| p["r"].as_f64().unwrap().abs())
+        .collect();
+    assert!(sizes.windows(2).all(|w| w[0] >= w[1]), "{found}");
+
+    let none = s.object(&[
+        "schema",
+        "n.parquet",
+        "--stats",
+        "--correlations",
+        "--columns",
+        "a,word",
+    ]);
+    assert_eq!(none["correlations"]["pairs"], 0);
+
+    s.error(&["schema", "n.parquet", "--correlations"], 2, "argument");
+    let names: Vec<String> = (0..33).map(|i| format!("c{i}")).collect();
+    let row = vec!["1"; 33].join(",");
+    std::fs::write(s.0.join("w.csv"), format!("{}\n{row}\n", names.join(","))).unwrap();
+    let error = s.error(
+        &["schema", "w.csv", "--stats", "--correlations"],
+        2,
+        "argument",
+    );
+    let hint = error["error"]["hint"].as_str().unwrap();
+    assert!(hint.contains("--columns"), "{hint}");
+}
+
+#[test]
+fn a_shape_reads_a_geometry_column() {
+    let s = Sandbox::new();
+    let spec = |column: &str| {
+        format!(
+            "query \"g\" {{ sql = \"SELECT {column} AS geom\" }}\n\
+             plot \"p\" {{ type = \"shape\" query = query.g geometry = geom }}\n"
+        )
+    };
+    std::fs::write(s.0.join("g.dash"), spec("'POINT (1 2)'::GEOMETRY")).unwrap();
+    let checked = s.run(&["check", "g.dash"], None);
+    assert!(checked.status.success(), "{checked:?}");
+    std::fs::write(s.0.join("b.dash"), spec("'ab'::BLOB")).unwrap();
+    let refused = s.run(&["check", "b.dash"], None);
+    assert!(!refused.status.success(), "{refused:?}");
+}
+
+#[test]
 fn errors_say_what_to_do_next() {
     let s = Sandbox::new();
     let error = s.error(&["query", "--limt", "5"], 2, "argument");

@@ -5,7 +5,7 @@
 | To | Run |
 |---|---|
 | See what can be queried | `ducklocal schema ./data/` (files, folders, globs), `--database DB`, `--table NAME` for one relation whole, `--full` |
-| Profile columns before presenting them | `ducklocal schema FILE --stats [--columns a,b]` |
+| Profile columns before presenting them | `ducklocal schema FILE --stats [--columns a,b]`; add `--correlations` to see which numbers move together |
 | Run one statement | `ducklocal query --sql "…"` or `--sql-file FILE` (`-` is stdin), `[--limit N] [--format md\|html] [--database DB [--read-write]]` |
 | Run SQL built from data | add `--restricted --allow-read PATH` (below) |
 | Check a dashboard spec | `ducklocal check FILE.dash [--preview] [--pick NAME=VALUE] [--set NAME=TEXT] [--summary]`: [check.md](check.md) |
@@ -56,6 +56,7 @@ One JSON object: `{detail, relations, without_columns, files_truncated?, hint?}`
 ducklocal schema sales.csv --stats
 ducklocal schema --database warehouse.duckdb --table "my orders" --stats
 ducklocal schema wide.parquet --stats --columns region,amount
+ducklocal schema sales.csv --stats --correlations
 ```
 
 A glob whose matches are all one format is one relation (`kind: "glob"`, `files` its match count, `from` the quoted glob), read as a `.dash` `source` reads it; a glob over mixed formats, and a folder, list their files one by one.
@@ -63,6 +64,8 @@ A glob whose matches are all one format is one relation (`kind: "glob"`, `files`
 `--stats` profiles one relation: the only one the arguments name, or the one `--table` picks (two or more without `--table` is exit 2). The relation is a data file (`csv`/`tsv`/`txt`/`parquet`/`json`/`ndjson`/`jsonl`) or a glob over such files, a workbook (`xlsx`/`xls`/`xlsb`/`ods`; its first sheet is imported as a TEMP table and profiled), or, with `--database`, a table/view name; a dotted name is `schema.table` and each part is quoted. It cannot be combined with `--full`. `--columns NAMES` (comma-separated, matched ignoring case; an unknown name is exit 2) profiles only those columns, in that order, and the object adds `column_count`, the relation's total. Without it every column is profiled; a wide relation is read in batches of columns, so thousands of columns cost time, not memory. If a profile still runs out of memory (columns each holding millions of distinct values or long text), the error's `hint` says to profile fewer columns with `--columns`. `ducklocal profile TARGET [--database PATH]` is the older, deprecated spelling of the same report.
 
 One JSON object: `target`, `relation`, `row_count`, `elapsed_ms`, and `columns` in relation order. Per column `name`, `type`, `nulls`, `distinct`, `unique` (only when `distinct` equals `row_count`), `min`, `max` as text; numeric columns add `decimals` (the digits after the point actually used, not the declared scale), `median` (a value the column holds, never an interpolation) and `max_over_median`; DATE/TIMESTAMP columns add `covered_days`, `span_days` and `missing_days`. `LIST`/`STRUCT`/`MAP`/`UNION` columns report `nulls` only. A text column that holds numbers and one short word besides — R's `NA`, `N/A`, `-` — adds `null_marker` (the word) and `null_marker_rows`, and the object gains a `hint` naming those columns and the `read_csv(..., nullstr = ...)` that reads them as numbers: such a column's `nulls` is 0 and its `min`/`max` sort as text until it is read that way.
+
+`--correlations` (with `--stats`) adds `correlations`: `pairs`, how many pairs of numeric columns have one, and `strongest`, up to 20 of them as `{"columns": [a, b], "r": 0.93, "rows": n}`, by the size of Pearson's `r` over the `rows` where both hold a finite value. It pairs at most 32 numeric columns (more is exit 2: pick them with `--columns`) and costs one more pass. Use it to decide what to look at, not as the answer: `r` sees straight lines only, an id or a running total correlates with anything that grows, and neither says what causes what. Query the pair before reporting it.
 
 Read it before choosing how to present a column. `missing_days` above 0 means the series has holes, so a continuous line or an evenly spaced axis would misstate it. A large `max_over_median` means a linear scale rounds the small values to nothing. `decimals` is what a number should be formatted to; `DECIMAL(38,10)` holding two-decimal money reports 2.
 

@@ -429,7 +429,9 @@ fn format_scalar_ref(value: ValueRef<'_>) -> Option<String> {
         ValueRef::Decimal(v) => v.to_string(),
         ValueRef::Text(v) => String::from_utf8_lossy(v).into_owned(),
         ValueRef::Blob(v) => format!("<blob {} bytes>", v.len()),
-        ValueRef::Geometry(v) => format!("<geometry {} bytes>", v.len()),
+        ValueRef::Geometry(v) => {
+            super::wkt::from_wkb(v).unwrap_or_else(|| format!("<geometry {} bytes>", v.len()))
+        }
         ValueRef::Date32(days) => format_date(days),
         ValueRef::Time64(unit, v) => format_time(unit, v),
         ValueRef::Timestamp(unit, v) => format_timestamp(unit, v),

@@ -402,6 +402,76 @@ pub fn run(
     Ok(profile)
 }
 
+/// How many numeric columns [`correlations`] pairs up. Pairs grow with the
+/// square: 32 columns are 496, all in one scan.
+pub(crate) const MAX_CORRELATED: usize = 32;
+/// How many pairs it lists, the strongest first.
+const PAIRS_LISTED: usize = 20;
+
+/// Those of `columns` that [`correlations`] can pair: the numbers.
+pub(crate) fn numeric_columns(columns: &[(String, String)]) -> Vec<&str> {
+    columns
+        .iter()
+        .filter(|(_, data_type)| shape_of(data_type) == Shape::Numeric)
+        .map(|(name, _)| name.as_str())
+        .collect()
+}
+
+/// How closely each two of the numeric columns `names` follow one line:
+/// Pearson's r over the rows where both have a value, the strongest pairs
+/// first, with how many pairs there were to list. A pair with no r — a
+/// constant column, or under three rows, where r says nothing — is not one.
+pub(crate) fn correlations(conn: &Connection, relation: &str, names: &[&str]) -> Result<Value> {
+    // An infinite value, or a NaN, would make every r it enters unusable.
+    let value = |name: &str| {
+        let column = format!("CAST({} AS DOUBLE)", ident(name));
+        format!("CASE WHEN isfinite({column}) THEN {column} END")
+    };
+    let pairs: Vec<(&str, &str)> = names
+        .iter()
+        .enumerate()
+        .flat_map(|(ix, a)| names[ix + 1..].iter().map(move |b| (*a, *b)))
+        .collect();
+    let mut found: Vec<(&str, &str, f64, i64)> = Vec::new();
+    if !pairs.is_empty() {
+        let aggregates: Vec<String> = pairs
+            .iter()
+            .flat_map(|(a, b)| {
+                let (a, b) = (value(a), value(b));
+                [
+                    format!("corr({a}, {b})"),
+                    format!("CAST(regr_count({a}, {b}) AS BIGINT)"),
+                ]
+            })
+            .collect();
+        let sql = format!("SELECT {} FROM {relation}", aggregates.join(", "));
+        found = conn.query_row(&sql, [], |row| {
+            let mut found = Vec::new();
+            for (ix, (a, b)) in pairs.iter().enumerate() {
+                let r: Option<f64> = row.get(ix * 2)?;
+                let rows: i64 = row.get(ix * 2 + 1)?;
+                if let Some(r) = r.filter(|r| r.is_finite() && rows >= 3) {
+                    found.push((*a, *b, r, rows));
+                }
+            }
+            Ok(found)
+        })?;
+    }
+    found.sort_by(|x, y| y.2.abs().total_cmp(&x.2.abs()));
+    Ok(json!({
+        "pairs": found.len(),
+        "strongest": found
+            .iter()
+            .take(PAIRS_LISTED)
+            .map(|(a, b, r, rows)| json!({
+                "columns": [a, b],
+                "r": (r * 10_000.).round() / 10_000.,
+                "rows": rows,
+            }))
+            .collect::<Vec<_>>(),
+    }))
+}
+
 const CACHE_FOOTERS: &str = "SET parquet_metadata_cache = true";
 
 /// Up to [`WORKERS`]` - 1` more connections to `conn`'s database that can

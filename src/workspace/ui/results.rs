@@ -1156,6 +1156,10 @@ pub struct ResultsPanel {
     /// Set by whoever ran the query, after it ran; `None` for data on this
     /// machine, and while a query runs.
     placement: Option<Placement>,
+    /// The rows shown are a live preview's: the first ones, and no run's.
+    is_preview: bool,
+    /// Why the query being typed has no preview, by its string's key.
+    preview_note: Option<&'static str>,
     tab: ResultsTab,
     table: Entity<TableState<ResultTableDelegate>>,
     /// SQL that produced the current row set, kept for export.
@@ -1295,6 +1299,9 @@ impl ResultsPanel {
             ResultsTab::Chart => "chart",
             ResultsTab::Overview => "overview",
         });
+        if self.is_preview {
+            summary["live_preview"] = json!(true);
+        }
         if let Some(sql) = &self.rows_sql {
             summary["sql"] = json!(sql);
         }
@@ -1358,6 +1365,8 @@ impl ResultsPanel {
             rows_sql: None,
             execution: None,
             placement: None,
+            is_preview: false,
+            preview_note: None,
             chart_data: None,
             chart_kind: ChartKind::default(),
             chart_request: 0,
@@ -1416,6 +1425,11 @@ impl ResultsPanel {
             Some(shown) => self.show(&shown, &sql, window, cx),
             None => self.select_step(selected, window, cx),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn show_latest_run(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.show_run(self.runs.len() - 1, window, cx);
     }
 
     /// Push the filter text down to the delegate and re-render the table.
@@ -1480,12 +1494,50 @@ impl ResultsPanel {
         self.execution = None;
         self.placement = None;
         self.view = ResultView::Running;
+        self.is_preview = false;
+        self.preview_note = None;
         self.runs.show_none();
         // The query about to run waits for the window's connection: let go of
         // it now rather than after the batch in flight.
         self.overview.update(cx, |overview, cx| overview.clear(cx));
         self.script.clear();
         cx.notify();
+    }
+
+    /// Whether a live preview has a place here. The chart and the overview
+    /// read the whole result, which typing is no reason to do.
+    pub fn takes_preview(&self) -> bool {
+        self.tab == ResultsTab::Table
+    }
+
+    /// Show the first rows of a query as it is typed. No run: it is not kept
+    /// with the ones to go back to, and the last of those is still there.
+    pub fn set_preview(
+        &mut self,
+        rows: QueryResult,
+        sql: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.takes_preview() {
+            return;
+        }
+        self.script.clear();
+        self.runs.show_none();
+        self.execution = None;
+        self.placement = None;
+        self.show(&Shown::Rows(Rc::new(rows)), &sql, window, cx);
+        self.is_preview = true;
+        cx.notify();
+    }
+
+    /// Say why the query being typed has no preview, or stop saying it. What
+    /// shows stays.
+    pub fn set_preview_note(&mut self, note: Option<&'static str>, cx: &mut Context<Self>) {
+        if self.preview_note != note {
+            self.preview_note = note;
+            cx.notify();
+        }
     }
 
     /// Where the result now shown ran (`None` when it did not run here) and
@@ -1574,6 +1626,8 @@ impl ResultsPanel {
     }
 
     fn show(&mut self, shown: &Shown, sql: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.is_preview = false;
+        self.preview_note = None;
         self.chart_data = None;
         self.chart_request += 1;
         self.grouped = Grouped::Idle;
@@ -2120,7 +2174,14 @@ impl ResultsPanel {
             ResultView::Rows(result) => {
                 let delegate = self.table.read(cx).delegate();
                 let total = group_digits(result.row_count() as u64);
-                if !delegate.is_filtered() {
+                if self.is_preview && !delegate.is_filtered() {
+                    let key = if result.truncated {
+                        "results.preview.cut"
+                    } else {
+                        "results.preview"
+                    };
+                    Some(trf(key, &[&total, &result.columns.len().to_string()]))
+                } else if !delegate.is_filtered() {
                     Some(trf(
                         "results.summary",
                         &[&total, &result.columns.len().to_string()],
@@ -2227,6 +2288,17 @@ impl ResultsPanel {
                                 }),
                         )
                     })
+                    .when_some(self.preview_note, |this, note| {
+                        this.child(
+                            div()
+                                .id("results-preview-note")
+                                .role(Role::Status)
+                                .aria_label(tr(note))
+                                .text_xs()
+                                .text_color(cx.theme().muted_foreground)
+                                .child(tr(note)),
+                        )
+                    })
                     .when_some(summary, |this, summary| {
                         this.child(
                             div()
@@ -2307,7 +2379,8 @@ impl ResultsPanel {
             ),
             ResultView::Running => running_state(cx),
             ResultView::Rows(result) => {
-                let truncated = result.truncated;
+                // A preview is always cut, and its row count says so.
+                let truncated = result.truncated && !self.is_preview;
                 v_flex()
                     .size_full()
                     .when(truncated, |this| {
@@ -2876,8 +2949,9 @@ impl ResultsPanel {
     /// The menu of this tab's results, the newest on top, once there is
     /// another to go to.
     fn render_runs_menu(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let plan = matches!(self.view, ResultView::Explain(_) | ResultView::Profile(_));
-        if self.runs.len() < if plan { 1 } else { 2 } {
+        let no_run =
+            self.is_preview || matches!(self.view, ResultView::Explain(_) | ResultView::Profile(_));
+        if self.runs.len() < if no_run { 1 } else { 2 } {
             return None;
         }
         let count = self.runs.len().to_string();

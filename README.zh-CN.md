@@ -67,6 +67,7 @@ ducklocal examples/orders_dashboard/dashboard.dash
 - 按 DuckDB 的读法高亮 SQL：双引号里的是名称，不当作字符串；FROM 开头的查询也会着色
 - 自动补全、格式化
 - 多 Tab；`Cmd+Enter` / `Ctrl+Enter` 运行光标所在的语句，加上 `Shift` 运行全部
+- 实时预览（默认关闭，点眼睛按钮开启）：边写边显示前几行结果，只运行读取本机数据的查询
 - 报错时在 DuckDB 指出的位置画下划线，常见失误（比如用双引号写字符串）会附一条提示
 - 用 `EXPLAIN` 查看执行计划（画成树状图），用“性能分析”（`EXPLAIN ANALYZE`）找出耗时的算子
 - 笔记本：用 `-- %%` 标记分隔 SQL、Markdown、Plot 和 Dash 单元格的 `.sql` 文件：每个 SQL 单元格有自己的结果，Plot 单元格把结果画成图，Dash 单元格里可以写整段 `.dash` 仪表盘（支持点击联动筛选）。也支持 Jupyter 快捷键：按 Esc 后，<kbd>A</kbd> 或 <kbd>B</kbd> 添加单元格
@@ -138,6 +139,7 @@ ducklocal examples/orders_dashboard/dashboard.dash
 | 采用选中的补全 | <kbd>Tab</kbd> 或 <kbd>↵</kbd> | <kbd>Tab</kbd> 或 <kbd>Enter</kbd> |
 | 在光标处显示补全 | <kbd>⌃</kbd> <kbd>Space</kbd> | <kbd>Ctrl</kbd> <kbd>Space</kbd> |
 | 停止正在运行的查询 | <kbd>⌘</kbd> <kbd>.</kbd> | <kbd>Ctrl</kbd> <kbd>.</kbd> |
+| 开启或关闭实时预览 | <kbd>⇧</kbd> <kbd>⌘</kbd> <kbd>L</kbd> | <kbd>Ctrl</kbd> <kbd>Shift</kbd> <kbd>L</kbd> |
 | 打开数据 | <kbd>⌘</kbd> <kbd>O</kbd> | <kbd>Ctrl</kbd> <kbd>O</kbd> |
 | 新建 / 关闭查询标签页 | <kbd>⌘</kbd> <kbd>T</kbd> / <kbd>⌘</kbd> <kbd>W</kbd> | <kbd>Ctrl</kbd> <kbd>T</kbd> / <kbd>Ctrl</kbd> <kbd>W</kbd> |
 | 切到第 1–8 个或最后一个标签页 | <kbd>⌘</kbd> <kbd>1</kbd> … <kbd>⌘</kbd> <kbd>9</kbd> | <kbd>Ctrl</kbd> <kbd>1</kbd> … <kbd>Ctrl</kbd> <kbd>9</kbd> |

@@ -144,6 +144,10 @@
                 "type": "boolean",
                 "description": "A cell was cut, or rows were left out, to stay within limits."
               },
+              "live_preview": {
+                "type": "boolean",
+                "description": "Present and true when the rows are a preview of a query being typed: its first rows, which nobody has run."
+              },
               "sql": { "type": "string" },
               "error": { "type": "string" },
               "chart": { "type": "object" },
