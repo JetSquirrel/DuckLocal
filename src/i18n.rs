@@ -386,6 +386,25 @@ static STRINGS: &[(&str, &str, &str)] = &[
     ("results.tab.table", "结果", "Results"),
     ("results.tab.chart", "图表", "Chart"),
     ("results.tab.overview", "概览", "Overview"),
+    ("results.tab.plan", "计划", "Plan"),
+    (
+        "results.plan.empty",
+        "在编辑器中写一条查询，再点「计划」查看它会怎么执行",
+        "Write a query in the editor, then click Plan to see how it would run",
+    ),
+    (
+        "results.plan.local_only",
+        "只有在本机运行时才能查看计划",
+        "Plans are available when running on this machine",
+    ),
+    ("results.plan.estimated", "预估计划，没有运行查询", "Estimated plan, without running the query"),
+    ("results.plan.measure", "运行并测量耗时", "Run and time it"),
+    ("results.plan.measure_again", "重新测量", "Time it again"),
+    (
+        "results.plan.measure.tooltip",
+        "运行查询并查看每个算子的耗时（EXPLAIN ANALYZE）",
+        "Run the query and see what each operator cost (EXPLAIN ANALYZE)",
+    ),
     ("results.beside", "列统计", "Column stats"),
     (
         "results.beside.tooltip",
@@ -517,7 +536,6 @@ static STRINGS: &[(&str, &str, &str)] = &[
     ("results.compute.remote", "计算：{}", "Compute: {}"),
     ("results.compute.remote.tooltip", "在 {} 上运行。", "Ran on {}."),
     ("results.compute.remote.id", "执行 ID：{}", "Execution id: {}"),
-    ("results.explain.elapsed", "EXPLAIN，耗时 {}", "EXPLAIN, took {}"),
     ("results.explain.estimated", "预估 {} 行", "est. {} rows"),
     (
         "results.profile.summary",
@@ -962,14 +980,14 @@ static STRINGS: &[(&str, &str, &str)] = &[
     ("tour.run.title", "写 SQL，然后运行", "Write SQL, then run it"),
     (
         "tour.run.body",
-        "在编辑器里写 SQL，按 {} 或点「运行」。格式化、EXPLAIN 和性能分析也在这一排。",
-        "Write SQL in the editor and press {} or click Run. Format, EXPLAIN and Profile sit on the same row.",
+        "在编辑器里写 SQL，按 {} 或点「运行」。格式化也在这一排。",
+        "Write SQL in the editor and press {} or click Run. Format sits on the same row.",
     ),
     ("tour.results.title", "结果在这里", "Results land here"),
     (
         "tour.results.body",
-        "结果表格可以过滤、点表头排序、右键复制。切到「图表」画图，切到「概览」看每一列的空值、去重数和分布。",
-        "Filter the results, sort by a header, right-click to copy. Switch to Chart to plot them, or Overview for every column's nulls, distinct values and spread.",
+        "结果表格可以过滤、点表头排序、右键复制。切到「图表」画图，切到「概览」看每一列的空值、去重数和分布，切到「计划」看查询怎么执行、慢在哪里。",
+        "Filter the results, sort by a header, right-click to copy. Switch to Chart to plot them, Overview for every column's nulls, distinct values and spread, or Plan for how the query runs and where its time goes.",
     ),
     ("tour.done.title", "就这些！", "That's it!"),
     (
@@ -1058,12 +1076,6 @@ static STRINGS: &[(&str, &str, &str)] = &[
     ("workspace.stop.tooltip", "中断正在运行的查询", "Interrupt the running query"),
     ("workspace.format.tooltip", "格式化当前 SQL", "Format current SQL"),
     ("notify.format.kept", "SQL 保持原样：重新排版会改变它的含义。", "SQL left as it was: laying it out again would change what it means."),
-    ("workspace.explain.tooltip", "查看查询计划", "View query plan"),
-    (
-        "workspace.profile.tooltip",
-        "运行查询并查看每个算子的耗时（EXPLAIN ANALYZE）",
-        "Run the query and see what each operator cost (EXPLAIN ANALYZE)",
-    ),
     ("workspace.save_sql.tooltip", "保存为 .sql 文件…", "Save as .sql file…"),
     ("notify.query_saved", "已保存到 {}", "Saved to {}"),
     ("notify.query_save_failed", "无法保存 {}：{}", "Could not save {}: {}"),

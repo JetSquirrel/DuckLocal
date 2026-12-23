@@ -7,6 +7,8 @@ use gpui_kit::component::notification::Notification;
 use gpui_kit::component::{
     h_flex, ActiveTheme, Disableable, Icon, IconName, Selectable as _, Sizable, WindowExt as _,
 };
+use std::rc::Rc;
+
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 
@@ -14,13 +16,14 @@ use super::documents::{export_dashboard_html, export_notebook};
 use super::{Workspace, WorkspaceTab};
 use crate::i18n::{tr, trf};
 use crate::workspace::ui::notebook::Notebook;
+use crate::workspace::ui::results::{PlanRequest, PlanView};
 use crate::workspace::ui::{
     RunAll, RunQuery, SaveSpec, StopQuery, ToggleLivePreview, WORKSPACE_KEY_CONTEXT,
 };
 
 impl Workspace {
     /// Keep the active query tab's selection as the pointer goes down on
-    /// the toolbar, before the press moves focus to a button.
+    /// the toolbar or the results, before the press moves focus to a button.
     pub(super) fn note_toolbar_press(&mut self, cx: &App) {
         self.toolbar_press = self
             .tabs
@@ -57,74 +60,80 @@ impl Workspace {
         }
     }
 
-    fn explain_active(&mut self, _: &ClickEvent, window: &mut Window, cx: &mut Context<Self>) {
-        if self.busy() {
+    /// The active query tab's plan tab asks for the plan of the statement at
+    /// the cursor.
+    pub(super) fn plan_active(
+        &mut self,
+        request: PlanRequest,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let query = self.active_sql(super::Scope::AtCursor, cx);
+        // Both ask the window's own connection, which would describe a plan
+        // the remote target does not run.
+        let none = if !self.run_targets.current.is_local() {
+            Some(PlanView::RemoteOnly)
+        } else if query.is_none() {
+            Some(PlanView::Empty)
+        } else {
+            None
+        };
+        if let Some(why) = none {
+            if let Some(tab) = self.active_tab().and_then(WorkspaceTab::as_query) {
+                tab.results
+                    .update(cx, |results, cx| results.set_no_plan(why, cx));
+            }
             return;
         }
-        let Some(query) = self.active_sql(super::Scope::AtCursor, cx) else {
+        let Some(query) = query else {
             return;
         };
+        let profiling = request == PlanRequest::Profile;
+        if profiling {
+            // It runs the query, which Stop ends.
+            if self.busy() {
+                return;
+            }
+            self.profiling = true;
+            self.offer_stop_later(cx);
+        } else if query.results.read(cx).has_plan_of(&query.sql) {
+            return;
+        }
         self.live_preview.stop();
-        self.explaining = true;
         query.squiggles.clear(cx);
         query.fill.clear(cx);
-        query
+        let started = query
             .results
-            .update(cx, |results, cx| results.set_running(cx));
+            .update(cx, |results, cx| results.start_plan(&query.sql, cx));
         cx.notify();
 
         cx.spawn_in(window, async move |this, cx| {
-            let explain_sql = query.sql.clone();
-            let result = crate::storage::epoch::unblock(move || {
-                crate::compute::query::explain(&explain_sql)
-            })
-            .await;
-            this.update_in(cx, move |this, window, cx| {
-                this.explaining = false;
-                if let Err(error) = &result {
-                    Self::mark_sql_error(&query, 0..query.sql.len(), error, cx);
+            let sql = query.sql.clone();
+            // A plan is shared by reference on this thread only, so it is made
+            // into a view here and not where it was read.
+            let (plan, error) = if profiling {
+                let run = move || crate::compute::query::profile(&sql);
+                match crate::storage::epoch::unblock(run).await {
+                    Ok(profile) => (PlanView::Profiled(Rc::new(profile)), None),
+                    Err(error) => (PlanView::Failed(error.to_string()), Some(error)),
                 }
-                query.results.update(cx, |results, cx| {
-                    results.set_explain(result, window, cx);
-                });
-                cx.notify();
-            })
-            .ok();
-        })
-        .detach();
-    }
-
-    fn profile_active(&mut self, _: &ClickEvent, window: &mut Window, cx: &mut Context<Self>) {
-        if self.busy() {
-            return;
-        }
-        let Some(query) = self.active_sql(super::Scope::AtCursor, cx) else {
-            return;
-        };
-        self.live_preview.stop();
-        self.profiling = true;
-        self.offer_stop_later(cx);
-        query.squiggles.clear(cx);
-        query.fill.clear(cx);
-        query
-            .results
-            .update(cx, |results, cx| results.set_running(cx));
-        cx.notify();
-
-        cx.spawn_in(window, async move |this, cx| {
-            let profile_sql = query.sql.clone();
-            let result = crate::storage::epoch::unblock(move || {
-                crate::compute::query::profile(&profile_sql)
-            })
-            .await;
-            this.update_in(cx, move |this, window, cx| {
-                this.profiling = false;
-                if let Err(error) = &result {
-                    Self::mark_sql_error(&query, 0..query.sql.len(), error, cx);
+            } else {
+                let read = move || crate::compute::query::explain(&sql);
+                match crate::storage::epoch::unblock(read).await {
+                    Ok(explained) => (PlanView::Explained(Rc::new(explained)), None),
+                    Err(error) => (PlanView::Failed(error.to_string()), Some(error)),
                 }
-                query.results.update(cx, |results, cx| {
-                    results.set_profile(result, window, cx);
-                });
+            };
+            this.update_in(cx, move |this, _, cx| {
+                if profiling {
+                    this.profiling = false;
+                }
+                let shown = query
+                    .results
+                    .update(cx, |results, cx| results.set_plan(started, plan, cx));
+                if let Some(error) = error.filter(|_| shown) {
+                    Self::mark_sql_error(&query, 0..query.sql.len(), &error, cx);
+                }
                 cx.notify();
             })
             .ok();
@@ -469,7 +478,7 @@ impl Workspace {
                     .small()
                     .icon(AssetIcon::Eye)
                     .selected(self.live_preview.is_on())
-                    // It reads on the window's connection, as Explain does.
+                    // It reads on the window's connection, as the plan tab does.
                     .disabled(!self.run_targets.current.is_local())
                     .map(|button| {
                         if self.run_targets.current.is_local() {
@@ -493,37 +502,6 @@ impl Workspace {
                     .icon(AssetIcon::WandSparkles)
                     .tooltip(tr("workspace.format.tooltip"))
                     .on_click(cx.listener(Self::format_active)),
-            )
-            .child(
-                Button::new("explain-sql")
-                    .ghost()
-                    .small()
-                    .icon(AssetIcon::ListTree)
-                    .loading(self.explaining)
-                    // Explain and Profile ask the window's own connection,
-                    // which would describe a plan the remote target does not
-                    // run.
-                    .disabled(!self.run_targets.current.is_local())
-                    .tooltip(if self.run_targets.current.is_local() {
-                        tr("workspace.explain.tooltip")
-                    } else {
-                        tr("workspace.target.local_only")
-                    })
-                    .on_click(cx.listener(Self::explain_active)),
-            )
-            .child(
-                Button::new("profile-sql")
-                    .ghost()
-                    .small()
-                    .icon(AssetIcon::Gauge)
-                    .loading(self.profiling)
-                    .disabled(!self.run_targets.current.is_local())
-                    .tooltip(if self.run_targets.current.is_local() {
-                        tr("workspace.profile.tooltip")
-                    } else {
-                        tr("workspace.target.local_only")
-                    })
-                    .on_click(cx.listener(Self::profile_active)),
             )
             .child(
                 Button::new("save-sql")

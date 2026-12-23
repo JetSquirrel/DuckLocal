@@ -39,7 +39,7 @@ pub struct QueryTab {
     /// rows under tab B's editor — and exported them with A's SQL.
     pub results: Entity<ResultsPanel>,
     /// Editor events (persistence, ⌘↵); dropped with the tab.
-    pub(super) _subscription: Subscription,
+    pub(super) _subscriptions: [Subscription; 2],
 }
 
 /// A `.dash` spec, open as a tab.
@@ -454,14 +454,18 @@ impl Workspace {
                 this.run_at_cursor(window, cx);
             }
         });
+        let results = cx.new(|cx| ResultsPanel::new(window, cx).keeping_runs().offering_plan());
+        let plans = cx.subscribe_in(&results, window, |this, _, request, window, cx| {
+            this.plan_active(*request, window, cx)
+        });
         QueryTab {
             id,
             title: trf("workspace.tab.default_title", &[&id.to_string()]).into(),
             editor,
             error_squiggles,
             error_fill,
-            results: cx.new(|cx| ResultsPanel::new(window, cx).keeping_runs()),
-            _subscription: subscription,
+            results,
+            _subscriptions: [subscription, plans],
         }
     }
 

@@ -69,7 +69,7 @@ ducklocal examples/orders_dashboard/dashboard.dash
 - Multiple tabs; `Cmd+Enter` / `Ctrl+Enter` runs the statement the cursor is in, and adding `Shift` runs them all
 - Live preview, off until you turn it on (the eye button): the first rows show as you type, only for queries that read data on this machine
 - Errors underline the spot DuckDB points at, with a tip for common slips such as a string written in double quotes
-- `EXPLAIN` draws the query plan as a tree, and a profiler (`EXPLAIN ANALYZE`) that shows where time goes
+- A Plan tab beside the results draws the query plan (`EXPLAIN`) as a tree, and can run the query to show where time goes (`EXPLAIN ANALYZE`)
 - Notebooks: a `.sql` file of SQL, Markdown, plot and dash cells (`-- %%` markers): each SQL cell with its own results, plot cells that chart them, and dash cells that hold a whole `.dash` dashboard with click-to-filter. Jupyter's keys work too: Esc, then <kbd>A</kbd> or <kbd>B</kbd> adds a cell
 - Export a notebook as HTML, a report without the SQL, a Jupyter notebook or Markdown. A saved one reopens with its last results, and says whether they still hold
 - Edit or rerun a cell and the results below that read its table are marked out of date; one button runs just those
