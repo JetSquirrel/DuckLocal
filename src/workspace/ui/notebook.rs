@@ -1508,7 +1508,7 @@ impl Notebook {
                         None => Output::Nothing,
                         Some(view) => match &view.shown {
                             PlotShown::Plot(plot) => {
-                                Output::Plot(plot, view.from.1.and_then(&rows_of))
+                                Output::Plot(plot, view.from.1.and_then(rows_of))
                             }
                             PlotShown::Waiting(why) => Output::Note(why.to_string()),
                             PlotShown::Invalid(errors) => Output::Note(errors.join("\n")),
