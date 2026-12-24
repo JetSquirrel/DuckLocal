@@ -162,6 +162,8 @@ pub struct Sidebar {
     extensions: ExtensionList,
     /// The extensions loaded on every new connection, read with the list.
     extensions_at_launch: std::collections::BTreeSet<String>,
+    /// Whether unsigned extensions are allowed, read with the list.
+    unsigned_extensions: bool,
     /// The extension an install, load or update is running for; every
     /// extension button waits while one is.
     extension_busy: Option<String>,
@@ -295,6 +297,7 @@ impl Sidebar {
             search,
             extensions: ExtensionList::NotLoaded,
             extensions_at_launch: Default::default(),
+            unsigned_extensions: false,
             extension_busy: None,
             community_name,
             metrics,

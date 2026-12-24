@@ -532,6 +532,9 @@ impl Workspace {
                     let range = executed.script.steps[ix].piece.range.clone();
                     Self::mark_sql_error(&query, range, error, cx);
                 }
+                crate::workspace::ui::unsigned_extensions::ask_if_refused(
+                    &state, &executed, window, cx,
+                );
                 let execution = executed.script.execution.clone();
                 let steps = executed.publish(&state, &sql, cx);
                 let placement = crate::workspace::ui::run::placement(&state, &sql, cx);
@@ -1196,6 +1199,99 @@ mod tests {
                 assert_eq!(editor.read(cx).value().as_ref() as &str, text);
             });
         }
+    }
+
+    /// A `LOAD` refused for want of a signature asks; Cancel leaves it refused,
+    /// and allowing gets the same `LOAD` past the signature.
+    #[gpui_kit::test]
+    fn an_unsigned_extension_is_asked_about(cx: &mut gpui_kit::TestAppContext) {
+        use crate::compute::extensions::{refused_as_unsigned, unsigned_allowed};
+        use gpui_kit::component::{Theme, ThemeMode, WindowExt as _};
+        use gpui_kit::test::TestWindowExt as _;
+        use gpui_kit::{AppContext, TestAppContext, WindowOptions};
+
+        cx.executor().allow_parking();
+        let _guard = crate::compute::db::connection_guard();
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::workspace::ui::init(cx);
+            Theme::change(ThemeMode::Light, None, cx);
+        });
+        crate::storage::history::with_test_history(|| {
+            crate::compute::db::open_memory().unwrap();
+            let (window, workspace) = cx
+                .update(|cx| {
+                    gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+                        let state = cx.new(crate::workspace::state::AppState::new);
+                        cx.new(|cx| super::Workspace::new(state, window, cx))
+                    })
+                })
+                .opened(cx)
+                .expect("open test window");
+            // Run the active tab and say what it failed with, and whether a
+            // dialog is up.
+            let run = |cx: &mut TestAppContext| {
+                cx.update_window(window, |_, window, cx| {
+                    workspace.update(cx, |workspace, cx| workspace.run_active(window, cx));
+                })
+                .unwrap();
+                for _ in 0..500 {
+                    cx.run_until_parked();
+                    if cx.update(|cx| !workspace.read(cx).busy()) {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                cx.update_window(window, |_, window, cx| {
+                    window.render_frame(cx);
+                    let workspace = workspace.read(cx);
+                    let tab = workspace.tabs[workspace.active].as_query().unwrap();
+                    let error = tab.results.read(cx).summary()["error"].clone();
+                    (
+                        error.as_str().unwrap_or_default().to_string(),
+                        window.has_active_dialog(cx),
+                    )
+                })
+                .unwrap()
+            };
+            let click = |cx: &mut TestAppContext, id: &'static str| {
+                cx.update_window(window, |_, window, cx| {
+                    window.click(id, cx);
+                    window.render_frame(cx);
+                })
+                .unwrap();
+                cx.run_until_parked();
+            };
+            let path = crate::compute::extensions::tests::unsigned_file("asked");
+            cx.update_window(window, |_, window, cx| {
+                workspace.update(cx, |workspace, cx| {
+                    workspace.open_query_tab(format!("LOAD '{path}'"), None, window, cx);
+                });
+            })
+            .unwrap();
+
+            let (error, asked) = run(cx);
+            assert!(refused_as_unsigned(&error) && asked, "{error}");
+            click(cx, "unsigned-extensions-cancel");
+            assert!(!unsigned_allowed());
+
+            let (error, asked) = run(cx);
+            assert!(refused_as_unsigned(&error) && asked, "{error}");
+            click(cx, "unsigned-extensions-allow");
+            for _ in 0..500 {
+                cx.run_until_parked();
+                if unsigned_allowed() && crate::compute::db::is_connected() {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            assert!(unsigned_allowed());
+
+            // The file is no extension, which DuckDB now gets to find out.
+            let (error, asked) = run(cx);
+            assert!(!error.is_empty() && !refused_as_unsigned(&error), "{error}");
+            assert!(!asked);
+        });
     }
 
     /// The plan tab plans the statement at the cursor without running it, runs

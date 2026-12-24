@@ -1292,6 +1292,7 @@ impl Notebook {
                 cx,
             );
         }
+        crate::workspace::ui::unsigned_extensions::ask_if_refused(state, &executed, window, cx);
         let execution = executed.script.execution.clone();
         let steps = executed.publish(state, &sql, cx);
         // The cell may have been deleted while it ran: the history and the

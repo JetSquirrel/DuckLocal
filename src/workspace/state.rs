@@ -542,6 +542,8 @@ pub enum OpenRequest {
     DialogPath(String),
     /// A new in-memory database.
     Memory,
+    /// The database that is open, again, with unsigned extensions allowed.
+    AllowUnsigned,
 }
 
 /// Blocking: carry out `request`. Unless `discard_unsaved`, a request that
@@ -560,6 +562,7 @@ pub fn open(request: &OpenRequest, discard_unsaved: bool) -> anyhow::Result<Open
             discard_unsaved,
         ),
         OpenRequest::Memory => open_memory_database(discard_unsaved),
+        OpenRequest::AllowUnsigned => reopen_allowing_unsigned(discard_unsaved),
     }
 }
 
@@ -630,6 +633,26 @@ pub fn open_memory_database(discard_unsaved: bool) -> anyhow::Result<OpenOutcome
     keep_unsaved_work(discard_unsaved)?;
     let _ = crate::storage::history::set_setting(LAST_DATABASE, "");
     open_sources(crate::storage::sources::resolve(&[]), true, true)
+}
+
+/// Blocking: allow unsigned extensions and open the current database again,
+/// which is when DuckDB takes the setting. Refused over unsaved work before
+/// anything changes, so someone who then stays has not allowed them.
+fn reopen_allowing_unsigned(discard_unsaved: bool) -> anyhow::Result<OpenOutcome> {
+    keep_unsaved_work(discard_unsaved)?;
+    let database = crate::compute::db::open_file_path()?;
+    crate::compute::extensions::allow_unsigned()?;
+    // Closed first: opening a file that is already open joins the instance
+    // that has it, and its settings with it.
+    crate::compute::db::close()?;
+    open_sources(
+        crate::storage::sources::Sources {
+            database,
+            ..Default::default()
+        },
+        true,
+        true,
+    )
 }
 
 /// The remembered database file, whether or not it is still there. Empty is
@@ -1317,6 +1340,57 @@ mod tests {
             assert!(relaunch.attach.report.problems.is_empty());
             crate::compute::db::close().unwrap();
             std::fs::remove_dir_all(&dir).ok();
+        });
+    }
+
+    /// Allowing unsigned extensions opens the current database again, since
+    /// DuckDB takes the setting only then; unsaved work holds that back, and
+    /// staying leaves them refused.
+    #[test]
+    fn allowing_unsigned_extensions_reopens_the_database() {
+        use crate::compute::extensions::{refuse_unsigned, unsigned_allowed};
+        let _guard = crate::compute::db::connection_guard();
+        let allowed = || -> bool {
+            crate::compute::db::with_connection(|conn| {
+                Ok(conn.query_row(
+                    "SELECT current_setting('allow_unsigned_extensions')",
+                    [],
+                    |r| r.get(0),
+                )?)
+            })
+            .unwrap()
+        };
+        crate::storage::history::with_test_history(|| {
+            crate::compute::db::open_memory().unwrap();
+            assert!(!allowed());
+            crate::compute::db::execute("CREATE TABLE mine AS SELECT 1 AS n").unwrap();
+            let held = open(&OpenRequest::AllowUnsigned, false).err().unwrap();
+            assert_eq!(held.downcast_ref::<UnsavedWork>().unwrap().count, 1);
+            assert!(!unsigned_allowed() && !allowed());
+            crate::compute::db::execute("FROM mine").unwrap();
+
+            // A file stays the one that is open, with what is in it.
+            let path = scratch_database();
+            crate::compute::db::open_file(&path).unwrap();
+            let OpenOutcome::Connected(connected) =
+                open(&OpenRequest::AllowUnsigned, false).unwrap()
+            else {
+                panic!("the database is opened again");
+            };
+            assert!(connected.database_error.is_none());
+            assert!(matches!(connected.target, DatabaseTarget::File(_)));
+            assert!(unsigned_allowed() && allowed());
+            crate::compute::db::execute("FROM seeded").unwrap();
+
+            // Every database opened later has it too, and turning it off
+            // needs none opened again.
+            crate::compute::db::open_memory().unwrap();
+            assert!(allowed());
+            refuse_unsigned().unwrap();
+            assert!(!unsigned_allowed() && !allowed());
+            crate::compute::db::open_memory().unwrap();
+            assert!(!allowed());
+            crate::compute::db::close().unwrap();
         });
     }
 
