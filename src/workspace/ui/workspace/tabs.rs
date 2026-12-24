@@ -451,6 +451,10 @@ impl Workspace {
                 }
             ) {
                 crate::workspace::ui::run::remove_enter_newline(editor, window, cx);
+                // A key press reads the editor as it is now. A selection kept
+                // at an earlier press on the toolbar or the results would run
+                // the statement that was selected then.
+                this.toolbar_press = None;
                 this.run_at_cursor(window, cx);
             }
         });
