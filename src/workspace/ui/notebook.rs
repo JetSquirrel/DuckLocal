@@ -1292,6 +1292,7 @@ impl Notebook {
                 cx,
             );
         }
+        crate::workspace::ui::unsigned_extensions::ask_if_refused(state, &executed, window, cx);
         let execution = executed.script.execution.clone();
         let steps = executed.publish(state, &sql, cx);
         // The cell may have been deleted while it ran: the history and the
@@ -1507,7 +1508,7 @@ impl Notebook {
                         None => Output::Nothing,
                         Some(view) => match &view.shown {
                             PlotShown::Plot(plot) => {
-                                Output::Plot(plot, view.from.1.and_then(&rows_of))
+                                Output::Plot(plot, view.from.1.and_then(rows_of))
                             }
                             PlotShown::Waiting(why) => Output::Note(why.to_string()),
                             PlotShown::Invalid(errors) => Output::Note(errors.join("\n")),

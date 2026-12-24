@@ -358,6 +358,42 @@ pub fn set_at_launch(name: &str, on: bool) -> Result<()> {
 /// DuckDB cannot unload it.
 static SEEN: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
 
+/// The app setting that lets the window load extensions DuckDB has not
+/// signed: `on` once the person has said so.
+const UNSIGNED_SETTING: &str = "unsigned_extensions";
+
+/// Whether the window's connections open with unsigned extensions allowed.
+pub fn unsigned_allowed() -> bool {
+    crate::storage::settings::get(UNSIGNED_SETTING)
+        .ok()
+        .flatten()
+        .is_some_and(|value| value == "on")
+}
+
+/// Allow unsigned extensions on every connection the window opens from here
+/// on. DuckDB takes this only as a database opens, so the one that is open
+/// has to be opened again: see `workspace::state::OpenRequest`.
+pub fn allow_unsigned() -> Result<()> {
+    crate::storage::settings::set(UNSIGNED_SETTING, "on")
+}
+
+/// Stop allowing unsigned extensions, on the open connection too: DuckDB
+/// turns this off, unlike on, while a database runs. One already loaded stays
+/// until the database is closed.
+pub fn refuse_unsigned() -> Result<()> {
+    crate::storage::settings::set(UNSIGNED_SETTING, "off")?;
+    crate::compute::db::with_connection(|conn| {
+        Ok(conn.execute_batch("SET allow_unsigned_extensions = false")?)
+    })
+}
+
+/// Whether DuckDB failed a `LOAD` or an `INSTALL` for want of a signature it
+/// accepts. It says so in words only, and in different ones for each.
+pub fn refused_as_unsigned(error: &str) -> bool {
+    error.contains("unsigned extensions are disabled by configuration")
+        || error.contains("doesn't have a valid signature")
+}
+
 fn loaded_by_hand_of(conn: &Connection) -> Result<BTreeSet<String>> {
     Ok(engine_list_of(conn)?
         .into_iter()
@@ -412,7 +448,7 @@ pub fn may_load(sql: &str) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     /// An in-memory connection with an empty extension directory of its own:
@@ -604,6 +640,51 @@ mod tests {
             remember_loaded_of(&conn).unwrap();
             assert!(at_launch().is_empty());
         });
+    }
+
+    /// An extension file as DuckDB's loader first sees one: made for this
+    /// DuckDB and platform by the 256 bytes that say so, then 256 of a
+    /// signature that is not one. There is no code in it, so past the
+    /// signature it fails to load.
+    pub(crate) fn unsigned_file(name: &str) -> String {
+        let platform: String = mem()
+            .query_row("SELECT platform FROM pragma_platform()", [], |r| r.get(0))
+            .unwrap();
+        let version = crate::storage::duckdb_file::library_version();
+        let mut file = vec![0u8; 4096];
+        // Fields of 32 bytes, NUL-padded, written last to first.
+        for field in ["", "", "", "CPP", "v0", version, &platform, "4"] {
+            let mut bytes = field.as_bytes().to_vec();
+            bytes.resize(32, 0);
+            file.extend(bytes);
+        }
+        file.extend([0u8; 256]);
+        let dir = std::env::temp_dir().join(format!("ducklocal_unsigned_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(format!("{name}.duckdb_extension"));
+        std::fs::write(&path, file).unwrap();
+        path.to_string_lossy().replace('\\', "/")
+    }
+
+    #[test]
+    fn a_missing_signature_is_told_from_other_failures() {
+        let path = unsigned_file("told");
+        let conn = mem();
+        for sql in [format!("LOAD '{path}'"), format!("INSTALL '{path}'")] {
+            let refused = conn.execute_batch(&sql).unwrap_err().to_string();
+            assert!(refused_as_unsigned(&refused), "{sql}: {refused}");
+        }
+        for sql in ["LOAD ducklocal_no_such_extension", "LOAD '/no/such.file'"] {
+            let failed = conn.execute_batch(sql).unwrap_err().to_string();
+            assert!(!refused_as_unsigned(&failed), "{sql}: {failed}");
+        }
+        // Allowed, the same file fails for what is in it.
+        let config = crate::storage::duckdb_file::config()
+            .and_then(|config| config.with("allow_unsigned_extensions", "true"))
+            .unwrap();
+        let conn = Connection::open_in_memory_with_flags(config).unwrap();
+        let failed = conn.execute_batch(&format!("LOAD '{path}'")).unwrap_err();
+        assert!(!refused_as_unsigned(&failed.to_string()), "{failed}");
     }
 
     #[test]
