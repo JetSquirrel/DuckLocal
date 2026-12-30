@@ -33,7 +33,7 @@ const CARRIED: [&str; 10] = [
 ];
 
 /// The rest of the app-wide keys.
-const OWN: [&str; 2] = ["workspace", "workspaces"];
+const OWN: [&str; 3] = ["unsigned_extensions", "workspace", "workspaces"];
 
 fn is_key(key: &str) -> bool {
     CARRIED.contains(&key) || OWN.contains(&key)

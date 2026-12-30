@@ -240,6 +240,46 @@ static STRINGS: &[(&str, &str, &str)] = &[
         "每次打开数据库时都加载这个扩展。加载过一次的扩展会自动勾选。",
         "Load this extension each time DuckLocal opens a database. Loading it once ticks this for you.",
     ),
+    (
+        "sidebar.extensions.unsigned",
+        "允许未签名扩展",
+        "Allow unsigned extensions",
+    ),
+    (
+        "sidebar.extensions.unsigned.tooltip",
+        "允许加载 DuckDB 没有签名的扩展，例如自己编译的扩展。打开前会先询问。",
+        "Load extensions DuckDB has not signed, such as ones you built yourself. Asks before turning on.",
+    ),
+    (
+        "sidebar.extensions.unsigned.off_failed",
+        "未能关闭“允许未签名扩展”：{}",
+        "Could not turn off unsigned extensions: {}",
+    ),
+    (
+        "dialog.unsigned_extensions.title",
+        "允许未签名扩展？",
+        "Allow unsigned extensions?",
+    ),
+    (
+        "dialog.unsigned_extensions.risk",
+        "未签名扩展没有经过 DuckDB 验证，无法确认它的来源，也无法确认它是否被改动过。扩展以你的权限运行，可以读取、修改和发送你能访问的任何文件。请只加载你自己编译的或信任的扩展。",
+        "DuckDB cannot tell where an unsigned extension came from or whether it was changed. An extension runs with your permissions: it can read, change and send any file you can. Load only ones you built or trust.",
+    ),
+    (
+        "dialog.unsigned_extensions.reopens",
+        "当前数据库会重新打开，临时表、S3 凭证和用 SET 修改的设置会丢失。此选项会一直生效，直到你在“扩展”页取消勾选。",
+        "The current database is opened again, which drops temporary tables, S3 credentials and anything changed with SET. This stays on until you untick it on the Extensions page.",
+    ),
+    (
+        "dialog.unsigned_extensions.allow",
+        "允许并重新打开",
+        "Allow and reopen",
+    ),
+    (
+        "notify.extensions.unsigned_allowed",
+        "已允许未签名扩展，请重新加载扩展。",
+        "Unsigned extensions are allowed. Load the extension again.",
+    ),
     ("sidebar.refresh_schema", "刷新 Schema", "Refresh schema"),
     ("sidebar.collapse", "收起侧栏", "Hide sidebar"),
     ("sidebar.expand", "展开侧栏", "Show sidebar"),
@@ -506,6 +546,21 @@ static STRINGS: &[(&str, &str, &str)] = &[
         "results.failed.double_quote_hint",
         "提示：DuckDB 里双引号表示列名或表名，字符串要用单引号，例如 {}。",
         "Tip: in DuckDB, double quotes name a column or table; strings take single quotes, as in {}.",
+    ),
+    (
+        "results.failed.unsigned_setting_hint",
+        "提示：DuckDB 只在打开数据库时读取这个设置，SET 改不了它。请在侧栏“扩展”页勾选“允许未签名扩展”。",
+        "Tip: DuckDB reads this setting only as a database opens, so SET cannot change it. Tick “Allow unsigned extensions” on the sidebar's Extensions page instead.",
+    ),
+    (
+        "results.failed.turned_off_setting_hint",
+        "提示：{} 关掉之后，数据库打开期间 DuckDB 不会再把它打开。先保存内存数据库里要留的表，再重启 DuckLocal，它就回到默认值。",
+        "Tip: once {} is off, DuckDB will not turn it back on while the database is open. Save any tables you want to keep from the in-memory database, then restart DuckLocal to get the default back.",
+    ),
+    (
+        "results.failed.open_time_setting_hint",
+        "提示：DuckDB 只在打开数据库时读取 {}，SET 改不了它，DuckLocal 目前也没有对应的选项。",
+        "Tip: DuckDB reads {} only as a database opens, so SET cannot change it, and DuckLocal has no option for it yet.",
     ),
     ("workspace.target.local", "本机 DuckDB", "This machine (DuckDB)"),
     ("workspace.target.tooltip", "查询在哪里运行", "Where the query runs"),

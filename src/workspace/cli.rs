@@ -239,6 +239,16 @@ pub(crate) fn hint_for(kind: &str, message: &str) -> Option<&'static str> {
                  region and bucket in DuckLocal. Never put a key in SQL or on the command line",
             );
         }
+        // Each call opens its own database with DuckDB's defaults, so there
+        // is nothing a SET could restore, and no flag passes these at open.
+        if has("while database is running") {
+            return Some(
+                "DuckDB reads this setting only as a database opens, and no flag here passes \
+                 it: leave the SET out. Each call starts from DuckDB's defaults; to load an \
+                 unsigned extension, the person allows it on the Extensions page of the \
+                 DuckLocal window and the SQL runs there",
+            );
+        }
         if has("Could not convert") || has("Conversion Error") {
             return Some(
                 "TRY_CAST(expr AS type) turns values that do not convert into NULL; \
@@ -1199,6 +1209,10 @@ mod tests {
         );
         let arrow = "Binder Error: Deprecated lambda arrow (->) detected. Please transition to the new lambda syntax, i.e.., lambda x, i: x + i, before DuckDB's next release.";
         assert!(hint_for("sql", arrow).unwrap().contains("lambda x: x * 2"));
+        let at_open = "Invalid Input Error: Cannot change allow_unsigned_extensions setting while database is running";
+        assert!(hint_for("sql", at_open)
+            .unwrap()
+            .contains("leave the SET out"));
         let two = "Expected exactly one SQL statement; found 2";
         assert!(hint_for("argument", two).unwrap().contains("WITH"));
         // A kind the hint is not about gets none.

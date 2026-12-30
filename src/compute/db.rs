@@ -49,6 +49,19 @@ impl DatabaseTarget {
     }
 }
 
+/// How the window's connection opens: as every connection does, and with
+/// unsigned extensions when the person allowed them. Only here, since only
+/// the window asks: the CLI, the history store and the parser's connections
+/// never load one.
+fn config() -> duckdb::Result<duckdb::Config> {
+    let config = crate::storage::duckdb_file::config()?;
+    if crate::compute::extensions::unsigned_allowed() {
+        config.with("allow_unsigned_extensions", "true")
+    } else {
+        Ok(config)
+    }
+}
+
 /// Open a file-backed database, replacing any current connection.
 /// Parent directories are created when missing.
 pub fn open_file(path: &str) -> Result<()> {
@@ -81,10 +94,7 @@ pub fn open_file(path: &str) -> Result<()> {
 /// on, and a read-write attachment could be checkpointed by both.
 fn open_without_a_second_instance(current: Option<&Connection>, path: &str) -> Result<Connection> {
     let Some(conn) = current else {
-        return Ok(Connection::open_with_flags(
-            path,
-            crate::storage::duckdb_file::config()?,
-        )?);
+        return Ok(Connection::open_with_flags(path, config()?)?);
     };
     let canonical = crate::storage::sources::canonical_file_path(path).ok();
     let databases = {
@@ -111,7 +121,7 @@ fn open_without_a_second_instance(current: Option<&Connection>, path: &str) -> R
             let attachment = &databases[ix];
             let current: String = conn.query_row("SELECT current_database()", [], |r| r.get(0))?;
             detach_database_of(conn, &attachment.alias)?;
-            match Connection::open_with_flags(path, crate::storage::duckdb_file::config()?) {
+            match Connection::open_with_flags(path, config()?) {
                 Ok(opened) => Ok(opened),
                 Err(error) => {
                     // A failed switch must not leave the old workspace with
@@ -122,18 +132,13 @@ fn open_without_a_second_instance(current: Option<&Connection>, path: &str) -> R
                 }
             }
         }
-        None => Ok(Connection::open_with_flags(
-            path,
-            crate::storage::duckdb_file::config()?,
-        )?),
+        None => Ok(Connection::open_with_flags(path, config()?)?),
     }
 }
 
 /// Open an in-memory database, replacing any current connection.
 pub fn open_memory() -> Result<()> {
-    replace(Some(Connection::open_in_memory_with_flags(
-        crate::storage::duckdb_file::config()?,
-    )?))
+    replace(Some(Connection::open_in_memory_with_flags(config()?)?))
 }
 
 pub fn close() -> Result<()> {
@@ -172,6 +177,11 @@ pub(crate) fn open_database_of(conn: &Connection) -> Result<(String, Option<Stri
         |r| Ok((r.get(0)?, r.get(1)?)),
     )?;
     Ok((name, file.filter(|file| !file.is_empty())))
+}
+
+/// The file of the window's database; `None` in memory.
+pub fn open_file_path() -> Result<Option<String>> {
+    with_connection(|conn| Ok(open_database_of(conn)?.1))
 }
 
 /// How many tables and views end with this connection: the ones made in the

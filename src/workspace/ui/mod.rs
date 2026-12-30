@@ -38,6 +38,7 @@ pub mod theme;
 pub mod tiles;
 pub mod title_bar;
 pub mod tour;
+pub mod unsigned_extensions;
 pub mod update;
 pub mod workspace;
 pub mod workspaces;
@@ -462,7 +463,12 @@ pub(crate) fn run_open_request(
             cx.update(move |window, cx| {
                 state.update(cx, |state, cx| state.end_open(cx));
                 match result {
-                    Ok(outcome) => apply_open_outcome(state, outcome, window, cx),
+                    Ok(outcome) => {
+                        apply_open_outcome(state, outcome, window, cx);
+                        if matches!(request, OpenRequest::AllowUnsigned) {
+                            window.push_notification(tr("notify.extensions.unsigned_allowed"), cx);
+                        }
+                    }
                     Err(e) => {
                         // Whoever sent the request (an agent's `ducklocal
                         // open`, say) reads it as not done, which it is not.

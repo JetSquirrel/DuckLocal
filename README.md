@@ -125,7 +125,7 @@ ducklocal examples/orders_dashboard/dashboard.dash
 
 ### 🧩 Databases and extensions
 - Attach other DuckDB or SQLite databases next to the ones you have open
-- Install, load and update extensions from the sidebar's Extensions page, including community ones such as `mssql` (SQL Server). An extension you load is loaded again each time DuckLocal opens a database
+- Install, load and update extensions from the sidebar's Extensions page, including community ones such as `mssql` (SQL Server). An extension you load is loaded again each time DuckLocal opens a database. Unsigned ones, such as those you build yourself, load once you allow them
 - S3 support through httpfs (credentials last only for the session)
 - Amazon Athena (experimental): connect a workgroup and run a query tab there. AWS bills the run
 - When a database file won't open, DuckDB explains why: the file needs a newer version, uses an old format, or is SQLite

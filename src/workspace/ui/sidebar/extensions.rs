@@ -44,15 +44,17 @@ impl Sidebar {
         }
         cx.notify();
         cx.spawn(async move |this, cx| {
-            let (result, at_launch) = crate::storage::epoch::unblock(|| {
+            let (result, at_launch, unsigned) = crate::storage::epoch::unblock(|| {
                 (
                     crate::compute::extensions::list(),
                     crate::compute::extensions::at_launch(),
+                    crate::compute::extensions::unsigned_allowed(),
                 )
             })
             .await;
             this.update(cx, |this, cx| {
                 this.extensions_at_launch = at_launch;
+                this.unsigned_extensions = unsigned;
                 this.extensions = match result {
                     Ok(list) => ExtensionList::Loaded(Rc::new(list)),
                     Err(e) => ExtensionList::Failed(e.to_string()),
@@ -117,13 +119,17 @@ impl Sidebar {
                 }
                 match result {
                     Ok(()) => window.push_notification(trf(key, &[&name]), cx),
-                    Err(e) => window.push_notification(
-                        Notification::error(trf(
-                            "sidebar.extensions.failed",
-                            &[&name, &e.to_string()],
-                        )),
-                        cx,
-                    ),
+                    Err(e) => {
+                        let error = e.to_string();
+                        window.push_notification(
+                            Notification::error(trf("sidebar.extensions.failed", &[&name, &error])),
+                            cx,
+                        );
+                        if crate::compute::extensions::refused_as_unsigned(&error) {
+                            let state = this.state.clone();
+                            crate::workspace::ui::unsigned_extensions::ask(state, window, cx);
+                        }
+                    }
                 }
                 // A loaded extension can bring tables and functions with it.
                 if action != ExtensionAction::Install {
@@ -151,6 +157,34 @@ impl Sidebar {
             })
             .await;
             this.update(cx, |this, cx| this.reload_extensions(cx)).ok();
+        })
+        .detach();
+    }
+
+    /// Tick or untick Allow unsigned extensions. Ticking only asks: the box
+    /// follows the setting, which the answer changes.
+    fn toggle_unsigned(&mut self, on: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if on {
+            let state = self.state.clone();
+            crate::workspace::ui::unsigned_extensions::ask(state, window, cx);
+            return;
+        }
+        cx.spawn_in(window, async move |this, cx| {
+            let result =
+                crate::storage::epoch::unblock(crate::compute::extensions::refuse_unsigned).await;
+            this.update_in(cx, |this, window, cx| {
+                if let Err(e) = result {
+                    window.push_notification(
+                        Notification::error(trf(
+                            "sidebar.extensions.unsigned.off_failed",
+                            &[&e.to_string()],
+                        )),
+                        cx,
+                    );
+                }
+                this.reload_extensions(cx);
+            })
+            .ok();
         })
         .detach();
     }
@@ -203,6 +237,23 @@ impl Sidebar {
                             .disabled(typed_busy)
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.install_typed_extension(window, cx)
+                            })),
+                    ),
+            )
+            .child(
+                div()
+                    .px_3()
+                    .py_2()
+                    .border_b_1()
+                    .border_color(cx.theme().border)
+                    .child(
+                        Checkbox::new("extensions-allow-unsigned")
+                            .xsmall()
+                            .label(tr("sidebar.extensions.unsigned"))
+                            .tooltip(tr("sidebar.extensions.unsigned.tooltip"))
+                            .checked(self.unsigned_extensions)
+                            .on_click(cx.listener(|this, on: &bool, window, cx| {
+                                this.toggle_unsigned(*on, window, cx)
                             })),
                     ),
             )

@@ -665,6 +665,22 @@ pub(crate) fn double_quoted_string(message: &str) -> Option<String> {
         .then(|| column.to_string())
 }
 
+/// The setting a failed `SET` named, when DuckDB refused it because the
+/// database is already open: `allow_unsigned_extensions`, `access_mode` and a
+/// few more are read only as a database opens, and `enable_external_access`
+/// or `allow_community_extensions`, once off, stay off until it closes. Read
+/// from the error alone.
+pub(crate) fn open_time_setting(message: &str) -> Option<&str> {
+    let (before, _) = message.split_once(" while database is running")?;
+    if before.ends_with("Cannot enable external access") {
+        return Some("enable_external_access");
+    }
+    let (_, name) = before.strip_suffix(" setting")?.rsplit_once(' ')?;
+    before
+        .ends_with(&format!("Cannot change {name} setting"))
+        .then_some(name)
+}
+
 /// The date part a failed query left unquoted, as SQL Server's dialect
 /// writes it: `date_trunc(month, d)` makes DuckDB look for a column named
 /// `month`. Read from the error alone, whose `LINE` context quotes the call.
@@ -771,6 +787,41 @@ mod tests {
             .unwrap()
             .to_string();
         assert_eq!(unquoted_date_part(&error), None, "{error}");
+    }
+
+    #[test]
+    fn a_setting_read_only_at_open_is_named_from_the_error() {
+        let conn = mem();
+        for (sql, setting) in [
+            (
+                "SET allow_unsigned_extensions = true",
+                "allow_unsigned_extensions",
+            ),
+            ("SET access_mode = 'read_only'", "access_mode"),
+            (
+                "SET allow_unredacted_secrets = true",
+                "allow_unredacted_secrets",
+            ),
+        ] {
+            let error = conn.execute_batch(sql).unwrap_err().to_string();
+            assert_eq!(open_time_setting(&error), Some(setting), "{error}");
+        }
+        // Off is taken at once; it is turning them back on that is refused.
+        for setting in ["allow_community_extensions", "enable_external_access"] {
+            conn.execute_batch(&format!("SET {setting} = false"))
+                .unwrap();
+            let error = conn
+                .execute_batch(&format!("SET {setting} = true"))
+                .unwrap_err()
+                .to_string();
+            assert_eq!(open_time_setting(&error), Some(setting), "{error}");
+        }
+        // A setting refused for its value is not one of these.
+        let error = mem()
+            .execute_batch("SET threads = 0")
+            .unwrap_err()
+            .to_string();
+        assert_eq!(open_time_setting(&error), None, "{error}");
     }
 
     #[test]
