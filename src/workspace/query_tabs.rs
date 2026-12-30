@@ -21,6 +21,10 @@ pub const SETTING: &str = "query_tabs";
 pub struct QueryTabState {
     pub title: String,
     pub sql: String,
+    /// The tab's line of runs in the history, which goes on after a relaunch.
+    /// Empty in a set stored before tabs had one.
+    #[serde(default)]
+    pub thread: String,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -81,6 +85,7 @@ mod tests {
                 tabs: vec![QueryTabState {
                     title: "Final".into(),
                     sql: "SELECT 2".into(),
+                    ..Default::default()
                 }],
                 active: Some(0),
             };
@@ -97,10 +102,11 @@ mod tests {
                 QueryTabState {
                     title: "Revenue".into(),
                     sql: "SELECT 1".into(),
+                    thread: "t1".into(),
                 },
                 QueryTabState {
                     title: "Query 2".into(),
-                    sql: String::new(),
+                    ..Default::default()
                 },
             ],
             active: Some(1),
@@ -113,5 +119,10 @@ mod tests {
         });
         assert_eq!(from_json(&past_the_end).active, None);
         assert_eq!(from_json("not json"), QueryTabs::default());
+
+        // As a build from before threads wrote it.
+        let older = from_json(r#"{"tabs":[{"title":"A","sql":"SELECT 1"}],"active":0}"#);
+        assert_eq!(older.tabs[0].sql, "SELECT 1");
+        assert_eq!(older.tabs[0].thread, "");
     }
 }

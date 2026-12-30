@@ -32,6 +32,7 @@ use gpui_kit::*;
 
 use self::tabs::{editor_target, EditorTarget};
 use crate::i18n::tr;
+use crate::storage::history::{HistoryEntry, Thread};
 use crate::workspace::state::{AppState, CatalogChanged, ConnectionChanged};
 use crate::workspace::ui::results::ResultsPanel;
 use crate::workspace::ui::{pick_paths, PickerTarget, RunAll, RunQuery, WORKSPACE_KEY_CONTEXT};
@@ -58,6 +59,8 @@ pub(super) struct ActiveQuery {
     pub(super) squiggles: TextDecorationCollection,
     pub(super) fill: RangeDecorationCollection,
     pub(super) results: Entity<ResultsPanel>,
+    /// The tab, as the history ties its runs together.
+    pub(super) thread: Thread,
 }
 
 /// How long a run goes before Stop is offered.
@@ -305,6 +308,38 @@ impl Workspace {
         self.focus_active_editor(window, cx);
     }
 
+    /// Go back to a run in the history: to its result, in the tab that ran
+    /// it, while that is kept, leaving the editor alone; else to its SQL, in
+    /// that tab's editor. A run of a tab since closed, of a notebook, or from
+    /// before runs were tied to a tab goes to the active editor.
+    pub fn open_history_run(
+        &mut self,
+        entry: &HistoryEntry,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let tab = entry.thread.as_ref().and_then(|thread| {
+            self.tabs.iter().enumerate().find_map(|(ix, tab)| {
+                let tab = tab.as_query().filter(|tab| tab.thread == thread.id)?;
+                Some((ix, tab.results.clone()))
+            })
+        });
+        if let Some((ix, results)) = tab {
+            if ix != self.active {
+                self.activate(ix, window, cx);
+            }
+            let shown = results.update(cx, |results, cx| {
+                results.show_history_run(entry.id, window, cx)
+            });
+            if shown {
+                self.editor_shown = true;
+                cx.notify();
+                return;
+            }
+        }
+        self.fill_active_editor(entry.sql.clone(), window, cx);
+    }
+
     /// Put `sql` in the editor, run it, and show its column overview rather
     /// than its rows.
     /// The active query tab's SQL, as its editor holds it.
@@ -437,6 +472,10 @@ impl Workspace {
             squiggles: tab.error_squiggles.clone(),
             fill: tab.error_fill.clone(),
             results: tab.results.clone(),
+            thread: Thread {
+                id: tab.thread.clone(),
+                title: tab.title.to_string(),
+            },
         })
     }
 
@@ -517,11 +556,12 @@ impl Workspace {
         cx.notify();
 
         let sql = query.sql.clone();
+        let thread = query.thread.clone();
         let state = self.state.clone();
         cx.spawn_in(window, async move |this, cx| {
             let run_sql = sql.clone();
             let executed = crate::storage::epoch::unblock(move || {
-                crate::workspace::ui::run::execute_on(&place, &run_sql)
+                crate::workspace::ui::run::execute_on(&place, &run_sql, thread)
             })
             .await;
 
@@ -533,11 +573,13 @@ impl Workspace {
                     Self::mark_sql_error(&query, range, error, cx);
                 }
                 let execution = executed.script.execution.clone();
+                let history_id = executed.history_id;
                 let steps = executed.publish(&state, &sql, cx);
                 let placement = crate::workspace::ui::run::placement(&state, &sql, cx);
                 query.results.update(cx, |results, cx| {
                     results.set_script(steps, sql.clone(), window, cx);
                     results.set_provenance(Some(execution), placement, cx);
+                    results.set_history_id(history_id);
                 });
                 cx.notify();
             })
@@ -1024,7 +1066,7 @@ mod tests {
                                 "workspace.tab.default_title",
                                 &[&n.to_string()],
                             ),
-                            sql: String::new(),
+                            ..Default::default()
                         })
                         .collect(),
                     active: Some(usize::MAX),
@@ -1448,6 +1490,128 @@ mod tests {
             })
             .unwrap();
             assert_eq!(shown(cx)["columns"][0]["name"], "answer");
+        });
+    }
+
+    /// A run in the history opens on the result its tab still holds, whatever
+    /// tab is in front, and on its SQL once that result is gone. The tab's
+    /// line goes on in the tab a relaunch puts back.
+    #[gpui_kit::test]
+    fn a_run_in_the_history_is_gone_back_to(cx: &mut gpui_kit::TestAppContext) {
+        use gpui_kit::component::{Theme, ThemeMode};
+        use gpui_kit::{AppContext, TestAppContext, WindowOptions};
+
+        cx.executor().allow_parking();
+        let _guard = crate::compute::db::connection_guard();
+        crate::compute::db::open_memory().unwrap();
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::workspace::ui::init(cx);
+            Theme::change(ThemeMode::Light, None, cx);
+        });
+        crate::storage::history::with_test_history(|| {
+            let (window, workspace) = cx
+                .update(|cx| {
+                    gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+                        let state = cx.new(crate::workspace::state::AppState::new);
+                        cx.new(|cx| super::Workspace::new(state, window, cx))
+                    })
+                })
+                .opened(cx)
+                .expect("open test window");
+            let run = |cx: &mut TestAppContext| {
+                cx.update_window(window, |_, window, cx| {
+                    workspace.update(cx, |workspace, cx| workspace.run_active(window, cx));
+                })
+                .unwrap();
+                for _ in 0..500 {
+                    cx.run_until_parked();
+                    if cx.update(|cx| !workspace.read(cx).busy()) {
+                        return;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                panic!("the run did not finish");
+            };
+            let open = |cx: &mut TestAppContext, sql: &str, title: &str| {
+                cx.update_window(window, |_, window, cx| {
+                    workspace.update(cx, |workspace, cx| {
+                        workspace.open_query_tab(sql.into(), Some(title.into()), window, cx)
+                    })
+                })
+                .unwrap()
+            };
+            // The title, SQL and first result column of the tab in front.
+            let front = |cx: &mut TestAppContext| {
+                cx.update(|cx| {
+                    let workspace = workspace.read(cx);
+                    let tab = workspace.tabs[workspace.active].as_query().unwrap();
+                    let result = tab.results.read(cx).summary();
+                    (
+                        tab.title.to_string(),
+                        tab.editor.read(cx).value().to_string(),
+                        result["columns"][0]["name"]
+                            .as_str()
+                            .unwrap_or("")
+                            .to_string(),
+                    )
+                })
+            };
+            let go_to = |cx: &mut TestAppContext, sql: &str| {
+                let entry = crate::storage::history::recent(10)
+                    .unwrap()
+                    .into_iter()
+                    .find(|entry| entry.sql == sql)
+                    .expect("the run is in the history");
+                cx.update_window(window, |_, window, cx| {
+                    workspace.update(cx, |workspace, cx| {
+                        workspace.open_history_run(&entry, window, cx)
+                    });
+                })
+                .unwrap();
+                entry
+            };
+            let is = |title: &str, sql: &str, column: &str| {
+                (title.to_string(), sql.to_string(), column.to_string())
+            };
+
+            let revenue = open(cx, "SELECT 1 AS first", "Revenue");
+            run(cx);
+            cx.update_window(window, |_, window, cx| {
+                workspace.update(cx, |workspace, cx| {
+                    workspace.fill_active_editor("SELECT 2 AS second".into(), window, cx)
+                });
+            })
+            .unwrap();
+            run(cx);
+            open(cx, "SELECT 3 AS third", "Other");
+            run(cx);
+
+            // Kept: the result comes back in its tab, and the text stays.
+            let first = go_to(cx, "SELECT 1 AS first");
+            assert_eq!(front(cx), is("Revenue", "SELECT 2 AS second", "first"));
+            let second = go_to(cx, "SELECT 2 AS second");
+            assert_eq!(front(cx), is("Revenue", "SELECT 2 AS second", "second"));
+            assert_eq!(first.thread, second.thread, "one tab, one line");
+            let third = go_to(cx, "SELECT 3 AS third");
+            assert_eq!(front(cx), is("Other", "SELECT 3 AS third", "third"));
+            assert_ne!(first.thread, third.thread);
+
+            // A relaunch: the same tabs, none of their results.
+            cx.update_window(window, |_, window, cx| {
+                workspace.update(cx, |workspace, cx| {
+                    let saved = workspace.query_tabs_state(cx);
+                    workspace.tabs.clear();
+                    workspace.restore_query_tabs(saved, window, cx);
+                    assert!(workspace.query_tab_result(revenue, cx).is_none());
+                });
+            })
+            .unwrap();
+            go_to(cx, "SELECT 1 AS first");
+            assert_eq!(front(cx), is("Revenue", "SELECT 1 AS first", ""));
+            run(cx);
+            let again = crate::storage::history::recent(1).unwrap().remove(0);
+            assert_eq!(again.thread, first.thread, "the line goes on");
         });
     }
 

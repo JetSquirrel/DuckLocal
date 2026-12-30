@@ -255,6 +255,7 @@ static STRINGS: &[(&str, &str, &str)] = &[
     ),
     ("sidebar.history.rows", "{} 行", "{} rows"),
     ("sidebar.history.failed", "失败", "Failed"),
+    ("sidebar.history.earlier", "更早的记录", "Earlier"),
     ("sidebar.section.data", "数据", "Data"),
     ("sidebar.back", "返回", "Back"),
     ("sidebar.section.work", "工作", "Work"),

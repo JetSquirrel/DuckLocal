@@ -153,6 +153,8 @@ struct ScriptEntry {
 
 /// A run as the panel showed it, to show again.
 struct Run {
+    /// Its entry in the history, once that is written.
+    history_id: Option<i64>,
     /// The wall clock when it finished, `14:32`.
     at: String,
     sql: String,
@@ -1500,6 +1502,7 @@ impl ResultsPanel {
             return;
         }
         let run = Run {
+            history_id: None,
             at: chrono::Local::now().format("%H:%M").to_string(),
             sql,
             shown,
@@ -1529,6 +1532,33 @@ impl ResultsPanel {
             Some(shown) => self.show(&shown, &sql, window, cx),
             None => self.select_step(selected, window, cx),
         }
+    }
+
+    /// The run now shown is entry `id` of the history.
+    pub(crate) fn set_history_id(&mut self, id: Option<i64>) {
+        if let Some(run) = self.runs.latest_shown_mut() {
+            run.history_id = id;
+        }
+    }
+
+    /// Show the run the history has as `id` again. `false`, and nothing
+    /// changes, when its result is no longer kept.
+    pub(crate) fn show_history_run(
+        &mut self,
+        id: i64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let ix = (0..self.runs.len()).find(|&ix| {
+            self.runs
+                .get(ix)
+                .is_some_and(|run| run.history_id == Some(id))
+        });
+        let Some(ix) = ix else {
+            return false;
+        };
+        self.show_run(ix, window, cx);
+        true
     }
 
     #[cfg(test)]

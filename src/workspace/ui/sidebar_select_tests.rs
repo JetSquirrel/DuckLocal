@@ -193,6 +193,45 @@ fn click_element(window: &mut Window, id: &'static str, cx: &mut App) {
 }
 
 #[gpui_kit::test]
+fn a_line_of_the_history_folds_to_its_heading(cx: &mut TestAppContext) {
+    use crate::storage::history::{HistoryEntry, Thread};
+
+    let (window, sidebar, _guard) = open_sidebar(cx);
+    let entry = |id: i64, thread: Option<&str>| HistoryEntry {
+        id,
+        sql: format!("SELECT {id}"),
+        started_at: "2026-12-24 10:00:00".into(),
+        duration_ms: 1,
+        row_count: Some(1),
+        ok: true,
+        error: None,
+        thread: thread.map(|id| Thread {
+            id: id.into(),
+            title: "Revenue".into(),
+        }),
+    };
+    cx.update_window(window, |_, window, cx| {
+        sidebar.update(cx, |sidebar, cx| {
+            sidebar.show_history(
+                vec![entry(3, Some("a")), entry(2, Some("a")), entry(1, None)],
+                cx,
+            )
+        });
+        click_element(window, "sidebar-history", cx);
+        let has = |window: &mut Window, id: usize| window.try_find(("history", id)).is_some();
+        assert!(has(window, 3) && has(window, 2) && has(window, 1));
+
+        click_element(window, "history-line-a", cx);
+        assert!(!has(window, 3) && !has(window, 2), "the tab's runs fold");
+        assert!(has(window, 1), "and the others stay");
+
+        click_element(window, "history-line-a", cx);
+        assert!(has(window, 3), "a second click brings them back");
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
 fn a_page_button_opens_its_page_and_a_second_click_closes_it(cx: &mut TestAppContext) {
     let (window, sidebar, _guard) = open_sidebar(cx);
     cx.update_window(window, |_, window, cx| {
