@@ -3771,8 +3771,9 @@ fn running_state(cx: &mut Context<ResultsPanel>) -> AnyElement {
 }
 
 /// A failed query's message, with a line on quoting the date part when
-/// the failure was SQL Server's `date_trunc(month, …)` habit, or on single
-/// quotes when a string was written in double ones.
+/// the failure was SQL Server's `date_trunc(month, …)` habit, on single
+/// quotes when a string was written in double ones, or on where to go when
+/// a `SET` was refused because DuckDB reads the setting only as it opens.
 fn with_date_part_hint(message: &str) -> String {
     if let Some(part) = crate::compute::query::unquoted_date_part(message) {
         return format!(
@@ -3789,6 +3790,16 @@ fn with_date_part_hint(message: &str) -> String {
             "{message}\n\n{}",
             trf("results.failed.double_quote_hint", &[&quoted])
         );
+    }
+    if let Some(setting) = crate::compute::query::open_time_setting(message) {
+        let hint = match setting {
+            "allow_unsigned_extensions" => tr("results.failed.unsigned_setting_hint").to_string(),
+            "allow_community_extensions" | "enable_external_access" => {
+                trf("results.failed.turned_off_setting_hint", &[setting])
+            }
+            _ => trf("results.failed.open_time_setting_hint", &[setting]),
+        };
+        return format!("{message}\n\n{hint}");
     }
     message.to_string()
 }
@@ -3839,6 +3850,43 @@ fn empty_state(title: &str, subtitle: Option<&str>, cx: &mut Context<ResultsPane
 
 #[cfg(test)]
 mod tests {
+    /// What the failed-query alert shows under DuckDB's own words when a
+    /// `SET` is refused because the database is already open.
+    #[test]
+    fn a_set_refused_while_the_database_is_open_says_where_to_go() {
+        use crate::i18n::{tr, trf};
+        let shown = |message: &str| super::with_date_part_hint(message);
+        let unsigned = "Invalid Input Error: Cannot change allow_unsigned_extensions setting while database is running";
+        assert_eq!(
+            shown(unsigned),
+            format!(
+                "{unsigned}\n\n{}",
+                tr("results.failed.unsigned_setting_hint")
+            )
+        );
+        let external =
+            "Invalid Input Error: Cannot enable external access while database is running";
+        assert_eq!(
+            shown(external),
+            format!(
+                "{external}\n\n{}",
+                trf(
+                    "results.failed.turned_off_setting_hint",
+                    &["enable_external_access"]
+                )
+            )
+        );
+        let access = "Invalid Input Error: Cannot change access_mode setting while database is running - it must be set when opening or attaching the database";
+        assert_eq!(
+            shown(access),
+            format!(
+                "{access}\n\n{}",
+                trf("results.failed.open_time_setting_hint", &["access_mode"])
+            )
+        );
+        let other = "Syntax Error: Must have at least 1 thread!";
+        assert_eq!(shown(other), other);
+    }
 
     #[test]
     fn a_remote_run_names_where_it_ran_and_its_execution() {
