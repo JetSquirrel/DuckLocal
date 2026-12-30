@@ -546,6 +546,21 @@ static STRINGS: &[(&str, &str, &str)] = &[
         "提示：DuckDB 里双引号表示列名或表名，字符串要用单引号，例如 {}。",
         "Tip: in DuckDB, double quotes name a column or table; strings take single quotes, as in {}.",
     ),
+    (
+        "results.failed.unsigned_setting_hint",
+        "提示：DuckDB 只在打开数据库时读取这个设置，SET 改不了它。请在侧栏“扩展”页勾选“允许未签名扩展”。",
+        "Tip: DuckDB reads this setting only as a database opens, so SET cannot change it. Tick “Allow unsigned extensions” on the sidebar's Extensions page instead.",
+    ),
+    (
+        "results.failed.turned_off_setting_hint",
+        "提示：{} 关掉之后，数据库打开期间 DuckDB 不会再把它打开。先保存内存数据库里要留的表，再重启 DuckLocal，它就回到默认值。",
+        "Tip: once {} is off, DuckDB will not turn it back on while the database is open. Save any tables you want to keep from the in-memory database, then restart DuckLocal to get the default back.",
+    ),
+    (
+        "results.failed.open_time_setting_hint",
+        "提示：DuckDB 只在打开数据库时读取 {}，SET 改不了它，DuckLocal 目前也没有对应的选项。",
+        "Tip: DuckDB reads {} only as a database opens, so SET cannot change it, and DuckLocal has no option for it yet.",
+    ),
     ("workspace.target.local", "本机 DuckDB", "This machine (DuckDB)"),
     ("workspace.target.tooltip", "查询在哪里运行", "Where the query runs"),
     ("workspace.target.forget", "断开 {}", "Disconnect {}"),
