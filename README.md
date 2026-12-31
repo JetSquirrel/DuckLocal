@@ -95,7 +95,7 @@ ducklocal examples/orders_dashboard/dashboard.dash
 - Workspaces keep tasks apart: each has its own tabs, open data and query history. The layers button in the title bar makes one and switches between them
 - One sidebar for your data and your work (dashboards, notebooks, semantic models): browse tables and columns, generate a `SELECT`, change column types
 - An Overview tab with per-column statistics: nulls, distinct values, range and distribution. Column stats shows them beside the table for the column you click
-- Query history
+- Query history as a line per tab: click a run to go back to its result, or to its SQL once the result is gone
 
 </td>
 <td valign="top">

@@ -27,6 +27,9 @@ use crate::workspace::ui::results::ResultsPanel;
 pub struct QueryTab {
     pub id: u64,
     pub title: SharedString,
+    /// The tab's line of runs in the history: `id` starts over at each
+    /// launch, and this does not.
+    pub thread: String,
     pub editor: Entity<EditorState>,
     /// Where the last failed run's error landed, underlined in the editor.
     /// The collections live on the tab rather than inside the run so a new
@@ -465,6 +468,7 @@ impl Workspace {
         QueryTab {
             id,
             title: trf("workspace.tab.default_title", &[&id.to_string()]).into(),
+            thread: crate::storage::history::new_thread_id(),
             editor,
             error_squiggles,
             error_fill,
@@ -486,6 +490,7 @@ impl Workspace {
                     .push(crate::workspace::query_tabs::QueryTabState {
                         title: tab.title.to_string(),
                         sql: tab.editor.read(cx).value().to_string(),
+                        thread: tab.thread.clone(),
                     });
             }
         }
@@ -553,6 +558,9 @@ impl Workspace {
                 self.next_tab_id = self.next_tab_id.max(number);
             }
             tab.title = saved_tab.title.into();
+            if !saved_tab.thread.is_empty() {
+                tab.thread = saved_tab.thread;
+            }
             tab.editor
                 .update(cx, |editor, cx| editor.set_value(saved_tab.sql, window, cx));
             self.tabs.push(WorkspaceTab::Query(tab));

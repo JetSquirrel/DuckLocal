@@ -207,6 +207,8 @@ pub struct Notebook {
     state: Entity<AppState>,
     /// `None` until an untitled notebook is first saved.
     path: Option<PathBuf>,
+    /// Its line of runs in the history until it has a path to go by.
+    untitled_thread: String,
     plain: bool,
     /// Whether the notebook holds edits not yet written to its file.
     dirty: bool,
@@ -251,6 +253,7 @@ impl Notebook {
         let mut this = Self {
             state,
             path: path.clone(),
+            untitled_thread: crate::storage::history::new_thread_id(),
             plain: false,
             dirty: false,
             plots_dirty: true,
@@ -1163,26 +1166,38 @@ impl Notebook {
         self._worker = Some(cx.spawn_in(window, async move |this, cx| loop {
             // The next cell's SQL is read when its turn comes, not when it
             // was queued: an edit made while it waited is what runs.
-            let Ok(Some((id, sql, folder, notebook, database))) = this.update(cx, |this, cx| {
-                let next = this.take_next(cx)?;
-                // Read per cell: a Save As between cells moves the folder.
-                let folder = this.path.as_deref().and_then(|path| {
-                    crate::workspace::spec::source::search_path(path.parent().unwrap_or(path))
-                });
-                let database = match &this.state.read(cx).target {
-                    Some(crate::compute::db::DatabaseTarget::File(path)) => {
-                        Some(PathBuf::from(path))
-                    }
-                    _ => None,
-                };
-                Some((next.0, next.1, folder, this.path.clone(), database))
-            }) else {
+            let Ok(Some((id, sql, folder, notebook, database, thread))) =
+                this.update(cx, |this, cx| {
+                    let next = this.take_next(cx)?;
+                    // Read per cell: a Save As between cells moves the folder.
+                    let folder = this.path.as_deref().and_then(|path| {
+                        crate::workspace::spec::source::search_path(path.parent().unwrap_or(path))
+                    });
+                    let database = match &this.state.read(cx).target {
+                        Some(crate::compute::db::DatabaseTarget::File(path)) => {
+                            Some(PathBuf::from(path))
+                        }
+                        _ => None,
+                    };
+                    Some((
+                        next.0,
+                        next.1,
+                        folder,
+                        this.path.clone(),
+                        database,
+                        this.thread(),
+                    ))
+                })
+            else {
                 return;
             };
             let run_sql = sql.clone();
             let (executed, kept) = crate::storage::epoch::unblock(move || {
-                let executed =
-                    crate::workspace::ui::run::execute_searching(folder.as_deref(), &run_sql);
+                let executed = crate::workspace::ui::run::execute_searching(
+                    folder.as_deref(),
+                    &run_sql,
+                    thread,
+                );
                 let entry = run::window_run(
                     &run_sql,
                     &executed.script,
@@ -1225,6 +1240,25 @@ impl Notebook {
                 Err(_) => return,
             }
         }));
+    }
+
+    /// The history keeps a notebook's runs together, across relaunches once
+    /// it is saved.
+    fn thread(&self) -> crate::storage::history::Thread {
+        let (id, title) = match &self.path {
+            Some(path) => (
+                format!("notebook:{}", path.display()),
+                path.file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .into_owned(),
+            ),
+            None => (
+                self.untitled_thread.clone(),
+                tr("notebook.untitled").to_string(),
+            ),
+        };
+        crate::storage::history::Thread { id, title }
     }
 
     /// Mark the queue's next cell running and hand back its SQL; `None` when

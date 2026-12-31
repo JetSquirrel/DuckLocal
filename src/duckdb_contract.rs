@@ -574,6 +574,7 @@ fn write_fixtures() {
             row_count: Some(1),
             ok: true,
             error: None,
+            thread: None,
         },
     )
     .unwrap();

@@ -9,9 +9,26 @@ use std::sync::{LazyLock, Mutex};
 use anyhow::{anyhow, Result};
 use duckdb::{Connection, OptionalExt};
 
-const SCHEMA_VERSION: i64 = 5;
+const SCHEMA_VERSION: i64 = 6;
 
 static HISTORY_CONNECTION: LazyLock<Mutex<Option<Connection>>> = LazyLock::new(|| Mutex::new(None));
+
+/// The tab a run came from: what ties the runs of one line of work together.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Thread {
+    /// The tab's own, the same after a relaunch, unlike its number.
+    pub id: String,
+    /// What the tab was called when this ran.
+    pub title: String,
+}
+
+/// An id for a new [`Thread`], unlike any other's in this history.
+pub fn new_thread_id() -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let now = chrono::Utc::now().timestamp_millis();
+    format!("{now:x}-{:x}", NEXT.fetch_add(1, Ordering::Relaxed))
+}
 
 #[derive(Clone, Debug)]
 pub struct HistoryEntry {
@@ -22,6 +39,8 @@ pub struct HistoryEntry {
     pub row_count: Option<i64>,
     pub ok: bool,
     pub error: Option<String>,
+    /// `None` for a run recorded before runs were tied to their tab.
+    pub thread: Option<Thread>,
 }
 
 /// A data file registered in the "本地文件" sidebar group. The file itself is
@@ -218,6 +237,11 @@ const MIGRATIONS: &[(i64, &str)] = &[
         );
         CREATE SEQUENCE IF NOT EXISTS attached_databases_id START 1;",
     ),
+    (
+        6,
+        "ALTER TABLE query_history ADD COLUMN IF NOT EXISTS thread VARCHAR;
+        ALTER TABLE query_history ADD COLUMN IF NOT EXISTS title VARCHAR;",
+    ),
 ];
 
 fn in_transaction<T>(conn: &Connection, write: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
@@ -279,14 +303,17 @@ pub(crate) fn with_connection<T>(f: impl FnOnce(&Connection) -> Result<T>) -> Re
     f(conn)
 }
 
-pub fn record(entry: &HistoryEntry) -> Result<()> {
+/// Write `entry` down, and answer the id it was given: its own is not read.
+pub fn record(entry: &HistoryEntry) -> Result<i64> {
     with_connection(|conn| record_to(conn, entry))
 }
 
-pub fn record_to(conn: &Connection, entry: &HistoryEntry) -> Result<()> {
-    conn.execute(
-        "INSERT INTO query_history(id, sql, started_at, duration_ms, row_count, ok, error)
-         VALUES (nextval('query_history_id'), ?1, ?2, ?3, ?4, ?5, ?6)",
+pub fn record_to(conn: &Connection, entry: &HistoryEntry) -> Result<i64> {
+    let id = conn.query_row(
+        "INSERT INTO query_history(id, sql, started_at, duration_ms, row_count, ok, error,
+                                   thread, title)
+         VALUES (nextval('query_history_id'), ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+         RETURNING id",
         duckdb::params![
             entry.sql,
             entry.started_at,
@@ -294,9 +321,12 @@ pub fn record_to(conn: &Connection, entry: &HistoryEntry) -> Result<()> {
             entry.row_count,
             entry.ok,
             entry.error,
+            entry.thread.as_ref().map(|thread| &thread.id),
+            entry.thread.as_ref().map(|thread| &thread.title),
         ],
+        |row| row.get(0),
     )?;
-    Ok(())
+    Ok(id)
 }
 
 /// Most recent first.
@@ -306,7 +336,7 @@ pub fn recent(limit: usize) -> Result<Vec<HistoryEntry>> {
 
 pub fn recent_of(conn: &Connection, limit: usize) -> Result<Vec<HistoryEntry>> {
     let mut stmt = conn.prepare(
-        "SELECT id, sql, started_at, duration_ms, row_count, ok, error
+        "SELECT id, sql, started_at, duration_ms, row_count, ok, error, thread, title
          FROM query_history ORDER BY id DESC LIMIT ?1",
     )?;
     let entries = stmt
@@ -319,6 +349,15 @@ pub fn recent_of(conn: &Connection, limit: usize) -> Result<Vec<HistoryEntry>> {
                 row_count: row.get(4)?,
                 ok: row.get(5)?,
                 error: row.get(6)?,
+                thread: row
+                    .get::<_, Option<String>>(7)?
+                    .map(|id| {
+                        Ok::<_, duckdb::Error>(Thread {
+                            id,
+                            title: row.get::<_, Option<String>>(8)?.unwrap_or_default(),
+                        })
+                    })
+                    .transpose()?,
             })
         })?
         .collect::<std::result::Result<Vec<_>, _>>()?;
@@ -534,7 +573,7 @@ mod tests {
             .unwrap();
         prepare_schema(&conn).unwrap();
         assert!(recent_of(&conn, usize::MAX).unwrap().is_empty());
-        conn.execute_batch("DELETE FROM schema_version WHERE version = 4; DROP TABLE attached_databases; ALTER TABLE attached_files DROP sheet").unwrap();
+        conn.execute_batch("DELETE FROM schema_version WHERE version IN (4, 6); DROP TABLE attached_databases; ALTER TABLE attached_files DROP sheet").unwrap();
         prepare_schema(&conn).unwrap();
         assert!(attached_databases_of(&conn).unwrap().is_empty());
         assert!(attached_files_of(&conn).unwrap().is_empty());
@@ -621,7 +660,7 @@ mod tests {
             .unwrap()
             .map(Result::unwrap)
             .collect();
-        assert_eq!(versions, vec![1, 2, 3, 4, 5]);
+        assert_eq!(versions, vec![1, 2, 3, 4, 5, 6]);
 
         // Simulate a v2 store where step 4 fails (`attached_files` missing).
         // Step 3 must stamp version 3 (not 5) so step 4 & 5 still run later.
@@ -631,13 +670,14 @@ mod tests {
              INSERT INTO schema_version(version) VALUES (1), (2);",
         )
         .unwrap();
+        conn.execute_batch(MIGRATIONS[0].1).unwrap();
         assert!(prepare_schema(&conn).is_err());
         let max_version: i64 = conn
             .query_row("SELECT max(version) FROM schema_version", [], |r| r.get(0))
             .unwrap();
         assert_eq!(max_version, 3);
 
-        // Once the v2 table is present, re-running completes v4 and v5.
+        // Once the v2 table is present, re-running completes the rest.
         conn.execute_batch(
             "CREATE TABLE attached_files(
                 id BIGINT PRIMARY KEY,
@@ -671,10 +711,11 @@ mod tests {
                 row_count: Some(1),
                 ok: true,
                 error: None,
+                thread: None,
             },
         )
         .unwrap();
-        record_to(
+        let broken = record_to(
             &conn,
             &HistoryEntry {
                 id: 0,
@@ -684,6 +725,10 @@ mod tests {
                 row_count: None,
                 ok: false,
                 error: Some("parser error".into()),
+                thread: Some(Thread {
+                    id: "t1".into(),
+                    title: "Revenue".into(),
+                }),
             },
         )
         .unwrap();
@@ -692,6 +737,31 @@ mod tests {
         assert_eq!(entries[0].sql, "SELECT broken");
         assert!(!entries[0].ok);
         assert_eq!(entries[1].row_count, Some(1));
+        assert_eq!(entries[0].id, broken, "a run is told its own id");
+        assert_eq!(entries[0].thread.as_ref().unwrap().title, "Revenue");
+        assert_eq!(entries[1].thread, None);
+    }
+
+    #[test]
+    fn runs_recorded_before_threads_are_kept_without_one() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch("CREATE TABLE schema_version(version BIGINT NOT NULL);")
+            .unwrap();
+        for (version, sql) in MIGRATIONS.iter().filter(|(version, _)| *version <= 5) {
+            conn.execute_batch(sql).unwrap();
+            conn.execute("INSERT INTO schema_version VALUES (?1)", [version])
+                .unwrap();
+        }
+        conn.execute_batch(
+            "INSERT INTO query_history
+             VALUES (nextval('query_history_id'), 'SELECT 1', '2026-12-01 10:00:00', 1, 1, true, NULL)",
+        )
+        .unwrap();
+        prepare_schema(&conn).unwrap();
+        let entries = recent_of(&conn, 10).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].sql, "SELECT 1");
+        assert_eq!(entries[0].thread, None);
     }
 
     #[test]
@@ -793,6 +863,7 @@ mod tests {
              INSERT INTO schema_version(version) VALUES (1), (2), (3), (4);",
         )
         .unwrap();
+        conn.execute_batch(MIGRATIONS[0].1).unwrap();
         prepare_schema(&conn).unwrap();
         assert!(attached_databases_of(&conn).unwrap().is_empty());
     }
@@ -801,6 +872,7 @@ mod tests {
     fn a_v3_registry_migrates_to_v4() {
         let conn = Connection::open_in_memory().unwrap();
         // The v3 schema, as a database that predates the sheet column holds it.
+        conn.execute_batch(MIGRATIONS[0].1).unwrap();
         conn.execute_batch(
             "CREATE TABLE schema_version(version BIGINT NOT NULL);
              INSERT INTO schema_version(version) VALUES (1), (2), (3);

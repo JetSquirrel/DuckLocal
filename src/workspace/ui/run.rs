@@ -18,27 +18,29 @@ use gpui_kit::*;
 use crate::compute::catalog::DatabaseInfo;
 use crate::compute::query::QueryOutcome;
 use crate::compute::script::{Piece, PieceKind, ScriptOutcome, Step};
-use crate::storage::history::HistoryEntry;
+use crate::storage::history::{HistoryEntry, Thread};
 use crate::workspace::state::{AppState, QueryStats};
 
 /// What running a script produced, ready to hand back to the window.
 pub(crate) struct Executed {
     pub script: ScriptOutcome,
     history: Vec<HistoryEntry>,
+    /// This run's own entry there; `None` when it could not be written.
+    pub history_id: Option<i64>,
     /// The reloaded catalog, when the SQL may have changed it.
     catalog: Option<Vec<DatabaseInfo>>,
 }
 
 /// Run `sql` on the shared connection, blocking: call it inside
-/// `storage::epoch::unblock`.
-pub(crate) fn execute(sql: &str) -> Executed {
-    execute_searching(None, sql)
+/// `storage::epoch::unblock`. `thread` is the tab it runs for.
+pub(crate) fn execute(sql: &str, thread: Thread) -> Executed {
+    execute_searching(None, sql, thread)
 }
 
 /// `execute`, with relative file paths also looked up in `search_path`: a
 /// notebook's folder, so `FROM 'orders.csv'` finds the file beside it
 /// whatever folder the app was started in.
-pub(crate) fn execute_searching(search_path: Option<&str>, sql: &str) -> Executed {
+pub(crate) fn execute_searching(search_path: Option<&str>, sql: &str, thread: Thread) -> Executed {
     // Decided before the SQL is handed to the history entry.
     let reload_catalog = crate::compute::query::may_change_catalog(sql);
     let script = crate::compute::script::run_searching(search_path, sql);
@@ -47,21 +49,31 @@ pub(crate) fn execute_searching(search_path: Option<&str>, sql: &str) -> Execute
     if crate::compute::extensions::may_load(sql) {
         let _ = crate::compute::extensions::remember_loaded();
     }
-    finish(sql, script, reload_catalog)
+    finish(sql, thread, script, reload_catalog)
 }
 
 /// `execute` at `place`: the window's connection when it is this machine,
 /// else an engine on the target the person picked. A run elsewhere leaves
 /// the window's catalog and extensions as they were, so neither is reloaded.
-pub(crate) fn execute_on(place: &crate::compute::execution::Place, sql: &str) -> Executed {
+pub(crate) fn execute_on(
+    place: &crate::compute::execution::Place,
+    sql: &str,
+    thread: Thread,
+) -> Executed {
     if place.is_local() {
-        return execute(sql);
+        return execute(sql, thread);
     }
-    finish(sql, Ok(crate::compute::script::run_on(place, sql)), false)
+    let script = crate::compute::script::run_on(place, sql);
+    finish(sql, thread, Ok(script), false)
 }
 
 /// Record a run in the history and gather what the window shows after it.
-fn finish(sql: &str, script: anyhow::Result<ScriptOutcome>, reload_catalog: bool) -> Executed {
+fn finish(
+    sql: &str,
+    thread: Thread,
+    script: anyhow::Result<ScriptOutcome>,
+    reload_catalog: bool,
+) -> Executed {
     // A script is one history entry: its total time, the row count of the
     // result it shows, and its first error.
     let (duration_ms, row_count, ok, error) = match &script {
@@ -84,7 +96,7 @@ fn finish(sql: &str, script: anyhow::Result<ScriptOutcome>, reload_catalog: bool
         }
         Err(e) => (0, None, false, Some(e.to_string())),
     };
-    crate::storage::history::record(&HistoryEntry {
+    let history_id = crate::storage::history::record(&HistoryEntry {
         id: 0,
         sql: sql.to_string(),
         started_at: crate::storage::history::now_timestamp(),
@@ -92,6 +104,7 @@ fn finish(sql: &str, script: anyhow::Result<ScriptOutcome>, reload_catalog: bool
         row_count,
         ok,
         error,
+        thread: Some(thread),
     })
     .ok();
     let history = crate::storage::history::recent(200).unwrap_or_default();
@@ -116,6 +129,7 @@ fn finish(sql: &str, script: anyhow::Result<ScriptOutcome>, reload_catalog: bool
     Executed {
         script,
         history,
+        history_id,
         catalog,
     }
 }
@@ -205,6 +219,7 @@ impl Executed {
         let Executed {
             script,
             history,
+            history_id: _,
             catalog,
         } = self;
         let search_path = script.search_path;
@@ -364,7 +379,14 @@ mod tests {
         // The history is shared: held as the other tests that swap it hold it.
         let _guard = crate::compute::db::connection_guard();
         crate::storage::history::with_test_history(|| {
-            let executed = super::execute_on(&Place::Mock, "CREATE TABLE t (a INT)");
+            let executed = super::execute_on(
+                &Place::Mock,
+                "CREATE TABLE t (a INT)",
+                crate::storage::history::Thread {
+                    id: "t1".into(),
+                    title: "Query 1".into(),
+                },
+            );
             assert_eq!(executed.script.execution.target, Target::Mock);
             // The window's catalog is not where that table went.
             assert!(executed.catalog.is_none());
@@ -372,6 +394,9 @@ mod tests {
                 executed.history.first().unwrap().sql,
                 "CREATE TABLE t (a INT)"
             );
+            let entry = executed.history.first().unwrap();
+            assert_eq!(executed.history_id, Some(entry.id));
+            assert_eq!(entry.thread.as_ref().unwrap().id, "t1");
         });
     }
 }

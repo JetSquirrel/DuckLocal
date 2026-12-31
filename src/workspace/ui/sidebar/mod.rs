@@ -1,8 +1,9 @@
 //! Left sidebar: Schema / 指标 / 查询历史 / 扩展 tabs. The schema page renders the
 //! catalog as a tree (数据库 → schema → 表/视图 → 列); the metrics page builds a
-//! request to a semantic model from ticked boxes; the history page lists
-//! recent queries and refills the active editor on click; the extensions
-//! page lists DuckDB's extensions and installs, loads or updates them.
+//! request to a semantic model from ticked boxes; the history page draws
+//! recent runs as a line per tab, and goes back to one on click; the
+//! extensions page lists DuckDB's extensions and installs, loads or updates
+//! them.
 //!
 //! ```text
 //! src/workspace/ui/sidebar/model.rs    what each tree row is and can act on
@@ -12,11 +13,13 @@
 //! src/workspace/ui/sidebar/actions.rs  refresh, remove-file, alter-type actions
 //! src/workspace/ui/sidebar/selection.rs  files picked together, columns ticked
 //! src/workspace/ui/sidebar/extensions.rs  the 扩展 page
+//! src/workspace/ui/sidebar/history.rs  the 查询历史 page: each tab's runs on a line
 //! src/workspace/ui/sidebar/metrics.rs  the 指标 page: metrics, fields and a condition, ticked
 //! ```
 
 mod actions;
 mod extensions;
+mod history;
 #[cfg(test)]
 mod metrics;
 #[cfg(not(test))]
@@ -88,11 +91,10 @@ use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 
 use crate::i18n::{tr, trf, Language};
-use crate::storage::history::HistoryEntry;
 use crate::workspace::recents::{RecentDocument, RecentKind};
 use crate::workspace::semantic::ModelEntry;
 use crate::workspace::state::{
-    format_rows, AppState, AttachedFilesChanged, CatalogChanged, ConnectionChanged, HistoryChanged,
+    AppState, AttachedFilesChanged, CatalogChanged, ConnectionChanged, HistoryChanged,
     RecentsChanged, S3ConfigChanged,
 };
 use crate::workspace::ui::workspace::TabKind;
@@ -169,6 +171,8 @@ pub struct Sidebar {
     extension_busy: Option<String>,
     /// A community extension's name, to install one the page doesn't list.
     community_name: Entity<InputState>,
+    /// The history's lines folded to their heading, by thread id.
+    history_folded: std::collections::HashSet<String>,
     /// The 指标 page: the model chosen there and the request being ticked.
     metrics: MetricsPage,
     /// The language the tree's group labels were built in. Nothing notifies
@@ -176,17 +180,6 @@ pub struct Sidebar {
     /// and rebuilds the tree when it no longer matches.
     tree_language: Language,
     _subscriptions: Vec<Subscription>,
-}
-
-fn history_time(started_at: &str, today: &str) -> String {
-    match started_at.split_once(' ') {
-        Some((date, clock)) if date == today => clock.to_string(),
-        Some((date, clock)) if date.len() >= 10 => match date.get(5..) {
-            Some(short) => format!("{short} {}", clock.get(..5).unwrap_or(clock)),
-            None => started_at.to_owned(),
-        },
-        _ => started_at.to_owned(),
-    }
 }
 
 impl Sidebar {
@@ -300,6 +293,7 @@ impl Sidebar {
             unsigned_extensions: false,
             extension_busy: None,
             community_name,
+            history_folded: Default::default(),
             metrics,
             tree_language: crate::i18n::current(),
             _subscriptions: subscriptions,
@@ -557,66 +551,6 @@ impl Sidebar {
     pub(crate) fn tree_label(&self, ix: usize, cx: &App) -> Option<SharedString> {
         let state = self.tree_state.read(cx);
         state.entry(ix).map(|entry| entry.item().label.clone())
-    }
-
-    fn render_history_item(
-        &self,
-        entry: &HistoryEntry,
-        today: &str,
-        is_last: bool,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        let first_line = entry.sql.lines().next().unwrap_or("").trim().to_string();
-        let time = history_time(&entry.started_at, today);
-        let duration = crate::workspace::state::format_duration(entry.duration_ms);
-        let rows = entry
-            .row_count
-            .map(|n| trf("sidebar.history.rows", &[&format_rows(n)]))
-            .unwrap_or_else(|| "—".to_string());
-        let ok = entry.ok;
-        let sql = entry.sql.clone();
-        let id = entry.id;
-
-        let workspace = self.workspace.clone();
-        div()
-            .id(("history", id as usize))
-            .w_full()
-            .px_3()
-            .py_2()
-            .when(!is_last, |this| this.border_b_1())
-            .border_color(cx.theme().border)
-            .cursor_pointer()
-            .hover(|this| this.bg(cx.theme().accent))
-            .active(|this| this.bg(cx.theme().accent.opacity(0.7)))
-            .child(
-                div()
-                    .text_sm()
-                    .truncate()
-                    .when(ok, |this| this.text_color(cx.theme().foreground))
-                    .when(!ok, |this| this.text_color(cx.theme().danger))
-                    .child(first_line),
-            )
-            .child(
-                h_flex()
-                    .gap_2()
-                    .text_xs()
-                    .text_color(cx.theme().muted_foreground)
-                    .child(time)
-                    .child(duration)
-                    .child(rows)
-                    .when(!ok, |this| {
-                        this.child(
-                            div()
-                                .text_color(cx.theme().danger)
-                                .child(tr("sidebar.history.failed")),
-                        )
-                    }),
-            )
-            .on_click(move |_, window, cx| {
-                workspace.update(cx, |ws, cx| {
-                    ws.fill_active_editor(sql.clone(), window, cx);
-                });
-            })
     }
 
     fn render_schema(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
@@ -1604,17 +1538,13 @@ impl Render for Sidebar {
             });
             self.rebuild_tree(cx);
         }
-        // An `Rc` handle: the list is read while `cx` is borrowed mutably for
-        // rendering, and copying 200 entries every frame is not the way to do it.
-        let history: Rc<Vec<HistoryEntry>> = self.state.read(cx).history.clone();
-
         v_flex()
             .size_full()
             .border_r_1()
             .border_color(cx.theme().border)
             .bg(cx.theme().sidebar)
             .child(self.render_header(cx))
-            .child(self.render_page(history, window, cx))
+            .child(self.render_page(window, cx))
     }
 }
 
@@ -1622,12 +1552,7 @@ impl Sidebar {
     /// The open page's body. A switch fades it in from a few pixels to the
     /// side rather than swapping it in one frame; the id carries the page,
     /// so each switch starts the fade again.
-    fn render_page(
-        &mut self,
-        history: Rc<Vec<HistoryEntry>>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
+    fn render_page(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let key = match self.tab {
             SidebarTab::Schema => "schema",
             SidebarTab::Metrics => "metrics",
@@ -1647,33 +1572,7 @@ impl Sidebar {
                 SidebarTab::Schema => self.render_schema(window, cx),
                 SidebarTab::Metrics => self.render_metrics(cx),
                 SidebarTab::Extensions => self.render_extensions(cx),
-                SidebarTab::History => {
-                    if history.is_empty() {
-                        v_flex()
-                            .size_full()
-                            .items_center()
-                            .justify_center()
-                            .p_4()
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .text_color(cx.theme().muted_foreground)
-                                    .text_center()
-                                    .child(tr("sidebar.history.empty")),
-                            )
-                            .into_any_element()
-                    } else {
-                        let today = chrono::Local::now().format("%Y-%m-%d").to_string();
-                        v_flex()
-                            .id("history-list")
-                            .size_full()
-                            .overflow_y_scroll()
-                            .children(history.iter().enumerate().map(|(ix, entry)| {
-                                self.render_history_item(entry, &today, ix + 1 == history.len(), cx)
-                            }))
-                            .into_any_element()
-                    }
-                }
+                SidebarTab::History => self.render_history(cx),
             })
             .with_animation(
                 SharedString::from(format!("sidebar-page-{key}")),
@@ -1688,13 +1587,4 @@ const PAGE_SWITCH: std::time::Duration = std::time::Duration::from_millis(160);
 
 fn ease_out_cubic(t: f32) -> f32 {
     1. - (1. - t).powi(3)
-}
-
-#[cfg(test)]
-mod history_time_tests {
-    #[test]
-    fn imported_history_dates_remain_readable() {
-        let date = "中文日期时间 12:00:00";
-        assert_eq!(super::history_time(date, "2026-12-07"), date);
-    }
 }
